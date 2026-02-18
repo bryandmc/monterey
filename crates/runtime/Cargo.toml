@@ -71,6 +71,11 @@ name = "channel"
 path = "../../benches/channel.rs"
 harness = false
 
+[[bench]]
+name = "suite"
+path = "../../benches/suite.rs"
+harness = false
+
 [[bin]]
 name = "nvme_bench"
 path = "../../tools/nvme_bench.rs"

@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+"""Generate an HTML report with SVG bar charts from benchmark results.
+
+Usage:
+    python3 tools/bench_chart.py                        # default input
+    python3 tools/bench_chart.py path/to/results.json   # custom input
+"""
+
+import json
+import sys
+from pathlib import Path
+
+# ── Color scheme per category ─────────────────────────────────────────────────
+
+COLORS = {
+    "executor": "#4A90D9",
+    "channel":  "#50C878",
+    "timer":    "#E8963E",
+    "io":       "#9B59B6",
+}
+
+DEFAULT_COLOR = "#888888"
+
+# ── SVG chart generation ─────────────────────────────────────────────────────
+
+def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> str:
+    """Generate an SVG horizontal bar chart for a single category."""
+    color = COLORS.get(category, DEFAULT_COLOR)
+    bar_height = 36
+    label_width = 200
+    value_width = 100
+    chart_width = width - label_width - value_width
+    padding = 8
+    top_margin = 40
+
+    max_ns = max(b["ns_per_op"] for b in benchmarks)
+    if max_ns == 0:
+        max_ns = 1
+
+    total_height = top_margin + len(benchmarks) * (bar_height + padding) + padding
+    lines = []
+    lines.append(
+        f'<svg xmlns="http://www.w3.org/2000/svg" '
+        f'width="{width}" height="{total_height}" '
+        f'style="font-family: monospace; font-size: 13px;">'
+    )
+
+    # Title.
+    lines.append(
+        f'  <text x="{width // 2}" y="24" text-anchor="middle" '
+        f'font-size="16" font-weight="bold" fill="#333">{category}</text>'
+    )
+
+    for i, b in enumerate(benchmarks):
+        y = top_margin + i * (bar_height + padding)
+        bar_w = (b["ns_per_op"] / max_ns) * chart_width
+        bar_w = max(bar_w, 2)  # minimum visible width
+
+        # Label.
+        lines.append(
+            f'  <text x="{label_width - 8}" y="{y + bar_height // 2 + 5}" '
+            f'text-anchor="end" fill="#333">{b["name"]}</text>'
+        )
+
+        # Bar.
+        lines.append(
+            f'  <rect x="{label_width}" y="{y}" '
+            f'width="{bar_w:.1f}" height="{bar_height}" '
+            f'rx="3" fill="{color}" opacity="0.85"/>'
+        )
+
+        # Value.
+        ns = b["ns_per_op"]
+        if ns >= 1_000_000:
+            label = f"{ns / 1_000_000:.2f} ms"
+        elif ns >= 1_000:
+            label = f"{ns / 1_000:.1f} \u00b5s"
+        else:
+            label = f"{ns:.1f} ns"
+
+        lines.append(
+            f'  <text x="{label_width + bar_w + 8}" y="{y + bar_height // 2 + 5}" '
+            f'fill="#555">{label}</text>'
+        )
+
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
+# ── HTML report ──────────────────────────────────────────────────────────────
+
+def generate_html(data: dict) -> str:
+    timestamp = data.get("timestamp", "unknown")
+    benchmarks = data.get("benchmarks", [])
+
+    # Group by category, preserving order.
+    categories: dict[str, list[dict]] = {}
+    for b in benchmarks:
+        cat = b["category"]
+        categories.setdefault(cat, []).append(b)
+
+    charts_html = []
+    for cat, benches in categories.items():
+        svg = make_bar_chart(cat, benches)
+        charts_html.append(f'<div class="chart">{svg}</div>')
+
+    # Summary table.
+    table_rows = []
+    for b in benchmarks:
+        ns = b["ns_per_op"]
+        ops = b["ops_per_sec"]
+        table_rows.append(
+            f"<tr>"
+            f"<td>{b['category']}</td>"
+            f"<td>{b['name']}</td>"
+            f"<td class='num'>{b['iterations']:,}</td>"
+            f"<td class='num'>{ns:,.1f}</td>"
+            f"<td class='num'>{ops:,.0f}</td>"
+            f"</tr>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>monterey benchmark report</title>
+<style>
+  body {{
+    font-family: "SF Mono", "Cascadia Code", "Fira Code", monospace;
+    max-width: 800px;
+    margin: 40px auto;
+    padding: 0 20px;
+    background: #fafafa;
+    color: #333;
+  }}
+  h1 {{
+    font-size: 22px;
+    border-bottom: 2px solid #333;
+    padding-bottom: 8px;
+  }}
+  .meta {{
+    color: #777;
+    font-size: 13px;
+    margin-bottom: 24px;
+  }}
+  .chart {{
+    margin: 24px 0;
+    background: #fff;
+    border: 1px solid #ddd;
+    border-radius: 6px;
+    padding: 16px;
+  }}
+  table {{
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 32px;
+    font-size: 13px;
+  }}
+  th, td {{
+    padding: 6px 12px;
+    text-align: left;
+    border-bottom: 1px solid #ddd;
+  }}
+  th {{
+    background: #f0f0f0;
+    font-weight: bold;
+  }}
+  td.num {{
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }}
+</style>
+</head>
+<body>
+  <h1>monterey benchmark report</h1>
+  <div class="meta">Generated: {timestamp}</div>
+
+  {"".join(charts_html)}
+
+  <table>
+    <thead>
+      <tr>
+        <th>Category</th>
+        <th>Benchmark</th>
+        <th style="text-align:right">Iterations</th>
+        <th style="text-align:right">ns/op</th>
+        <th style="text-align:right">ops/sec</th>
+      </tr>
+    </thead>
+    <tbody>
+      {"".join(table_rows)}
+    </tbody>
+  </table>
+</body>
+</html>
+"""
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def main():
+    input_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("target/bench-results.json")
+    output_path = Path("target/bench-report.html")
+
+    if not input_path.exists():
+        print(f"Error: {input_path} not found. Run `cargo bench --bench suite` first.", file=sys.stderr)
+        sys.exit(1)
+
+    with open(input_path) as f:
+        data = json.load(f)
+
+    html = generate_html(data)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(html)
+    print(f"Report written to {output_path}")
+
+
+if __name__ == "__main__":
+    main()
