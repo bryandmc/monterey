@@ -1,0 +1,13 @@
+[package]
+name = "monterey-fs"
+description = "Filesystem operations for the monterey runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+io-uring.workspace = true
+bitflags = "2"
+monterey-reactor.workspace = true
+monterey-buffers.workspace = true

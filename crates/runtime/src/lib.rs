@@ -1,0 +1,317 @@
+//! monterey — Thread-per-core async runtime with io_uring and NVMe passthrough.
+//!
+//! # Overview
+//!
+//! monterey is a thread-per-core async runtime built on Linux `io_uring`.
+//! Each core runs its own `io_uring` instance, executor, and buffer pool.
+//! There is no work-stealing, no shared run queues, and no cross-core
+//! synchronization on the hot path.
+//!
+//! # Minimum Requirements
+//!
+//! - Linux 6.7+ (uses `IORING_OP_FIXED_FD_INSTALL`, `IORING_OP_FUTEX_WAIT`)
+//! - NVMe passthrough via `/dev/ngXnY` character devices
+//!
+//! # Quick Start
+//!
+//! ```no_run
+//! use monterey::{Runtime, RuntimeConfig, spawn};
+//!
+//! fn main() -> std::io::Result<()> {
+//!     let config = RuntimeConfig {
+//!         core_count: 2,
+//!         ..RuntimeConfig::default()
+//!     };
+//!     let (handle, join) = Runtime::start(config)?;
+//!     drop(handle);
+//!     join.join()
+//! }
+//! ```
+
+use std::io;
+use std::sync::{Arc, Barrier};
+use std::thread;
+
+pub use monterey_buffers::current_buf_pool;
+
+// ── Re-exports ────────────────────────────────────────────────────────────────
+
+// Buffer management.
+pub use monterey_buffers::{
+    AlignedBuffer,
+    BufferConfig, BufferPool, BufferRef, FixedBufSlice, OwnedBuf,
+    FixedBufferPool,
+    ProvidedBufRef, ProvidedBufRing, ProvidedRingConfig,
+    SharedBufferPool, acquire_buf,
+    WaitingBufferPool,
+};
+
+// Reactor / io_uring layer (low-level; most apps don't need these directly).
+pub use monterey_reactor::{
+    FixedFd,
+    RingConfig, SqPollConfig, IoPollConfig,
+    LinkedChain, ChainFuture, ChainError,
+    CURRENT_REACTOR, RING_FD_TABLE,
+};
+
+// Executor and task system.
+pub use monterey_executor::{
+    Executor,
+    JoinHandle,
+    RemoteJoinHandle,
+    FifoScheduler, PriorityScheduler,
+    PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW, PRIORITY_IDLE,
+    CoreConfig, core_main,
+    CURRENT_EXECUTOR,
+    create_waker,
+};
+
+// High-level spawn API.
+pub use monterey_executor::spawn;
+pub use monterey_executor::spawn_on;
+
+// NVMe passthrough.
+pub use monterey_nvme::{
+    NvmeCommand, NvmeDevice, NvmeDeviceParams, NvmeError, NvmeResult,
+    nvme_passthru, nvme_read, nvme_write, nvme_write_fua, nvme_flush,
+};
+
+// Network I/O.
+pub use monterey_net::{
+    tcp_listen, tcp_connect,
+    udp_bind, udp_connect, send_to, recv_from,
+    accept, accept_once, AcceptStream,
+    recv, recv_once, RecvStream,
+    send, send_zc, send_zc_report, ZcSendResult,
+    shutdown, close, Shutdown,
+    ZcRxConfig, ZcRxIfq, ZcRxBuf, recv_zc, ZcRxStream,
+};
+
+// Local channels.
+pub use monterey_channel::{
+    bounded, Sender, Receiver, SendError, TrySendError, TryRecvError,
+    unbounded, UnboundedSender, UnboundedReceiver,
+    oneshot, OneshotSender, OneshotReceiver, RecvError,
+};
+
+// Sync primitives.
+pub use monterey_sync::{
+    Mutex, MutexGuard,
+    RwLock, ReadGuard, WriteGuard,
+    Semaphore, SemaphorePermit,
+    Notify,
+    FutexMutex, FutexMutexGuard,
+    FutexCondvar,
+};
+
+// Filesystem.
+pub use monterey_fs::{
+    open, read_direct, write_direct, read, fsync, fdatasync, OpenFlags,
+    rename, mkdir, unlink, rmdir, statx, StatxMask,
+    pipe, splice, tee, SpliceFlags,
+};
+
+// Timers.
+pub use monterey_timer::{sleep, SleepFuture, timeout, Elapsed};
+
+// ── Message types (cross-core) ────────────────────────────────────────────────
+
+/// Message type discriminants encoded in the MSG_RING CQE `res` field.
+#[repr(u32)]
+pub enum MsgType {
+    /// Wake a specific task on the receiving core.
+    RemoteWake  = 1,
+    /// Spawn a task on the receiving core (payload = `Box<SpawnPayload>` ptr).
+    SpawnRemote = 2,
+    /// Application-level 64-bit message.
+    AppMessage  = 3,
+    /// Graceful shutdown signal.
+    Shutdown    = 4,
+}
+
+// ── Cross-core API ────────────────────────────────────────────────────────────
+
+/// Send a 64-bit application message to a specific core.
+///
+/// The message is delivered via `IORING_OP_MSG_RING` and dispatched to the
+/// handler registered with [`on_app_message`] on the target core.
+///
+/// # Panics
+/// Panics if called outside a monterey runtime thread.
+pub fn send_to_core(core_id: usize, message: u64) {
+    CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("send_to_core: not on a monterey core");
+        RING_FD_TABLE.with(|t| {
+            let table_guard = t.borrow();
+            let table = table_guard.as_ref().expect("send_to_core: ring fd table not set");
+            let target_fd = table.get(core_id);
+            reactor.send_msg(target_fd, MsgType::AppMessage as u32, message);
+        });
+    });
+}
+
+/// Register a handler for application messages on the current core.
+///
+/// Called during core initialization. The handler receives 64-bit payloads
+/// sent via [`send_to_core`].
+///
+/// # Panics
+/// Panics if called outside a monterey runtime thread.
+pub fn on_app_message(handler: impl Fn(u64) + 'static) {
+    CURRENT_EXECUTOR.with(|e| {
+        let mut guard = e.borrow_mut();
+        let executor = guard.as_mut().expect("on_app_message: not on a monterey core");
+        executor.set_app_message_handler(Box::new(handler));
+    });
+}
+
+// ── Utility ───────────────────────────────────────────────────────────────────
+
+/// Returns the current core's 0-based index within the runtime.
+///
+/// # Panics
+/// Panics if called outside a monterey runtime thread.
+pub fn current_core_id() -> usize {
+    CURRENT_EXECUTOR.with(|e| {
+        e.borrow()
+            .as_ref()
+            .expect("current_core_id: not on a monterey core")
+            .core_id()
+    })
+}
+
+/// Returns the number of cores in the running runtime.
+///
+/// Returns 1 if called outside a runtime thread (e.g., during startup).
+pub fn core_count() -> usize {
+    RING_FD_TABLE.with(|t| {
+        t.borrow()
+            .as_ref()
+            .map(|tbl| tbl.len())
+            .unwrap_or(1)
+    })
+}
+
+// ── Runtime lifecycle ─────────────────────────────────────────────────────────
+
+/// Configuration for the monterey runtime.
+pub struct RuntimeConfig {
+    /// Number of core threads to start.
+    ///
+    /// Defaults to the number of available logical CPUs.
+    pub core_count: usize,
+
+    /// io_uring configuration applied to each core's main ring.
+    pub ring: RingConfig,
+
+    /// Buffer pool configuration applied to each core.
+    pub buffers: BufferConfig,
+
+    /// Optional function run on each core thread after initialization.
+    ///
+    /// Called once per core after the reactor, buffer pool, and executor are
+    /// all set up. Use [`monterey_executor::spawn`] inside to queue initial
+    /// async tasks.
+    pub init_fn: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        let core_count = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        Self {
+            core_count,
+            ring: RingConfig::default(),
+            buffers: BufferConfig::default(),
+            init_fn: None,
+        }
+    }
+}
+
+/// A running monterey runtime.
+///
+/// Created by [`Runtime::start`].
+pub struct Runtime;
+
+impl Runtime {
+    /// Start the runtime on `config.core_count` pinned OS threads.
+    ///
+    /// Each thread:
+    /// 1. Pins itself to a logical CPU.
+    /// 2. Allocates NUMA-local buffers.
+    /// 3. Initializes its `io_uring` rings.
+    /// 4. Registers buffers with the kernel.
+    /// 5. Publishes its ring fd and waits for all cores to do the same.
+    /// 6. Enters the event loop.
+    ///
+    /// Returns a `RuntimeHandle` for external task spawning and a
+    /// `RuntimeJoinHandle` to wait for all cores to exit.
+    pub fn start(config: RuntimeConfig) -> io::Result<(RuntimeHandle, RuntimeJoinHandle)> {
+        let core_count = config.core_count;
+        let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(core_count));
+        let barrier = Arc::new(Barrier::new(core_count));
+
+        let mut threads = Vec::with_capacity(core_count);
+
+        for core_id in 0..core_count {
+            let ring_fd_table = Arc::clone(&ring_fd_table);
+            let barrier = Arc::clone(&barrier);
+            let ring = config.ring.clone();
+            let buffers = config.buffers.clone();
+
+            // Convert the shared Arc<dyn Fn()> into a per-core Box<dyn FnOnce()>.
+            let init_fn = config.init_fn.as_ref().map(|f| {
+                let f = Arc::clone(f);
+                Box::new(move || f()) as Box<dyn FnOnce() + Send>
+            });
+
+            let core_cfg = CoreConfig {
+                core_id,
+                physical_core: core_id,
+                ring,
+                buffers,
+                scheduler: Box::new(|| Box::new(FifoScheduler::default())),
+                init_fn,
+            };
+
+            let thread = thread::Builder::new()
+                .name(format!("monterey-core-{core_id}"))
+                .spawn(move || {
+                    core_main(core_cfg, ring_fd_table, barrier);
+                })?;
+
+            threads.push(thread);
+        }
+
+        let handle = RuntimeHandle { core_count };
+        let join_handle = RuntimeJoinHandle { threads };
+        Ok((handle, join_handle))
+    }
+}
+
+/// A handle to the running runtime for managing core threads.
+pub struct RuntimeHandle {
+    /// Number of core threads started.
+    pub core_count: usize,
+}
+
+/// Waits for all runtime core threads to exit.
+pub struct RuntimeJoinHandle {
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl RuntimeJoinHandle {
+    /// Block until all core threads have exited.
+    ///
+    /// Returns an error if any core thread panicked.
+    pub fn join(self) -> io::Result<()> {
+        for t in self.threads {
+            t.join().map_err(|_| {
+                io::Error::new(io::ErrorKind::Other, "monterey core thread panicked")
+            })?;
+        }
+        Ok(())
+    }
+}

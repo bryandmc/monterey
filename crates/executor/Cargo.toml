@@ -1,0 +1,13 @@
+[package]
+name = "monterey-executor"
+description = "Async task executor for the monterey runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+slab.workspace = true
+io-uring.workspace = true
+nix.workspace = true
+monterey-reactor.workspace = true
+monterey-buffers.workspace = true

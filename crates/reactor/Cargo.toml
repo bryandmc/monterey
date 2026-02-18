@@ -1,0 +1,12 @@
+[package]
+name = "monterey-reactor"
+description = "io_uring reactor for the monterey runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+io-uring.workspace = true
+libc.workspace = true
+nix.workspace = true
+monterey-buffers.workspace = true

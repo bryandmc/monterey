@@ -1,0 +1,55 @@
+[workspace]
+members = [
+    "crates/runtime",
+    "crates/reactor",
+    "crates/executor",
+    "crates/nvme",
+    "crates/buffers",
+    "crates/net",
+    "crates/channel",
+    "crates/sync",
+    "crates/fs",
+    "crates/timer",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = []
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/example/monterey"
+rust-version = "1.75"
+
+[workspace.dependencies]
+# io_uring bindings
+io-uring = "0.7"
+
+# System / libc
+libc = "0.2"
+nix = { version = "0.29", features = ["sched", "mman", "signal"] }
+
+# Data structures
+slab = "0.4"
+bitflags = "2"
+
+# Async utilities
+futures = "0.3"
+futures-util = "0.3"
+
+# Internal crates
+monterey-reactor  = { path = "crates/reactor" }
+monterey-executor = { path = "crates/executor" }
+monterey-buffers  = { path = "crates/buffers" }
+monterey-nvme     = { path = "crates/nvme" }
+monterey-net      = { path = "crates/net" }
+monterey-channel  = { path = "crates/channel" }
+monterey-sync     = { path = "crates/sync" }
+monterey-fs       = { path = "crates/fs" }
+monterey-timer    = { path = "crates/timer" }
+monterey-runtime  = { path = "crates/runtime" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3

@@ -1,0 +1,12 @@
+[package]
+name = "monterey-net"
+description = "Network I/O for the monterey runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+io-uring.workspace = true
+monterey-reactor.workspace = true
+monterey-buffers.workspace = true

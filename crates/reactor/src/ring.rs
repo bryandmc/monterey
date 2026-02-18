@@ -1,0 +1,667 @@
+//! io_uring ring setup, configuration, and the core `Reactor` type.
+
+use std::io;
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use io_uring::{squeue, cqueue, types};
+
+/// The main ring type — uses 128-byte SQEs for URING_CMD (NVMe passthrough).
+type MainRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry>;
+/// The IOPOLL ring type — 128-byte SQEs for potential NVMe admin commands.
+type IoPollRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry>;
+
+use monterey_buffers::BufferPool;
+
+use crate::cqe::{
+    CompletionMap, CompletionSlot, OpType, RawCqe, decode_user_data, encode_user_data,
+};
+use crate::registered::{FixedFd, FixedFileTable};
+
+/// Batch size for staged CQE collection.
+/// Stack-allocated; must be ≥ ring CQ size for a full drain in one pass.
+const CQE_BATCH: usize = 256;
+
+// ── Ring configuration ────────────────────────────────────────────────────────
+
+/// Configuration for one core's io_uring rings.
+#[derive(Clone, Debug)]
+pub struct RingConfig {
+    /// SQ/CQ ring size for the main ring (power of 2). Default: 1024.
+    pub ring_size: u32,
+
+    /// SQPOLL configuration. Default: `None` (disabled).
+    ///
+    /// SQPOLL dedicates a kernel thread per ring, eliminating `io_uring_enter()`
+    /// syscalls at the cost of one full CPU core. Only enable when sustaining
+    /// >500K IOPS per core and you have cores to spare.
+    pub sqpoll: Option<SqPollConfig>,
+
+    /// IOPOLL ring configuration for O_DIRECT file I/O.
+    /// When enabled, O_DIRECT reads/writes are routed to a dedicated ring with
+    /// kernel-polled completions, eliminating interrupt overhead.
+    /// Default: `Some(IoPollConfig::default())`.
+    pub iopoll: Option<IoPollConfig>,
+
+    /// Mid-turn SQE flush threshold. Default: 64.
+    ///
+    /// SQEs are always flushed at end-of-turn. This threshold triggers
+    /// additional mid-turn flushes for pipeline-heavy workloads.
+    /// Set to `usize::MAX` to disable, `1` for per-SQE flushing.
+    pub submit_threshold: usize,
+
+    /// Maximum number of fixed file slots. Default: 1024.
+    pub max_fixed_files: usize,
+}
+
+impl Default for RingConfig {
+    fn default() -> Self {
+        Self {
+            ring_size: 1024,
+            sqpoll: None,
+            iopoll: Some(IoPollConfig::default()),
+            submit_threshold: 64,
+            max_fixed_files: 1024,
+        }
+    }
+}
+
+/// SQPOLL kernel thread configuration.
+#[derive(Clone, Debug)]
+pub struct SqPollConfig {
+    /// Kernel thread idle timeout in milliseconds before it sleeps.
+    pub idle_ms: u32,
+    /// Optional CPU affinity for the kernel SQ poll thread.
+    pub cpu_affinity: Option<u32>,
+}
+
+/// IOPOLL ring configuration.
+#[derive(Clone, Debug)]
+pub struct IoPollConfig {
+    /// SQ/CQ ring size for the IOPOLL ring (power of 2). Default: 256.
+    pub ring_size: u32,
+}
+
+impl Default for IoPollConfig {
+    fn default() -> Self {
+        Self { ring_size: 256 }
+    }
+}
+
+// ── Cross-core ring fd table ───────────────────────────────────────────────────
+
+/// Shared table of main ring fds, one per core.
+/// Populated during runtime bootstrap before the event loops begin.
+pub struct RingFdTable {
+    fds: Vec<AtomicI32>,
+}
+
+impl RingFdTable {
+    pub fn new(core_count: usize) -> Self {
+        Self {
+            fds: (0..core_count).map(|_| AtomicI32::new(-1)).collect(),
+        }
+    }
+
+    /// Called by each core during init, before entering the event loop.
+    pub fn publish(&self, core_id: usize, ring_fd: RawFd) {
+        self.fds[core_id].store(ring_fd, Ordering::Release);
+    }
+
+    /// Called after all cores have published. Returns the fd for a peer core.
+    pub fn get(&self, core_id: usize) -> RawFd {
+        self.fds[core_id].load(Ordering::Acquire)
+    }
+
+    /// Returns the number of cores in the table.
+    pub fn len(&self) -> usize {
+        self.fds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fds.is_empty()
+    }
+}
+
+// ── Reactor ───────────────────────────────────────────────────────────────────
+
+/// Per-core io_uring reactor.
+///
+/// Owns the main ring (and optionally the IOPOLL ring), the fixed file table,
+/// the completion map, and submission batching state.
+///
+/// `Reactor` is `!Send` — it lives entirely on one core thread.
+pub struct Reactor {
+    /// Main ring — handles NVMe passthrough, network, timers, MSG_RING.
+    ring: MainRing,
+
+    /// Optional IOPOLL ring — dedicated to O_DIRECT file I/O.
+    iopoll_ring: Option<IoPollRing>,
+
+    /// Fixed file table — registered fds referenced by index in SQEs.
+    fixed_files: FixedFileTable,
+
+    /// Pending SQE count for the main ring (mid-turn flush tracking).
+    pending_sqes: usize,
+
+    /// Pending SQE count for the IOPOLL ring.
+    pending_iopoll_sqes: usize,
+
+    /// Mid-turn flush trigger threshold.
+    submit_threshold: usize,
+
+    /// Completion dispatch map — maps user_data to CompletionSlots.
+    completion_map: CompletionMap,
+
+    /// Monotonically increasing counter for generating unique user_data tokens.
+    next_token: u64,
+
+    /// Current core ID.
+    core_id: usize,
+
+    /// Approximate count of in-flight IOPOLL operations.
+    iopoll_inflight: usize,
+}
+
+impl Reactor {
+    /// Create and initialize the reactor for the given core.
+    pub fn new(core_id: usize, config: &RingConfig) -> io::Result<Self> {
+        // Build the main ring with all unconditional flags.
+        let main_ring = Self::build_main_ring(config)?;
+
+        // Optionally build the IOPOLL ring.
+        let iopoll_ring = config
+            .iopoll
+            .as_ref()
+            .map(Self::build_iopoll_ring)
+            .transpose()?;
+
+        Ok(Self {
+            ring: main_ring,
+            iopoll_ring,
+            fixed_files: FixedFileTable::new(config.max_fixed_files),
+            pending_sqes: 0,
+            pending_iopoll_sqes: 0,
+            submit_threshold: config.submit_threshold,
+            completion_map: CompletionMap::new(),
+            next_token: 1,
+            core_id,
+            iopoll_inflight: 0,
+        })
+    }
+
+    fn build_main_ring(config: &RingConfig) -> io::Result<MainRing> {
+        // Use IoUring::<Entry128, Entry> to enable 128-byte SQEs (for URING_CMD).
+        // IORING_SETUP_SQE128 and IORING_SETUP_CQE32 are set automatically by
+        // the type parameters Entry128 and Entry32 respectively.
+        let mut builder = MainRing::builder();
+        // Unconditional flags (Linux 6.7+ required):
+        builder
+            .setup_single_issuer()    // IORING_SETUP_SINGLE_ISSUER — single-thread optimization
+            .setup_defer_taskrun();   // IORING_SETUP_DEFER_TASKRUN — explicit completion control
+
+        if let Some(ref sq) = config.sqpoll {
+            builder.setup_sqpoll(sq.idle_ms);
+            if let Some(cpu) = sq.cpu_affinity {
+                builder.setup_sqpoll_cpu(cpu);
+            }
+        }
+
+        builder.build(config.ring_size)
+    }
+
+    fn build_iopoll_ring(config: &IoPollConfig) -> io::Result<IoPollRing> {
+        IoPollRing::builder()
+            .setup_iopoll()           // IORING_SETUP_IOPOLL — kernel polls for completions
+            .setup_single_issuer()
+            .build(config.ring_size)
+    }
+
+    /// Return the raw fd of the main ring (for cross-core MSG_RING).
+    pub fn ring_fd(&self) -> RawFd {
+        // AsRawFd is implemented for IoUring<S, C> in the io-uring crate.
+        use std::os::unix::io::AsRawFd as _;
+        self.ring.as_raw_fd()
+    }
+
+    /// Register file descriptors with the ring. Returns `FixedFd` handles.
+    pub fn register_files(&mut self, fds: &[RawFd]) -> io::Result<Vec<FixedFd>> {
+        let mut result = Vec::with_capacity(fds.len());
+        for &fd in fds {
+            let fixed = self
+                .fixed_files
+                .insert(fd)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "fixed file table full"))?;
+            result.push(fixed);
+        }
+        let raw = self.fixed_files.as_raw_fds();
+        self.ring.submitter().register_files(&raw)?;
+        Ok(result)
+    }
+
+    /// Register a buffer pool with the ring.
+    /// After this call, buffers in the pool can be referenced by index in SQEs.
+    pub fn register_buffers(&mut self, pool: &dyn BufferPool) -> io::Result<()> {
+        let iovecs = pool.as_iovecs();
+        // SAFETY: iovecs are valid for the lifetime of the pool.
+        unsafe {
+            self.ring.submitter().register_buffers(
+                &iovecs
+                    .iter()
+                    .map(|v| libc::iovec {
+                        iov_base: v.iov_base,
+                        iov_len: v.iov_len,
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+        }
+        Ok(())
+    }
+
+    // ── Completion slot management ────────────────────────────────────────────
+
+    /// Allocate a new user_data token and register a CompletionSlot.
+    /// Returns `(user_data, slot)`.
+    pub fn register_completion(
+        &mut self,
+        task_id: usize,
+    ) -> (u64, Rc<CompletionSlot>) {
+        let ud = encode_user_data(OpType::Io, 0, task_id);
+        let slot = CompletionSlot::new();
+        self.completion_map.insert(ud, slot.clone());
+        (ud, slot)
+    }
+
+    /// Allocate the next unique user_data token for the given op type.
+    pub fn next_user_data(&mut self, op: OpType) -> u64 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1);
+        // Encode token in the task_id field; op type in high bits.
+        encode_user_data(op, 0, token as usize)
+    }
+
+    // ── SQE submission ────────────────────────────────────────────────────────
+
+    /// Push an SQE into the main ring's submission queue and conditionally flush.
+    ///
+    /// Converts the 64-byte `Entry` to a 128-byte `Entry128` (the ring's native
+    /// SQE size). The extra 64 bytes are zeroed automatically.
+    pub fn push_sqe(&mut self, sqe: squeue::Entry) {
+        let sqe128 = squeue::Entry128::from(sqe);
+        unsafe {
+            self.ring
+                .submission()
+                .push(&sqe128)
+                .expect("SQ full — ring_size too small");
+        }
+        self.pending_sqes += 1;
+
+        if self.pending_sqes >= self.submit_threshold {
+            self.submit().expect("mid-turn submit failed");
+        }
+    }
+
+    /// Push a 128-byte SQE (for URING_CMD / NVMe passthrough).
+    pub fn push_sqe128(&mut self, sqe: squeue::Entry128) {
+        unsafe {
+            self.ring
+                .submission()
+                .push(&sqe)
+                .expect("SQ full — ring_size too small");
+        }
+        self.pending_sqes += 1;
+
+        if self.pending_sqes >= self.submit_threshold {
+            self.submit().expect("mid-turn submit failed");
+        }
+    }
+
+    /// Push an SQE into the IOPOLL ring (for O_DIRECT file I/O).
+    pub fn push_sqe_iopoll(&mut self, sqe: squeue::Entry) {
+        let sqe128 = squeue::Entry128::from(sqe);
+        if let Some(ref mut iopoll) = self.iopoll_ring {
+            unsafe {
+                iopoll
+                    .submission()
+                    .push(&sqe128)
+                    .expect("IOPOLL SQ full");
+            }
+            self.pending_iopoll_sqes += 1;
+            self.iopoll_inflight += 1;
+        } else {
+            // Fallback: send to main ring.
+            self.push_sqe128(sqe128);
+        }
+    }
+
+    /// Flush all pending SQEs on the main ring.
+    pub fn submit(&mut self) -> io::Result<usize> {
+        if self.pending_sqes == 0 {
+            return Ok(0);
+        }
+        let n = self.ring.submit()?;
+        self.pending_sqes = 0;
+        Ok(n)
+    }
+
+    /// Flush all pending SQEs on the IOPOLL ring.
+    pub fn submit_iopoll(&mut self) -> io::Result<usize> {
+        if let Some(ref mut iopoll) = self.iopoll_ring {
+            if self.pending_iopoll_sqes == 0 {
+                return Ok(0);
+            }
+            let n = iopoll.submit()?;
+            self.pending_iopoll_sqes = 0;
+            Ok(n)
+        } else {
+            Ok(0)
+        }
+    }
+
+    /// Submit and block until at least `min` completions arrive on the main ring.
+    pub fn submit_and_wait(&mut self, min: usize) -> io::Result<usize> {
+        self.ring.submit_and_wait(min)
+    }
+
+    /// Submit and block with a timeout.
+    ///
+    /// Submits a `IORING_OP_TIMEOUT` SQE that fires after `timeout`, then
+    /// blocks until at least `min` completions arrive. The timeout CQE itself
+    /// counts towards `min`, so the call returns no later than `timeout` even
+    /// if no real I/O completes. Any stale timeout CQEs that arrive on
+    /// subsequent polls are silently discarded (user_data = 0, no slot).
+    pub fn submit_and_wait_timeout(
+        &mut self,
+        min: usize,
+        timeout: Duration,
+    ) -> io::Result<usize> {
+        let ts = types::Timespec::new()
+            .sec(timeout.as_secs())
+            .nsec(timeout.subsec_nanos());
+
+        // SAFETY: `ts` is live for the entire duration of this function,
+        // which includes the io_uring_enter syscall inside submit_and_wait.
+        // The kernel reads the Timespec value synchronously at submission.
+        let timeout_sqe = io_uring::opcode::Timeout::new(&ts as *const types::Timespec)
+            .build()
+            .user_data(0); // Not tracked in the completion_map.
+
+        self.push_sqe(timeout_sqe);
+        self.ring.submit_and_wait(min)
+    }
+
+    /// True if there are SQEs queued but not yet submitted on the main ring.
+    pub fn has_pending(&self) -> bool {
+        self.pending_sqes > 0
+    }
+
+    /// True if there are SQEs queued on the IOPOLL ring.
+    pub fn has_pending_iopoll(&self) -> bool {
+        self.pending_iopoll_sqes > 0
+    }
+
+    /// True if there are in-flight operations on the IOPOLL ring.
+    pub fn has_iopoll_inflight(&self) -> bool {
+        self.iopoll_inflight > 0
+    }
+
+    // ── Completion polling ────────────────────────────────────────────────────
+
+    /// Poll for completions from both rings and dispatch to waiting tasks.
+    /// Returns the total number of completions processed.
+    ///
+    /// Uses a staged-drain strategy to avoid borrow conflicts:
+    /// collect raw CQE integers → drop ring borrow → dispatch via completion_map.
+    ///
+    /// `wake_fn(task_id)` is called to wake a local task.
+    /// `msg_fn(result, payload)` is called for each MSG_RING CQE (cross-core message).
+    pub fn poll_completions<F, G>(&mut self, mut wake_fn: F, mut msg_fn: G) -> usize
+    where
+        F: FnMut(usize),
+        G: FnMut(i32, u64),
+    {
+        let mut total = 0;
+
+        // ── Phase 1: Main ring ──────────────────────────────────────────────
+        self.ring.completion().sync();
+        total += self.collect_and_dispatch_main(&mut wake_fn, &mut msg_fn);
+
+        // ── Phase 2: IOPOLL ring ────────────────────────────────────────────
+        if self.iopoll_ring.is_some() {
+            // Non-blocking poll: ask the kernel to check the block device queue.
+            if let Some(ref mut iopoll) = self.iopoll_ring {
+                let _ = iopoll.submit(); // 0 min_complete → non-blocking
+                iopoll.completion().sync();
+            }
+            total += self.collect_and_dispatch_iopoll(&mut wake_fn, &mut msg_fn);
+        }
+
+        total
+    }
+
+    fn collect_and_dispatch_main<F, G>(&mut self, wake_fn: &mut F, msg_fn: &mut G) -> usize
+    where
+        F: FnMut(usize),
+        G: FnMut(i32, u64),
+    {
+        let mut batch = [RawCqe::default(); CQE_BATCH];
+        let mut total = 0;
+
+        loop {
+            let n = {
+                let mut cq = self.ring.completion();
+                let mut i = 0;
+                for cqe in cq.by_ref().take(CQE_BATCH) {
+                    batch[i] = RawCqe {
+                        user_data: cqe.user_data(),
+                        result: cqe.result(),
+                        flags: cqe.flags(),
+                    };
+                    i += 1;
+                }
+                i
+            }; // cq borrow dropped here.
+
+            if n == 0 {
+                break;
+            }
+
+            for raw in &batch[..n] {
+                self.dispatch_cqe(raw, wake_fn, msg_fn);
+            }
+
+            total += n;
+
+            if n < CQE_BATCH {
+                break;
+            }
+        }
+
+        total
+    }
+
+    fn collect_and_dispatch_iopoll<F, G>(&mut self, wake_fn: &mut F, msg_fn: &mut G) -> usize
+    where
+        F: FnMut(usize),
+        G: FnMut(i32, u64),
+    {
+        let mut batch = [RawCqe::default(); CQE_BATCH];
+        let mut total = 0;
+
+        loop {
+            let n = {
+                let iopoll = match self.iopoll_ring.as_mut() {
+                    Some(r) => r,
+                    None => break,
+                };
+                let mut i = 0;
+                for cqe in iopoll.completion().by_ref().take(CQE_BATCH) {
+                    batch[i] = RawCqe {
+                        user_data: cqe.user_data(),
+                        result: cqe.result(),
+                        flags: cqe.flags(),
+                    };
+                    i += 1;
+                }
+                i
+            }; // iopoll borrow dropped.
+
+            if n == 0 {
+                break;
+            }
+
+            for raw in &batch[..n] {
+                self.dispatch_cqe(raw, wake_fn, msg_fn);
+                if self.iopoll_inflight > 0 {
+                    self.iopoll_inflight -= 1;
+                }
+            }
+
+            total += n;
+
+            if n < CQE_BATCH {
+                break;
+            }
+        }
+
+        total
+    }
+
+    fn dispatch_cqe<F, G>(&mut self, raw: &RawCqe, wake_fn: &mut F, msg_fn: &mut G)
+    where
+        F: FnMut(usize),
+        G: FnMut(i32, u64),
+    {
+        // MSG_RING CQEs are identified by IORING_CQE_F_MSG_RING (bit 24) in
+        // the CQE flags field. When this bit is set, the user_data and result
+        // fields carry the cross-core message payload and type respectively —
+        // NOT our encoded token — so we must check the flag FIRST.
+        const IORING_CQE_F_MSG_RING: u32 = 1 << 24;
+        if raw.flags & IORING_CQE_F_MSG_RING != 0 {
+            msg_fn(raw.result, raw.user_data);
+            return;
+        }
+
+        let (op, _buf_idx, task_id) = decode_user_data(raw.user_data);
+
+        match op {
+            OpType::MsgRing => {
+                // Sender-side CQE confirming the MSG_RING SQE was processed.
+                // user_data = encode_user_data(OpType::MsgRing, 0, 0) — no task to wake.
+            }
+            OpType::Timeout | OpType::Io | OpType::FutexWait => {
+                if let Some(slot) = self.completion_map.remove(raw.user_data) {
+                    slot.store(raw.result, raw.flags);
+                    wake_fn(task_id);
+                }
+                // No slot found → stale, cancelled, or internal CQE → discard.
+            }
+        }
+    }
+
+    // ── Timer operations ──────────────────────────────────────────────────────
+
+    /// Submit an `IORING_OP_TIMEOUT` SQE for `deadline`.
+    /// Returns the `(user_data, CompletionSlot)` pair.
+    pub fn submit_timeout(
+        &mut self,
+        deadline: std::time::Instant,
+        waker: &std::task::Waker,
+    ) -> (u64, Rc<CompletionSlot>) {
+        let slot = CompletionSlot::new();
+        slot.poll_register_waker(waker);
+
+        let user_data = self.next_user_data(OpType::Timeout);
+        self.completion_map.insert(user_data, slot.clone());
+
+        let ts = instant_to_timespec(deadline);
+
+        let sqe = io_uring::opcode::Timeout::new(&ts as *const types::Timespec)
+            .flags(io_uring::types::TimeoutFlags::ABS)
+            .build()
+            .user_data(user_data);
+
+        self.push_sqe(sqe);
+        (user_data, slot)
+    }
+
+    /// Submit `IORING_OP_ASYNC_CANCEL` targeting `user_data`.
+    pub fn cancel_op(&mut self, user_data: u64) {
+        // Remove the slot immediately so dispatch_cqe() discards the
+        // eventual -ECANCELED CQE without trying to wake a dead task.
+        self.completion_map.remove(user_data);
+
+        let sqe = io_uring::opcode::AsyncCancel::new(user_data)
+            .build()
+            .user_data(0); // We don't care about the cancel CQE.
+
+        self.push_sqe(sqe);
+    }
+
+    /// Update the deadline of an in-flight timer.
+    pub fn update_timeout(
+        &mut self,
+        user_data: u64,
+        new_deadline: std::time::Instant,
+    ) -> io::Result<()> {
+        let ts = instant_to_timespec(new_deadline);
+        let sqe = io_uring::opcode::TimeoutUpdate::new(user_data, &ts as *const types::Timespec)
+            .flags(io_uring::types::TimeoutFlags::ABS)
+            .build()
+            .user_data(0);
+        self.push_sqe(sqe);
+        Ok(())
+    }
+
+    /// True if the IOPOLL ring is configured.
+    pub fn has_iopoll(&self) -> bool {
+        self.iopoll_ring.is_some()
+    }
+
+    pub fn core_id(&self) -> usize {
+        self.core_id
+    }
+
+    /// Insert a completion slot into the map (used by `LinkedChain`).
+    pub fn completion_map_insert(&mut self, user_data: u64, slot: Rc<CompletionSlot>) {
+        self.completion_map.insert(user_data, slot);
+    }
+
+    /// Send a cross-core message to another core via `IORING_OP_MSG_RING`.
+    ///
+    /// `msg_type` is encoded as the target CQE `res` field.
+    /// `payload` is encoded as the target CQE `user_data` field.
+    pub fn send_msg(&mut self, target_ring_fd: RawFd, msg_type: u32, payload: u64) {
+        // CQE_FLAG_MSG_RING (bit 24) lets the receiver distinguish MSG_RING
+        // completions from I/O completions on the target core.
+        const CQE_FLAG_MSG_RING: u32 = 1 << 24;
+        let sqe = crate::sqe::msg_ring(target_ring_fd, msg_type as i32, payload, CQE_FLAG_MSG_RING)
+            .user_data(encode_user_data(OpType::MsgRing, 0, 0));
+        self.push_sqe(sqe);
+    }
+}
+
+// ── Timespec conversion ────────────────────────────────────────────────────────
+
+/// Convert a `std::time::Instant` to an absolute `CLOCK_MONOTONIC` timespec
+/// in the format expected by io_uring's `IORING_OP_TIMEOUT`.
+pub fn instant_to_timespec(deadline: std::time::Instant) -> types::Timespec {
+    let now_instant = std::time::Instant::now();
+    let mut raw_ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut raw_ts) };
+
+    let remaining = deadline.saturating_duration_since(now_instant);
+    let total_ns = (raw_ts.tv_sec as u64) * 1_000_000_000
+        + (raw_ts.tv_nsec as u64)
+        + remaining.as_nanos() as u64;
+
+    types::Timespec::new()
+        .sec(total_ns / 1_000_000_000)
+        .nsec((total_ns % 1_000_000_000) as u32)
+}

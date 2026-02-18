@@ -1,0 +1,35 @@
+//! io_uring reactor for the monterey runtime.
+//!
+//! The reactor owns one or two `io_uring` instances per core:
+//! - **Main ring**: handles NVMe passthrough, network, timers, cross-core MSG_RING.
+//! - **IOPOLL ring** (optional): dedicated to O_DIRECT file I/O with kernel-polled completions.
+
+#![allow(clippy::missing_safety_doc)]
+
+pub mod cqe;
+pub mod ring;
+pub mod registered;
+pub mod sqe;
+pub mod submit;
+pub mod chain;
+
+pub use ring::{Reactor, RingConfig, SqPollConfig, IoPollConfig, RingFdTable, instant_to_timespec};
+pub use cqe::{OpType, CompletionSlot, CompletionMap, RawCqe, encode_user_data, decode_user_data};
+pub use chain::{LinkedChain, ChainFuture, ChainError};
+pub use registered::{FixedFd, FixedFileTable};
+pub use submit::{YieldOnCompletion, check_io_result};
+
+/// Thread-local reference to the current core's reactor.
+/// Set by the core thread before entering the event loop.
+///
+/// Uses `Option` so the thread-local exists but is unset until the core initializes.
+thread_local! {
+    pub static CURRENT_REACTOR: std::cell::RefCell<Option<Reactor>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Thread-local reference to the ring fd table (for cross-core messaging).
+thread_local! {
+    pub static RING_FD_TABLE: std::cell::RefCell<Option<std::sync::Arc<RingFdTable>>> =
+        const { std::cell::RefCell::new(None) };
+}

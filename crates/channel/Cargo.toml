@@ -1,0 +1,8 @@
+[package]
+name = "monterey-channel"
+description = "Intra-core async channels for the monterey runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

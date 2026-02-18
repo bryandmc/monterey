@@ -1,0 +1,10 @@
+[package]
+name = "monterey-buffers"
+description = "Buffer management for the monterey runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+io-uring.workspace = true

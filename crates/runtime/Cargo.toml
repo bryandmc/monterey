@@ -1,0 +1,76 @@
+[package]
+name = "monterey"
+description = "Thread-per-core async runtime with io_uring and NVMe passthrough"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+nix.workspace = true
+slab.workspace = true
+futures.workspace = true
+io-uring.workspace = true
+monterey-reactor.workspace = true
+monterey-executor.workspace = true
+monterey-buffers.workspace = true
+monterey-nvme.workspace = true
+monterey-net.workspace = true
+monterey-channel.workspace = true
+monterey-sync.workspace = true
+monterey-fs.workspace = true
+monterey-timer.workspace = true
+
+[[example]]
+name = "hello_nvme"
+path = "../../examples/hello_nvme.rs"
+
+[[example]]
+name = "echo_server"
+path = "../../examples/echo_server.rs"
+
+[[example]]
+name = "tcp_proxy"
+path = "../../examples/tcp_proxy.rs"
+
+[[example]]
+name = "priority_tasks"
+path = "../../examples/priority_tasks.rs"
+
+[[example]]
+name = "multi_core_nvme"
+path = "../../examples/multi_core_nvme.rs"
+
+[[bench]]
+name = "nvme_iops"
+path = "../../benches/nvme_iops.rs"
+harness = false
+
+[[bench]]
+name = "task_spawn"
+path = "../../benches/task_spawn.rs"
+harness = false
+
+[[bench]]
+name = "scheduler"
+path = "../../benches/scheduler.rs"
+harness = false
+
+[[bench]]
+name = "msg_ring"
+path = "../../benches/msg_ring.rs"
+harness = false
+
+[[bench]]
+name = "chain"
+path = "../../benches/chain.rs"
+harness = false
+
+[[bench]]
+name = "channel"
+path = "../../benches/channel.rs"
+harness = false
+
+[[bin]]
+name = "nvme_bench"
+path = "../../tools/nvme_bench.rs"
