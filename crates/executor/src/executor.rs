@@ -129,6 +129,32 @@ impl Executor {
         self.task_count
     }
 
+    /// Drain all tasks from `other` into `self`, re-inserting and enqueuing them.
+    ///
+    /// Used by the event loop to adopt tasks spawned via `monterey::spawn()`
+    /// during task execution — those tasks land in the placeholder executor
+    /// stored in `CURRENT_EXECUTOR` and need to be transferred to the real
+    /// executor driving the event loop.
+    pub fn adopt_tasks_from(&mut self, other: &mut Executor) {
+        // Drain the slab in-order.
+        let task_ids: Vec<usize> = other.tasks.iter().map(|(id, _)| id).collect();
+        for old_id in task_ids {
+            let task = other.tasks.remove(old_id);
+            other.task_count -= 1;
+            let new_id = TaskId(self.tasks.vacant_key());
+            let adopted = Task {
+                id: new_id,
+                future: task.future,
+                state: TaskState::Ready,
+            };
+            self.tasks.insert(adopted);
+            self.scheduler.enqueue(new_id);
+            self.task_count += 1;
+        }
+        // Clear the other executor's scheduler (its entries are stale).
+        while other.scheduler.next().is_some() {}
+    }
+
     // ── Wake queue drain ─────────────────────────────────────────────────────
 
     /// Drain the thread-local wake queue into the ready queue.

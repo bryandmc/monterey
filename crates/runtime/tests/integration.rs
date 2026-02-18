@@ -7,9 +7,15 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use monterey::{
-    Runtime, RuntimeConfig,
+    Runtime, RuntimeConfig, RingConfig,
     bounded, sleep, timeout,
     open, OpenFlags,
+    read, write_direct, fsync, fdatasync,
+    rename, mkdir, unlink, rmdir, statx, StatxMask,
+    pipe, splice, SpliceFlags,
+    tcp_listen, tcp_connect, accept_once,
+    send, shutdown, close, Shutdown,
+    OwnedBuf,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -43,22 +49,28 @@ fn run_async_test<F>(f: impl Fn() -> F + Send + Sync + 'static)
 where
     F: std::future::Future<Output = ()> + 'static,
 {
+    run_async_test_with_config(RuntimeConfig::default(), f);
+}
+
+/// Like `run_async_test` but with a custom `RuntimeConfig`.
+fn run_async_test_with_config<F>(
+    mut config: RuntimeConfig,
+    f: impl Fn() -> F + Send + Sync + 'static,
+) where
+    F: std::future::Future<Output = ()> + 'static,
+{
     let done = Arc::new(AtomicBool::new(false));
     let done2 = done.clone();
 
-    let config = RuntimeConfig {
-        core_count: 1,
-        init_fn: Some(Arc::new(move || {
-            let done = done2.clone();
-            // Call f() by reference (Fn allows this), then move the resulting future.
-            let fut = f();
-            monterey::spawn(async move {
-                fut.await;
-                done.store(true, Ordering::SeqCst);
-            });
-        })),
-        ..RuntimeConfig::default()
-    };
+    config.core_count = 1;
+    config.init_fn = Some(Arc::new(move || {
+        let done = done2.clone();
+        let fut = f();
+        monterey::spawn(async move {
+            fut.await;
+            done.store(true, Ordering::SeqCst);
+        });
+    }));
 
     let (_handle, _join) = Runtime::start(config).expect("failed to start runtime");
     let start = std::time::Instant::now();
@@ -69,6 +81,17 @@ where
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(50));
+}
+
+/// Generate a unique temp file path for a test.
+fn test_path(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("monterey_test_{name}_{}", std::process::id()))
+}
+
+/// Find a free TCP port on localhost by binding to port 0.
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
 }
 
 #[test]
@@ -177,7 +200,7 @@ fn timeout_expires() {
 }
 
 #[test]
-#[ignore] // EBADF on write_direct — fixed fd registration issue, pre-existing runtime bug
+#[ignore] // write_direct routes to IOPOLL ring which requires O_DIRECT; see fs_write_read_roundtrip
 fn fs_open_read_write() {
     let done = Arc::new(AtomicBool::new(false));
     let done2 = done.clone();
@@ -224,4 +247,345 @@ fn fs_open_read_write() {
         std::thread::sleep(Duration::from_millis(10));
     }
     std::thread::sleep(Duration::from_millis(50));
+}
+
+// ── Filesystem integration tests ────────────────────────────────────────────
+
+#[test]
+fn fs_read_buffered() {
+    // Write a file with std::fs, then read it back via monterey::read().
+    let path = test_path("read_buffered");
+    let data = b"hello from buffered read test";
+    std::fs::write(&path, data).unwrap();
+
+    run_async_test(move || {
+        let path = path.clone();
+        async move {
+            let fd = open(&path, OpenFlags::read_only()).await.expect("open failed");
+            let result = read(fd, 0, data.len()).await.expect("read failed");
+            assert_eq!(&result, data);
+            close(fd).await.expect("close failed");
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+#[test]
+fn fs_write_read_roundtrip() {
+    // write_direct routes to IOPOLL ring when available, which requires O_DIRECT.
+    // Disable IOPOLL so write_direct uses the main ring and works on normal files.
+    let path = test_path("write_read_roundtrip");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(&path, OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }).await.expect("open failed");
+
+            let data = b"roundtrip write+read via monterey";
+            let buf = OwnedBuf::from_slice(data);
+            let written = write_direct(fd, 0, &buf).await.expect("write failed");
+            assert_eq!(written, data.len());
+
+            let result = read(fd, 0, data.len()).await.expect("read failed");
+            assert_eq!(&result, data);
+
+            close(fd).await.expect("close failed");
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+#[test]
+fn fs_open_nonexistent() {
+    run_async_test(|| async {
+        let path = std::path::Path::new("/tmp/monterey_test_nonexistent_file_that_does_not_exist");
+        let result = open(path, OpenFlags::read_only()).await;
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    });
+}
+
+#[test]
+fn fs_mkdir_statx_rmdir() {
+    let dir_path = test_path("mkdir_statx_rmdir");
+    let _ = std::fs::remove_dir(&dir_path);
+
+    run_async_test(move || {
+        let dir_path = dir_path.clone();
+        async move {
+            // Create directory.
+            mkdir(&dir_path, 0o755).await.expect("mkdir failed");
+
+            // Verify it's a directory via statx.
+            let st = statx(&dir_path, StatxMask::TYPE).await.expect("statx failed");
+            assert_eq!(
+                st.stx_mode as u32 & libc::S_IFMT,
+                libc::S_IFDIR,
+                "expected directory type"
+            );
+
+            // Remove it.
+            rmdir(&dir_path).await.expect("rmdir failed");
+
+            // Verify it's gone.
+            let result = statx(&dir_path, StatxMask::TYPE).await;
+            assert!(result.is_err(), "expected NotFound after rmdir");
+        }
+    });
+}
+
+#[test]
+fn fs_rename_unlink() {
+    let src = test_path("rename_src");
+    let dst = test_path("rename_dst");
+    std::fs::write(&src, b"rename me").unwrap();
+    let _ = std::fs::remove_file(&dst);
+
+    run_async_test(move || {
+        let src = src.clone();
+        let dst = dst.clone();
+        async move {
+            // Rename via monterey.
+            rename(&src, &dst).await.expect("rename failed");
+
+            // Verify destination exists.
+            let st = statx(&dst, StatxMask::SIZE).await.expect("statx dst failed");
+            assert_eq!(st.stx_size, 9); // "rename me" is 9 bytes
+
+            // Verify source is gone.
+            let result = statx(&src, StatxMask::TYPE).await;
+            assert!(result.is_err(), "source should be gone after rename");
+
+            // Unlink destination.
+            unlink(&dst).await.expect("unlink failed");
+
+            // Verify destination is gone.
+            let result = statx(&dst, StatxMask::TYPE).await;
+            assert!(result.is_err(), "destination should be gone after unlink");
+        }
+    });
+}
+
+#[test]
+fn fs_fsync_fdatasync() {
+    let path = test_path("fsync");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(&path, OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }).await.expect("open failed");
+
+            let buf = OwnedBuf::from_slice(b"fsync test data");
+            write_direct(fd, 0, &buf).await.expect("write failed");
+
+            // Both fsync and fdatasync should succeed without error.
+            fsync(fd).await.expect("fsync failed");
+            fdatasync(fd).await.expect("fdatasync failed");
+
+            close(fd).await.expect("close failed");
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+#[test]
+fn fs_pipe_splice() {
+    // Create a source file, splice it through a pipe to a destination file.
+    let src_path = test_path("splice_src");
+    let dst_path = test_path("splice_dst");
+    let data = b"data flowing through splice";
+    std::fs::write(&src_path, data).unwrap();
+    let _ = std::fs::remove_file(&dst_path);
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let src_path = src_path.clone();
+        let dst_path = dst_path.clone();
+        async move {
+            // Open source for reading.
+            let src_fd = open(&src_path, OpenFlags::read_only())
+                .await.expect("open src failed");
+
+            // Open destination for writing.
+            let dst_fd = open(&dst_path, OpenFlags {
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }).await.expect("open dst failed");
+
+            // Create a pipe.
+            let (pipe_r, pipe_w) = pipe().await.expect("pipe failed");
+
+            // Splice: source file → pipe write end.
+            let spliced = splice(
+                src_fd, Some(0),
+                pipe_w, None,
+                data.len(),
+                SpliceFlags::default(),
+            ).await.expect("splice src→pipe failed");
+            assert_eq!(spliced, data.len());
+
+            // Splice: pipe read end → destination file.
+            let spliced = splice(
+                pipe_r, None,
+                dst_fd, Some(0),
+                data.len(),
+                SpliceFlags::default(),
+            ).await.expect("splice pipe→dst failed");
+            assert_eq!(spliced, data.len());
+
+            close(src_fd).await.ok();
+            close(dst_fd).await.ok();
+            close(pipe_r).await.ok();
+            close(pipe_w).await.ok();
+
+            // Verify destination contents via std::fs.
+            let result = std::fs::read(&dst_path).unwrap();
+            assert_eq!(&result, data);
+
+            std::fs::remove_file(&src_path).ok();
+            std::fs::remove_file(&dst_path).ok();
+        }
+    });
+}
+
+// ── Network integration tests ───────────────────────────────────────────────
+
+#[test]
+fn tcp_connect_send_recv() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        // Start a listener.
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        // Spawn a client that connects and sends data.
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            let buf = OwnedBuf::from_slice(b"hello from client");
+            send(client, &buf).await.expect("send failed");
+            close(client).await.ok();
+        });
+
+        // Accept one connection and read the data.
+        let (conn, peer) = accept_once(listener).await.expect("accept_once failed");
+        assert_eq!(peer.ip(), std::net::Ipv4Addr::LOCALHOST);
+
+        let data = read(conn, 0, 1024).await.expect("read from conn failed");
+        assert_eq!(&data, b"hello from client");
+
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+#[test]
+fn tcp_echo() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        // Client: connect, send "ping", read response.
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            let buf = OwnedBuf::from_slice(b"ping");
+            send(client, &buf).await.expect("send failed");
+
+            // Read echo response.
+            let response = read(client, 0, 1024).await.expect("read response failed");
+            tx.send(response).await.ok();
+            close(client).await.ok();
+        });
+
+        // Server: accept, read, echo back.
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let data = read(conn, 0, 1024).await.expect("server read failed");
+        assert_eq!(&data, b"ping");
+
+        let echo_buf = OwnedBuf::from_slice(&data);
+        send(conn, &echo_buf).await.expect("echo send failed");
+        close(conn).await.ok();
+        close(listener).await.ok();
+
+        // Verify client received the echo.
+        let response = rx.recv().await.expect("channel recv failed");
+        assert_eq!(&response, b"ping");
+    });
+}
+
+#[test]
+fn tcp_shutdown_eof() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        // Client: connect, send data, shutdown write side.
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            let buf = OwnedBuf::from_slice(b"before shutdown");
+            send(client, &buf).await.expect("send failed");
+            shutdown(client, Shutdown::Write).await.expect("shutdown failed");
+            // Keep client alive long enough for server to read EOF.
+            sleep(Duration::from_millis(100)).await;
+            close(client).await.ok();
+        });
+
+        // Server: accept, read data, then read again to see EOF (0 bytes).
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+
+        let data = read(conn, 0, 1024).await.expect("server read failed");
+        assert_eq!(&data, b"before shutdown");
+
+        // After client shutdown(Write), server should see EOF (empty read).
+        let eof = read(conn, 0, 1024).await.expect("server read eof failed");
+        assert!(eof.is_empty(), "expected EOF (empty read), got {} bytes", eof.len());
+
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
 }
