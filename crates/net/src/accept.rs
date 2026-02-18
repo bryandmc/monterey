@@ -1,12 +1,12 @@
 //! Multishot accept stream.
 
-use std::collections::VecDeque;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::rc::Rc;
+use std::task::{Context, Poll};
 
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, MultiShotSlot, CURRENT_REACTOR};
 use monterey_reactor::submit::check_io_result;
 
 /// Start a multishot accept on a listening socket.
@@ -15,11 +15,13 @@ use monterey_reactor::submit::check_io_result;
 /// A single SQE is submitted; the kernel generates a CQE per connection.
 /// Cancelled automatically when the `AcceptStream` is dropped.
 pub fn accept(listener: FixedFd) -> AcceptStream {
-    let user_data = CURRENT_REACTOR.with(|r| {
+    let (user_data, slot) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("accept: reactor not initialized");
 
         let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
+        let slot = MultiShotSlot::new();
+        reactor.multishot_insert(ud, slot.clone());
 
         let sqe = io_uring::opcode::AcceptMulti::new(
             io_uring::types::Fixed(listener.index()),
@@ -28,15 +30,13 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        ud
+        (ud, slot)
     });
 
     AcceptStream {
         listener,
         user_data,
-        pending: VecDeque::new(),
-        waker: None,
-        done: false,
+        slot,
     }
 }
 
@@ -110,10 +110,30 @@ pub(crate) fn parse_sockaddr(
             }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "accept_once: unsupported address family",
+                "unsupported address family",
             )),
         }
     }
+}
+
+/// Retrieve the peer address of a connected socket via `getpeername(2)`.
+///
+/// No io_uring opcode exists for this, so it uses a synchronous libc call
+/// (same exception category as `setsockopt`).
+fn getpeername(raw_fd: i32) -> io::Result<SocketAddr> {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getpeername(
+            raw_fd,
+            &mut storage as *mut _ as *mut libc::sockaddr,
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    parse_sockaddr(&storage, len)
 }
 
 /// A stream of incoming TCP connections from a multishot accept.
@@ -122,32 +142,48 @@ pub(crate) fn parse_sockaddr(
 pub struct AcceptStream {
     listener: FixedFd,
     user_data: u64,
-    pending: VecDeque<io::Result<(FixedFd, SocketAddr)>>,
-    waker: Option<Waker>,
-    done: bool,
+    slot: Rc<MultiShotSlot>,
 }
 
 impl AcceptStream {
     /// Poll for the next accepted connection.
     pub fn poll_next(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<(FixedFd, SocketAddr)>>> {
-        if let Some(item) = self.pending.pop_front() {
-            return Poll::Ready(Some(item));
-        }
-        if self.done {
-            return Poll::Ready(None);
-        }
-        self.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
+        match self.slot.poll_next(cx) {
+            Poll::Ready(Some(raw)) => {
+                if raw.result < 0 {
+                    return Poll::Ready(Some(Err(
+                        io::Error::from_raw_os_error(-raw.result),
+                    )));
+                }
 
-    /// Deliver a new connection from the reactor's CQE handler.
-    pub(crate) fn deliver(&mut self, result: io::Result<(FixedFd, SocketAddr)>) {
-        self.pending.push_back(result);
-        if let Some(w) = self.waker.take() {
-            w.wake();
+                let raw_fd = raw.result;
+
+                // Register the new fd as a fixed fd.
+                let fixed = match CURRENT_REACTOR.with(|r| {
+                    r.borrow_mut()
+                        .as_mut()
+                        .unwrap()
+                        .register_files(&[raw_fd])
+                }) {
+                    Ok(fds) => fds[0],
+                    Err(e) => return Poll::Ready(Some(Err(e))),
+                };
+
+                // AcceptMulti CQEs don't carry the peer address, so we
+                // retrieve it via getpeername(2) (synchronous, no io_uring
+                // opcode exists for this).
+                let peer = match getpeername(raw_fd) {
+                    Ok(addr) => addr,
+                    Err(e) => return Poll::Ready(Some(Err(e))),
+                };
+
+                Poll::Ready(Some(Ok((fixed, peer))))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
         }
     }
 }

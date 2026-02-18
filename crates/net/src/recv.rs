@@ -1,12 +1,12 @@
 //! Multishot recv stream using provided buffer rings.
 
-use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll, Waker};
+use std::rc::Rc;
+use std::task::{Context, Poll};
 
 use monterey_buffers::ProvidedBufRef;
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, MultiShotSlot, CURRENT_REACTOR};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 /// Start a multishot recv on a socket using the provided buffer ring.
@@ -14,33 +14,30 @@ use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 /// Returns a stream that yields a `ProvidedBufRef` per incoming message.
 /// Cancelled automatically when the `RecvStream` is dropped.
 pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
-    let user_data = CURRENT_REACTOR.with(|r| {
+    let (user_data, slot) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("recv: reactor not initialized");
 
         let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
+        let slot = MultiShotSlot::new();
+        reactor.multishot_insert(ud, slot.clone());
 
-        // IORING_OP_RECV with IORING_RECV_MULTISHOT flag.
-        let sqe = io_uring::opcode::Recv::new(
+        let sqe = io_uring::opcode::RecvMulti::new(
             io_uring::types::Fixed(fd.index()),
-            std::ptr::null_mut(),
-            0,
+            buf_group,
         )
-        .buf_group(buf_group)
         .build()
-        .flags(io_uring::squeue::Flags::BUFFER_SELECT)
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        ud
+        (ud, slot)
     });
 
     RecvStream {
         fd,
         user_data,
-        pending: VecDeque::new(),
-        waker: None,
-        done: false,
+        buf_group,
+        slot,
     }
 }
 
@@ -85,25 +82,37 @@ pub async fn recv_once(fd: FixedFd, buf_group: u16) -> io::Result<ProvidedBufRef
 pub struct RecvStream {
     fd: FixedFd,
     user_data: u64,
-    pending: VecDeque<io::Result<ProvidedBufRef>>,
-    waker: Option<Waker>,
-    done: bool,
+    buf_group: u16,
+    slot: Rc<MultiShotSlot>,
 }
 
 impl RecvStream {
     /// Poll for the next received message.
     pub fn poll_next(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<ProvidedBufRef>>> {
-        if let Some(item) = self.pending.pop_front() {
-            return Poll::Ready(Some(item));
+        match self.slot.poll_next(cx) {
+            Poll::Ready(Some(raw)) => {
+                if raw.result < 0 {
+                    return Poll::Ready(Some(Err(
+                        io::Error::from_raw_os_error(-raw.result),
+                    )));
+                }
+
+                let len = raw.result as usize;
+                // The kernel puts the selected buffer ID in CQE flags bits 31..16.
+                let buf_id = (raw.flags >> 16) as u16;
+
+                // TODO: look up the actual buffer pointer from the provided buf ring.
+                // For now, return a placeholder.
+                Poll::Ready(Some(Ok(
+                    ProvidedBufRef::from_cqe(std::ptr::null(), len, self.buf_group, buf_id),
+                )))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
         }
-        if self.done {
-            return Poll::Ready(None);
-        }
-        self.waker = Some(cx.waker().clone());
-        Poll::Pending
     }
 }
 
