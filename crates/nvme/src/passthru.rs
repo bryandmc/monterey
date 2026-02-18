@@ -56,7 +56,11 @@ async fn nvme_passthru_inner(
         .build()
         .user_data(ud);
 
-        reactor.push_sqe128(sqe);
+        if cmd_type == NVME_URING_CMD_IO && reactor.has_iopoll() {
+            reactor.push_sqe128_iopoll(sqe);
+        } else {
+            reactor.push_sqe128(sqe);
+        }
         slot
     });
 

@@ -366,6 +366,20 @@ impl Reactor {
         }
     }
 
+    /// Push a 128-byte SQE into the IOPOLL ring (for NVMe passthrough I/O).
+    /// Falls back to the main ring if IOPOLL is not configured.
+    pub fn push_sqe128_iopoll(&mut self, sqe: squeue::Entry128) {
+        if let Some(ref mut iopoll) = self.iopoll_ring {
+            unsafe {
+                iopoll.submission().push(&sqe).expect("IOPOLL SQ full");
+            }
+            self.pending_iopoll_sqes += 1;
+            self.iopoll_inflight += 1;
+        } else {
+            self.push_sqe128(sqe);
+        }
+    }
+
     /// Flush all pending SQEs on the main ring.
     pub fn submit(&mut self) -> io::Result<usize> {
         if self.pending_sqes == 0 {
