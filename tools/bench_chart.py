@@ -4,8 +4,10 @@
 Usage:
     python3 tools/bench_chart.py                        # default input
     python3 tools/bench_chart.py path/to/results.json   # custom input
+    python3 tools/bench_chart.py results.json --output report.html
 """
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -17,6 +19,11 @@ COLORS = {
     "channel":  "#50C878",
     "timer":    "#E8963E",
     "io":       "#9B59B6",
+    "buffered": "#4A90D9",
+    "direct":   "#E05555",
+    "metadata": "#50C878",
+    "sync":     "#E8963E",
+    "splice":   "#9B59B6",
 }
 
 DEFAULT_COLOR = "#888888"
@@ -198,12 +205,27 @@ def generate_html(data: dict) -> str:
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
+def _derive_output_path(input_path: Path) -> Path:
+    """Derive output path from input: bench-foo-results.json -> bench-foo-report.html."""
+    stem = input_path.stem  # e.g. "bench-fs-results"
+    if stem.endswith("-results"):
+        return input_path.parent / f"{stem[:-len('-results')]}-report.html"
+    return input_path.parent / "bench-report.html"
+
+
 def main():
-    input_path = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("target/bench-results.json")
-    output_path = Path("target/bench-report.html")
+    parser = argparse.ArgumentParser(description="Generate HTML benchmark report")
+    parser.add_argument("input", nargs="?", default="target/bench-results.json",
+                        help="Path to benchmark JSON results (default: target/bench-results.json)")
+    parser.add_argument("--output", "-o", default=None,
+                        help="Output HTML path (default: derived from input name)")
+    args = parser.parse_args()
+
+    input_path = Path(args.input)
+    output_path = Path(args.output) if args.output else _derive_output_path(input_path)
 
     if not input_path.exists():
-        print(f"Error: {input_path} not found. Run `cargo bench --bench suite` first.", file=sys.stderr)
+        print(f"Error: {input_path} not found. Run `cargo bench` first.", file=sys.stderr)
         sys.exit(1)
 
     with open(input_path) as f:
