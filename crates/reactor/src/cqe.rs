@@ -1,7 +1,7 @@
 //! CQE decoding, user_data encoding, and completion slot management.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
@@ -59,6 +59,10 @@ pub struct RawCqe {
     pub user_data: u64,
     pub result: i32,
     pub flags: u32,
+    /// Extra 16 bytes from 32-byte CQEs (`Entry32::big_cqe()`).
+    /// Used by ZC RX to carry `io_uring_zcrx_cqe.off`.
+    /// Always `[0, 0]` for standard 16-byte CQEs.
+    pub big_cqe: [u64; 2],
 }
 
 /// Shared state between an in-flight SQE and the Future awaiting it.
@@ -141,6 +145,61 @@ impl CompletionMap {
 impl Default for CompletionMap {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ── MultiShotSlot ────────────────────────────────────────────────────────────
+
+/// Shared state for multishot operations (e.g. ZC RX).
+///
+/// The reactor pushes raw CQE data as completions arrive; the stream
+/// future polls to consume them. Both sides run on the same thread.
+pub struct MultiShotSlot {
+    pending: RefCell<VecDeque<RawCqe>>,
+    waker: RefCell<Option<Waker>>,
+    done: Cell<bool>,
+}
+
+impl MultiShotSlot {
+    pub fn new() -> Rc<Self> {
+        Rc::new(Self {
+            pending: RefCell::new(VecDeque::new()),
+            waker: RefCell::new(None),
+            done: Cell::new(false),
+        })
+    }
+
+    /// Called by the reactor when a CQE arrives for this multishot op.
+    pub fn push(&self, cqe: RawCqe) {
+        self.pending.borrow_mut().push_back(cqe);
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+
+    /// Called by the reactor when `IORING_CQE_F_MORE` is NOT set,
+    /// indicating no further CQEs will arrive for this operation.
+    pub fn mark_done(&self) {
+        self.done.set(true);
+        if let Some(w) = self.waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+
+    /// Poll for the next raw CQE from this multishot operation.
+    ///
+    /// Returns `Ready(Some(cqe))` if data is available, `Ready(None)`
+    /// if the operation is complete and all data has been consumed, or
+    /// `Pending` if waiting for more data.
+    pub fn poll_next(&self, cx: &mut std::task::Context<'_>) -> Poll<Option<RawCqe>> {
+        if let Some(cqe) = self.pending.borrow_mut().pop_front() {
+            return Poll::Ready(Some(cqe));
+        }
+        if self.done.get() {
+            return Poll::Ready(None);
+        }
+        *self.waker.borrow_mut() = Some(cx.waker().clone());
+        Poll::Pending
     }
 }
 

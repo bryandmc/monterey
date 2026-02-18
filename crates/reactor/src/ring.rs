@@ -1,23 +1,25 @@
 //! io_uring ring setup, configuration, and the core `Reactor` type.
 
+use std::collections::HashMap;
 use std::io;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::RawFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use io_uring::{squeue, cqueue, types};
 
-/// The main ring type — uses 128-byte SQEs for URING_CMD (NVMe passthrough).
-type MainRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry>;
+/// The main ring type — uses 128-byte SQEs for URING_CMD (NVMe passthrough)
+/// and 32-byte CQEs so that multishot/ZC RX completions can carry `big_cqe`.
+type MainRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry32>;
 /// The IOPOLL ring type — 128-byte SQEs for potential NVMe admin commands.
 type IoPollRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry>;
 
 use monterey_buffers::BufferPool;
 
 use crate::cqe::{
-    CompletionMap, CompletionSlot, OpType, RawCqe, decode_user_data, encode_user_data,
+    CompletionMap, CompletionSlot, MultiShotSlot, OpType, RawCqe, decode_user_data,
+    encode_user_data,
 };
 use crate::registered::{FixedFd, FixedFileTable};
 
@@ -164,6 +166,10 @@ pub struct Reactor {
 
     /// Approximate count of in-flight IOPOLL operations.
     iopoll_inflight: usize,
+
+    /// Multishot completion map — maps user_data → MultiShotSlot.
+    /// Used by multishot operations (e.g., ZC RX RecvZc) dispatched on the main ring.
+    multishot_map: HashMap<u64, Rc<MultiShotSlot>>,
 }
 
 impl Reactor {
@@ -172,12 +178,27 @@ impl Reactor {
         // Build the main ring with all unconditional flags.
         let main_ring = Self::build_main_ring(config)?;
 
+        // Pre-register a sparse fixed file table so that subsequent
+        // register_files() calls can use register_files_update() without
+        // needing to unregister first (which would fail with EBUSY if any
+        // SQEs reference existing fixed fds).
+        main_ring
+            .submitter()
+            .register_files_sparse(config.max_fixed_files as u32)?;
+
         // Optionally build the IOPOLL ring.
         let iopoll_ring = config
             .iopoll
             .as_ref()
             .map(Self::build_iopoll_ring)
             .transpose()?;
+
+        // Pre-register a sparse file table on the IOPOLL ring too, so that
+        // fixed fds are usable on both rings with the same indices.
+        if let Some(ref ring) = iopoll_ring {
+            ring.submitter()
+                .register_files_sparse(config.max_fixed_files as u32)?;
+        }
 
         Ok(Self {
             ring: main_ring,
@@ -190,13 +211,14 @@ impl Reactor {
             next_token: 1,
             core_id,
             iopoll_inflight: 0,
+            multishot_map: HashMap::new(),
         })
     }
 
     fn build_main_ring(config: &RingConfig) -> io::Result<MainRing> {
-        // Use IoUring::<Entry128, Entry> to enable 128-byte SQEs (for URING_CMD).
-        // IORING_SETUP_SQE128 and IORING_SETUP_CQE32 are set automatically by
-        // the type parameters Entry128 and Entry32 respectively.
+        // Use IoUring::<Entry128, Entry32> to enable 128-byte SQEs (for URING_CMD)
+        // and 32-byte CQEs (for ZC RX big_cqe). IORING_SETUP_SQE128 and
+        // IORING_SETUP_CQE32 are set automatically by the type parameters.
         let mut builder = MainRing::builder();
         // Unconditional flags (Linux 6.7+ required):
         builder
@@ -228,6 +250,10 @@ impl Reactor {
     }
 
     /// Register file descriptors with the ring. Returns `FixedFd` handles.
+    ///
+    /// Uses `register_files_update` to update individual slots in the
+    /// pre-registered sparse file table, avoiding EBUSY errors that would
+    /// occur from full re-registration while SQEs reference existing fds.
     pub fn register_files(&mut self, fds: &[RawFd]) -> io::Result<Vec<FixedFd>> {
         let mut result = Vec::with_capacity(fds.len());
         for &fd in fds {
@@ -235,10 +261,18 @@ impl Reactor {
                 .fixed_files
                 .insert(fd)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "fixed file table full"))?;
+            self.ring
+                .submitter()
+                .register_files_update(fixed.index(), &[fd])?;
+            // Mirror the registration on the IOPOLL ring so that fixed fds
+            // work on both rings (write_direct/read_direct route to IOPOLL).
+            if let Some(ref iopoll) = self.iopoll_ring {
+                iopoll
+                    .submitter()
+                    .register_files_update(fixed.index(), &[fd])?;
+            }
             result.push(fixed);
         }
-        let raw = self.fixed_files.as_raw_fds();
-        self.ring.submitter().register_files(&raw)?;
         Ok(result)
     }
 
@@ -459,6 +493,7 @@ impl Reactor {
                         user_data: cqe.user_data(),
                         result: cqe.result(),
                         flags: cqe.flags(),
+                        big_cqe: *cqe.big_cqe(),
                     };
                     i += 1;
                 }
@@ -503,6 +538,7 @@ impl Reactor {
                         user_data: cqe.user_data(),
                         result: cqe.result(),
                         flags: cqe.flags(),
+                        big_cqe: [0; 2],
                     };
                     i += 1;
                 }
@@ -553,11 +589,22 @@ impl Reactor {
                 // user_data = encode_user_data(OpType::MsgRing, 0, 0) — no task to wake.
             }
             OpType::Timeout | OpType::Io | OpType::FutexWait => {
+                // Try single-shot completion first.
                 if let Some(slot) = self.completion_map.remove(raw.user_data) {
                     slot.store(raw.result, raw.flags);
                     wake_fn(task_id);
+                    return;
                 }
-                // No slot found → stale, cancelled, or internal CQE → discard.
+                // Try multishot completion (e.g., ZC RX RecvZc).
+                if let Some(slot) = self.multishot_map.get(&raw.user_data) {
+                    slot.push(*raw);
+                    if !cqueue::more(raw.flags) {
+                        slot.mark_done();
+                        self.multishot_map.remove(&raw.user_data);
+                    }
+                    return;
+                }
+                // No slot → stale, cancelled, or internal CQE → discard.
             }
         }
     }
@@ -596,9 +643,10 @@ impl Reactor {
 
     /// Submit `IORING_OP_ASYNC_CANCEL` targeting `user_data`.
     pub fn cancel_op(&mut self, user_data: u64) {
-        // Remove the slot immediately so dispatch_cqe() discards the
+        // Remove from both maps so dispatch_cqe() discards the
         // eventual -ECANCELED CQE without trying to wake a dead task.
         self.completion_map.remove(user_data);
+        self.multishot_map.remove(&user_data);
 
         let sqe = io_uring::opcode::AsyncCancel::new(user_data)
             .build()
@@ -650,6 +698,28 @@ impl Reactor {
         let sqe = crate::sqe::msg_ring(target_ring_fd, msg_type as i32, payload, CQE_FLAG_MSG_RING)
             .user_data(encode_user_data(OpType::MsgRing, 0, 0));
         self.push_sqe(sqe);
+    }
+
+    // ── Multishot operations ──────────────────────────────────────────────────
+
+    /// Register a multishot completion slot (e.g., for ZC RX RecvZc).
+    pub fn multishot_insert(&mut self, ud: u64, slot: Rc<MultiShotSlot>) {
+        self.multishot_map.insert(ud, slot);
+    }
+
+    /// Remove a multishot slot (called on stream drop).
+    pub fn multishot_remove(&mut self, ud: u64) {
+        self.multishot_map.remove(&ud);
+    }
+
+    // ── IFQ registration ────────────────────────────────────────────────────
+
+    /// Register a ZC RX interface queue on the main ring.
+    pub fn register_ifq(
+        &self,
+        ifq_reg: &io_uring::types::io_uring_zcrx_ifq_reg,
+    ) -> io::Result<()> {
+        self.ring.submitter().register_ifq(ifq_reg)
     }
 }
 

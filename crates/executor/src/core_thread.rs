@@ -108,6 +108,17 @@ pub fn core_main(
         //    so tasks can freely access CURRENT_REACTOR to submit SQEs.
         executor.run_ready();
 
+        // b'. Adopt any tasks spawned by monterey::spawn() during task execution.
+        //     Those tasks land in the placeholder CURRENT_EXECUTOR; transfer them
+        //     to the real executor so they'll run on the next turn.
+        CURRENT_EXECUTOR.with(|e| {
+            if let Some(ref mut placeholder) = *e.borrow_mut() {
+                if placeholder.task_count() > 0 {
+                    executor.adopt_tasks_from(placeholder);
+                }
+            }
+        });
+
         // c. Flush pending SQEs and compute idle/iopoll status.
         let (idle, has_iopoll) = CURRENT_REACTOR.with(|r| {
             let mut reactor_ref = r.borrow_mut();
@@ -120,7 +131,8 @@ pub fn core_main(
                 reactor.submit_iopoll().expect("iopoll submit failed");
             }
 
-            (executor.is_idle() && !reactor.has_pending(), reactor.has_iopoll_inflight())
+            (executor.is_idle() && !reactor.has_pending(),
+             reactor.has_iopoll_inflight())
         });
 
         // d. If idle, block until any CQE arrives (timer, I/O, or MSG_RING).
