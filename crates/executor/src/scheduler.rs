@@ -126,3 +126,81 @@ impl Scheduler for PriorityScheduler {
         self.count
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fifo_enqueue_dequeue() {
+        let mut sched = FifoScheduler::default();
+        sched.enqueue(TaskId(1));
+        sched.enqueue(TaskId(2));
+        sched.enqueue(TaskId(3));
+        assert_eq!(sched.next(), Some(TaskId(1)));
+        assert_eq!(sched.next(), Some(TaskId(2)));
+        assert_eq!(sched.next(), Some(TaskId(3)));
+        assert_eq!(sched.next(), None);
+    }
+
+    #[test]
+    fn fifo_empty() {
+        let mut sched = FifoScheduler::default();
+        assert!(sched.is_empty());
+        sched.enqueue(TaskId(0));
+        assert!(!sched.is_empty());
+        sched.next();
+        assert!(sched.is_empty());
+    }
+
+    #[test]
+    fn fifo_ready_count() {
+        let mut sched = FifoScheduler::default();
+        assert_eq!(sched.ready_count(), 0);
+        sched.enqueue(TaskId(0));
+        sched.enqueue(TaskId(1));
+        assert_eq!(sched.ready_count(), 2);
+        sched.next();
+        assert_eq!(sched.ready_count(), 1);
+    }
+
+    #[test]
+    fn priority_basic() {
+        let mut sched = PriorityScheduler::default();
+        sched.enqueue_at(TaskId(10), PRIORITY_LOW);
+        sched.enqueue_at(TaskId(20), PRIORITY_HIGH);
+        sched.enqueue_at(TaskId(30), PRIORITY_NORMAL);
+        assert_eq!(sched.next(), Some(TaskId(20))); // HIGH first
+        assert_eq!(sched.next(), Some(TaskId(30))); // NORMAL second
+        assert_eq!(sched.next(), Some(TaskId(10))); // LOW last
+    }
+
+    #[test]
+    fn priority_same_level() {
+        let mut sched = PriorityScheduler::default();
+        sched.enqueue_at(TaskId(1), PRIORITY_NORMAL);
+        sched.enqueue_at(TaskId(2), PRIORITY_NORMAL);
+        sched.enqueue_at(TaskId(3), PRIORITY_NORMAL);
+        assert_eq!(sched.next(), Some(TaskId(1)));
+        assert_eq!(sched.next(), Some(TaskId(2)));
+        assert_eq!(sched.next(), Some(TaskId(3)));
+    }
+
+    #[test]
+    fn priority_empty() {
+        let sched = PriorityScheduler::default();
+        assert!(sched.is_empty());
+        assert_eq!(sched.ready_count(), 0);
+    }
+
+    #[test]
+    fn priority_default_enqueue_uses_normal() {
+        let mut sched = PriorityScheduler::default();
+        sched.enqueue_at(TaskId(1), PRIORITY_HIGH);
+        sched.enqueue(TaskId(2)); // should go to NORMAL
+        sched.enqueue_at(TaskId(3), PRIORITY_LOW);
+        assert_eq!(sched.next(), Some(TaskId(1)));
+        assert_eq!(sched.next(), Some(TaskId(2)));
+        assert_eq!(sched.next(), Some(TaskId(3)));
+    }
+}

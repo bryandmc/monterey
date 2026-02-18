@@ -95,3 +95,74 @@ impl<'a, T> Drop for MutexGuard<'a, T> {
         self.mutex.unlock();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn poll_once<F: Future>(f: &mut F) -> Poll<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        unsafe { Pin::new_unchecked(f).poll(&mut cx) }
+    }
+
+    #[test]
+    fn mutex_lock_unlock() {
+        let m = Mutex::new(42);
+        let mut lock_fut = m.lock();
+        let result = poll_once(&mut lock_fut);
+        match result {
+            Poll::Ready(guard) => {
+                assert_eq!(*guard, 42);
+                drop(guard);
+            }
+            Poll::Pending => panic!("expected Ready"),
+        };
+    }
+
+    #[test]
+    fn mutex_try_lock_success() {
+        let m = Mutex::new(10);
+        let guard = m.try_lock().expect("should succeed");
+        assert_eq!(*guard, 10);
+    }
+
+    #[test]
+    fn mutex_try_lock_fail() {
+        let m = Mutex::new(0);
+        let _guard = m.try_lock().unwrap();
+        assert!(m.try_lock().is_none());
+    }
+
+    #[test]
+    fn mutex_guard_deref() {
+        let m = Mutex::new(vec![1, 2, 3]);
+        let mut guard = m.try_lock().unwrap();
+        guard.push(4);
+        assert_eq!(&*guard, &[1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn mutex_contention() {
+        let m = Mutex::new(0);
+        let guard = m.try_lock().unwrap();
+        let mut lock2_fut = m.lock();
+        assert!(matches!(poll_once(&mut lock2_fut), Poll::Pending));
+        drop(guard);
+        let result = poll_once(&mut lock2_fut);
+        match result {
+            Poll::Ready(g) => {
+                assert_eq!(*g, 0);
+                drop(g);
+            }
+            Poll::Pending => panic!("expected Ready after guard dropped"),
+        };
+    }
+}

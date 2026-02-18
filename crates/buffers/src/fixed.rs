@@ -71,3 +71,61 @@ impl BufferPool for FixedBufferPool {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_config(count: usize, buf_size: usize) -> BufferConfig {
+        BufferConfig {
+            fixed_count: count,
+            fixed_buf_size: buf_size,
+            alignment: 4096,
+            ..BufferConfig::default()
+        }
+    }
+
+    #[test]
+    fn pool_acquire_release() {
+        let config = test_config(4, 4096);
+        let pool = FixedBufferPool::new_shared(&config);
+        let buf = FixedBufferPool::acquire(&pool).unwrap();
+        let idx = buf.index();
+        drop(buf);
+        // After release, we can acquire again and should get a slot back.
+        let buf2 = FixedBufferPool::acquire(&pool).unwrap();
+        assert_eq!(buf2.index(), idx);
+    }
+
+    #[test]
+    fn pool_exhaust() {
+        let config = test_config(2, 4096);
+        let pool = FixedBufferPool::new_shared(&config);
+        let _b1 = FixedBufferPool::acquire(&pool).unwrap();
+        let _b2 = FixedBufferPool::acquire(&pool).unwrap();
+        assert!(FixedBufferPool::acquire(&pool).is_none());
+    }
+
+    #[test]
+    fn pool_capacity_matches_config() {
+        let config = test_config(16, 4096);
+        let pool = FixedBufferPool::new_shared(&config);
+        assert_eq!(pool.borrow().capacity(), 16);
+    }
+
+    #[test]
+    fn pool_buf_size_matches_config() {
+        let config = test_config(4, 8192);
+        let pool = FixedBufferPool::new_shared(&config);
+        assert_eq!(pool.borrow().buf_size(), 8192);
+    }
+
+    #[test]
+    fn pool_available_tracks_correctly() {
+        let config = test_config(4, 4096);
+        let pool = FixedBufferPool::new_shared(&config);
+        assert_eq!(pool.borrow().available(), 4);
+        let _b = FixedBufferPool::acquire(&pool).unwrap();
+        assert_eq!(pool.borrow().available(), 3);
+    }
+}

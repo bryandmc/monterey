@@ -14,6 +14,7 @@ pub mod submit;
 pub mod chain;
 
 pub use ring::{Reactor, RingConfig, SqPollConfig, IoPollConfig, RingFdTable, instant_to_timespec};
+pub use io_uring::types::Timespec;
 pub use cqe::{OpType, CompletionSlot, CompletionMap, RawCqe, encode_user_data, decode_user_data};
 pub use chain::{LinkedChain, ChainFuture, ChainError};
 pub use registered::{FixedFd, FixedFileTable};

@@ -69,3 +69,72 @@ impl<'a> Future for NotifiedFuture<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn poll_once<F: Future>(f: &mut F) -> Poll<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        unsafe { Pin::new_unchecked(f).poll(&mut cx) }
+    }
+
+    #[test]
+    fn notify_one() {
+        let n = Notify::new();
+        let mut fut = n.notified();
+        assert!(matches!(poll_once(&mut fut), Poll::Pending));
+        n.notify_one();
+        assert!(matches!(poll_once(&mut fut), Poll::Ready(())));
+    }
+
+    #[test]
+    fn notify_all() {
+        let n = Notify::new();
+        let mut f1 = n.notified();
+        let mut f2 = n.notified();
+        assert!(matches!(poll_once(&mut f1), Poll::Pending));
+        assert!(matches!(poll_once(&mut f2), Poll::Pending));
+        n.notify_all();
+        assert!(matches!(poll_once(&mut f1), Poll::Ready(())));
+        assert!(matches!(poll_once(&mut f2), Poll::Ready(())));
+    }
+
+    #[test]
+    fn notify_before_wait() {
+        let n = Notify::new();
+        // notify_one before anyone waits — no one to wake.
+        n.notify_one();
+        // Now create a future and poll it — first poll always registers, returns Pending.
+        let mut fut = n.notified();
+        assert!(matches!(poll_once(&mut fut), Poll::Pending));
+    }
+
+    #[test]
+    fn notify_multiple_waiters_one() {
+        let n = Notify::new();
+        let mut f1 = n.notified();
+        let mut f2 = n.notified();
+        assert!(matches!(poll_once(&mut f1), Poll::Pending));
+        assert!(matches!(poll_once(&mut f2), Poll::Pending));
+        // notify_one pops one waker from the queue (FIFO).
+        n.notify_one();
+        // Verify exactly one waker was removed from the queue.
+        assert_eq!(n.waiters.borrow().len(), 1);
+    }
+
+    #[test]
+    fn notify_default() {
+        let n = Notify::default();
+        let mut fut = n.notified();
+        assert!(matches!(poll_once(&mut fut), Poll::Pending));
+    }
+}

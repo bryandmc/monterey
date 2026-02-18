@@ -188,3 +188,102 @@ impl<'a, T> Drop for WriteGuard<'a, T> {
         self.lock.release_write();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn poll_once<F: Future>(f: &mut F) -> Poll<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        unsafe { Pin::new_unchecked(f).poll(&mut cx) }
+    }
+
+    #[test]
+    fn rwlock_read() {
+        let lock = RwLock::new(42);
+        let mut read_fut = lock.read();
+        let result = poll_once(&mut read_fut);
+        match result {
+            Poll::Ready(guard) => {
+                assert_eq!(*guard, 42);
+                drop(guard);
+            }
+            Poll::Pending => panic!("expected Ready"),
+        };
+    }
+
+    #[test]
+    fn rwlock_multiple_readers() {
+        let lock = RwLock::new(10);
+        let mut r1 = lock.read();
+        let g1 = match poll_once(&mut r1) {
+            Poll::Ready(g) => g,
+            _ => panic!("expected Ready"),
+        };
+        let mut r2 = lock.read();
+        let g2 = match poll_once(&mut r2) {
+            Poll::Ready(g) => g,
+            _ => panic!("expected Ready"),
+        };
+        assert_eq!(*g1, 10);
+        assert_eq!(*g2, 10);
+        drop(g2);
+        drop(g1);
+    }
+
+    #[test]
+    fn rwlock_write_exclusive() {
+        let lock = RwLock::new(0);
+        let mut w = lock.write();
+        let wguard = match poll_once(&mut w) {
+            Poll::Ready(g) => g,
+            _ => panic!("expected Ready"),
+        };
+        // Read should block while write is held.
+        let mut r = lock.read();
+        assert!(matches!(poll_once(&mut r), Poll::Pending));
+        drop(wguard);
+    }
+
+    #[test]
+    fn rwlock_read_blocks_writer() {
+        let lock = RwLock::new(0);
+        let mut r = lock.read();
+        let rguard = match poll_once(&mut r) {
+            Poll::Ready(g) => g,
+            _ => panic!("expected Ready"),
+        };
+        let mut w = lock.write();
+        assert!(matches!(poll_once(&mut w), Poll::Pending));
+        drop(rguard);
+        let result = poll_once(&mut w);
+        match result {
+            Poll::Ready(mut guard) => {
+                *guard = 99;
+                drop(guard);
+            }
+            Poll::Pending => panic!("expected Ready after read released"),
+        };
+    }
+
+    #[test]
+    fn rwlock_guard_deref() {
+        let lock = RwLock::new(vec![1, 2]);
+        let mut w = lock.write();
+        let mut guard = match poll_once(&mut w) {
+            Poll::Ready(g) => g,
+            _ => panic!("expected Ready"),
+        };
+        guard.push(3);
+        assert_eq!(&*guard, &[1, 2, 3]);
+        drop(guard);
+    }
+}

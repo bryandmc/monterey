@@ -143,3 +143,107 @@ impl Default for CompletionMap {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    fn encode_decode_roundtrip() {
+        let ud = encode_user_data(OpType::Io, 42, 12345);
+        let (op, buf_idx, task_id) = decode_user_data(ud);
+        assert_eq!(op, OpType::Io);
+        assert_eq!(buf_idx, 42);
+        assert_eq!(task_id, 12345);
+    }
+
+    #[test]
+    fn encode_decode_all_optypes() {
+        for &op in &[OpType::Io, OpType::Timeout, OpType::MsgRing, OpType::FutexWait] {
+            let ud = encode_user_data(op, 0, 0);
+            let (decoded_op, _, _) = decode_user_data(ud);
+            assert_eq!(decoded_op, op);
+        }
+    }
+
+    #[test]
+    fn encode_decode_max_task_id() {
+        let max_task_id = (1usize << 40) - 1;
+        let ud = encode_user_data(OpType::Io, 0, max_task_id);
+        let (_, _, task_id) = decode_user_data(ud);
+        assert_eq!(task_id, max_task_id);
+    }
+
+    #[test]
+    fn encode_decode_max_buf_idx() {
+        let ud = encode_user_data(OpType::Io, u16::MAX, 0);
+        let (_, buf_idx, _) = decode_user_data(ud);
+        assert_eq!(buf_idx, u16::MAX);
+    }
+
+    #[test]
+    fn optype_from_u8() {
+        assert_eq!(OpType::from_u8(0), OpType::Io);
+        assert_eq!(OpType::from_u8(1), OpType::Timeout);
+        assert_eq!(OpType::from_u8(2), OpType::MsgRing);
+        assert_eq!(OpType::from_u8(3), OpType::FutexWait);
+        // Unknown values fall back to Io.
+        assert_eq!(OpType::from_u8(255), OpType::Io);
+    }
+
+    #[test]
+    fn completion_slot_store_poll() {
+        let slot = CompletionSlot::new();
+        slot.store(42, 0x10);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match slot.poll(&mut cx) {
+            Poll::Ready((42, 0x10)) => {}
+            other => panic!("expected Ready((42, 0x10)), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn completion_slot_poll_pending() {
+        let slot = CompletionSlot::new();
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(slot.poll(&mut cx), Poll::Pending));
+    }
+
+    #[test]
+    fn completion_map_insert_remove() {
+        let mut map = CompletionMap::new();
+        let slot = CompletionSlot::new();
+        map.insert(100, slot.clone());
+        assert_eq!(map.len(), 1);
+        let removed = map.remove(100);
+        assert!(removed.is_some());
+        assert_eq!(map.len(), 0);
+    }
+
+    #[test]
+    fn completion_map_remove_missing() {
+        let mut map = CompletionMap::new();
+        assert!(map.remove(999).is_none());
+    }
+
+    #[test]
+    fn completion_map_len() {
+        let mut map = CompletionMap::new();
+        assert!(map.is_empty());
+        map.insert(1, CompletionSlot::new());
+        map.insert(2, CompletionSlot::new());
+        assert_eq!(map.len(), 2);
+        assert!(!map.is_empty());
+        map.remove(1);
+        assert_eq!(map.len(), 1);
+    }
+}

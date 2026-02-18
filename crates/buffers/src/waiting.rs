@@ -85,3 +85,60 @@ impl<P: BufferPool + 'static> Future for AcquireFuture<P> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixed::FixedBufferPool;
+    use crate::BufferConfig;
+    use std::task::{RawWaker, RawWakerVTable};
+
+    fn noop_waker() -> std::task::Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { std::task::Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn poll_once<F: Future + Unpin>(f: &mut F) -> Poll<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        Pin::new(f).poll(&mut cx)
+    }
+
+    fn small_config() -> BufferConfig {
+        BufferConfig {
+            fixed_count: 2,
+            fixed_buf_size: 4096,
+            alignment: 4096,
+            ..BufferConfig::default()
+        }
+    }
+
+    #[test]
+    fn waiting_pool_acquire_immediate() {
+        let inner = FixedBufferPool::new_shared(&small_config());
+        let pool = WaitingBufferPool::new(inner);
+        let mut fut = WaitingBufferPool::acquire_async(pool);
+        match poll_once(&mut fut) {
+            Poll::Ready(buf) => assert_eq!(buf.capacity(), 4096),
+            Poll::Pending => panic!("expected Ready"),
+        }
+    }
+
+    #[test]
+    fn waiting_pool_acquire_pending_then_ready() {
+        let inner = FixedBufferPool::new_shared(&small_config());
+        let pool = WaitingBufferPool::new(inner);
+        // Acquire both buffers.
+        let shared: SharedBufferPool = pool.clone();
+        let b1 = acquire_buf(&shared).unwrap();
+        let _b2 = acquire_buf(&shared).unwrap();
+        // Pool exhausted — acquire_async should pend.
+        let mut fut = WaitingBufferPool::acquire_async(pool.clone());
+        assert!(matches!(poll_once(&mut fut), Poll::Pending));
+        // Release one buffer.
+        drop(b1);
+        // Now it should succeed.
+        assert!(matches!(poll_once(&mut fut), Poll::Ready(_)));
+    }
+}

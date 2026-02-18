@@ -76,3 +76,71 @@ impl FixedFileTable {
         self.fds.len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_fd_index() {
+        let fd = FixedFd(42);
+        assert_eq!(fd.index(), 42);
+    }
+
+    #[test]
+    fn fixed_file_table_insert_remove() {
+        let mut table = FixedFileTable::new(8);
+        let fixed = table.insert(10).unwrap();
+        assert_eq!(table.get(fixed), Some(10));
+        let raw = table.remove(fixed).unwrap();
+        assert_eq!(raw, 10);
+        assert_eq!(table.get(fixed), None);
+    }
+
+    #[test]
+    fn fixed_file_table_capacity() {
+        let table = FixedFileTable::new(32);
+        assert_eq!(table.capacity(), 32);
+    }
+
+    #[test]
+    fn fixed_file_table_exhaust() {
+        let mut table = FixedFileTable::new(2);
+        assert!(table.insert(1).is_some());
+        assert!(table.insert(2).is_some());
+        assert!(table.insert(3).is_none());
+    }
+
+    #[test]
+    fn fixed_file_table_reuse_slot() {
+        let mut table = FixedFileTable::new(1);
+        let fd1 = table.insert(10).unwrap();
+        table.remove(fd1).unwrap();
+        let fd2 = table.insert(20).unwrap();
+        assert_eq!(fd2.index(), fd1.index());
+        assert_eq!(table.get(fd2), Some(20));
+    }
+
+    #[test]
+    fn fixed_file_table_registered_count() {
+        let mut table = FixedFileTable::new(4);
+        assert_eq!(table.registered_count(), 0);
+        let f1 = table.insert(1).unwrap();
+        let _f2 = table.insert(2).unwrap();
+        assert_eq!(table.registered_count(), 2);
+        table.remove(f1);
+        assert_eq!(table.registered_count(), 1);
+    }
+
+    #[test]
+    fn fixed_file_table_as_raw_fds() {
+        let mut table = FixedFileTable::new(3);
+        table.insert(10);
+        // Remaining slots should be -1.
+        let fds = table.as_raw_fds();
+        assert_eq!(fds.len(), 3);
+        // One of them should be 10, rest -1.
+        assert_eq!(fds.iter().filter(|&&fd| fd == 10).count(), 1);
+        assert_eq!(fds.iter().filter(|&&fd| fd == -1).count(), 2);
+    }
+}

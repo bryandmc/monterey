@@ -104,3 +104,114 @@ impl NvmeDeviceParams {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_params() -> NvmeDeviceParams {
+        NvmeDeviceParams {
+            lba_size: 4096,
+            noiob: 16,
+            mdts: 128 * 1024,
+            metadata_size: 0,
+            ns_size: 1_000_000,
+            num_io_queues: 4,
+            vwc_enabled: true,
+        }
+    }
+
+    #[test]
+    fn validate_lba_in_range() {
+        let params = test_params();
+        assert!(params.validate_lba(0, 100).is_ok());
+        assert!(params.validate_lba(999_990, 10).is_ok());
+    }
+
+    #[test]
+    fn validate_lba_out_of_range() {
+        let params = test_params();
+        match params.validate_lba(999_999, 2) {
+            Err(NvmeError::LbaOutOfRange { lba, num_blocks, ns_size }) => {
+                assert_eq!(lba, 999_999);
+                assert_eq!(num_blocks, 2);
+                assert_eq!(ns_size, 1_000_000);
+            }
+            other => panic!("expected LbaOutOfRange, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn validate_transfer_ok() {
+        let params = test_params();
+        assert!(params.validate_transfer(128 * 1024).is_ok());
+        assert!(params.validate_transfer(1).is_ok());
+    }
+
+    #[test]
+    fn validate_transfer_exceeds_mdts() {
+        let params = test_params();
+        match params.validate_transfer(128 * 1024 + 1) {
+            Err(NvmeError::ExceedsMdts { requested, mdts }) => {
+                assert_eq!(requested, 128 * 1024 + 1);
+                assert_eq!(mdts, 128 * 1024);
+            }
+            other => panic!("expected ExceedsMdts, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn validate_alignment_ok() {
+        let params = test_params();
+        assert!(params.validate_alignment(4096, 8192).is_ok());
+        assert!(params.validate_alignment(0, 4096).is_ok());
+    }
+
+    #[test]
+    fn validate_alignment_bad() {
+        let params = test_params();
+        match params.validate_alignment(4097, 4096) {
+            Err(NvmeError::Misaligned { addr, size, required }) => {
+                assert_eq!(addr, 4097);
+                assert_eq!(size, 4096);
+                assert_eq!(required, 4096);
+            }
+            other => panic!("expected Misaligned, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn optimal_io_bytes_with_noiob() {
+        let params = test_params();
+        assert_eq!(params.optimal_io_bytes(), 16 * 4096);
+    }
+
+    #[test]
+    fn optimal_io_bytes_without_noiob() {
+        let mut params = test_params();
+        params.noiob = 0;
+        // Falls back to lba_size when noiob is 0.
+        assert_eq!(params.optimal_io_bytes(), 4096);
+    }
+
+    #[test]
+    fn from_identify_namespace() {
+        let mut data = vec![0u8; 4096];
+        // NSZE at offset 0 (8 bytes LE)
+        let ns_size: u64 = 500_000;
+        data[0..8].copy_from_slice(&ns_size.to_le_bytes());
+        // NOIOB at offset 16 (4 bytes LE)
+        let noiob: u32 = 32;
+        data[16..20].copy_from_slice(&noiob.to_le_bytes());
+        // LBAF[0] at offset 128 (4 bytes LE)
+        // LBADS = 12 (log2(4096)) in bits 23:16, MS = 0
+        let lbaf0: u32 = 12 << 16;
+        data[128..132].copy_from_slice(&lbaf0.to_le_bytes());
+
+        let params = NvmeDeviceParams::from_identify_namespace(&data);
+        assert_eq!(params.ns_size, 500_000);
+        assert_eq!(params.noiob, 32);
+        assert_eq!(params.lba_size, 4096);
+        assert_eq!(params.metadata_size, 0);
+    }
+}

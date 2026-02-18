@@ -36,6 +36,11 @@ impl OpenFlags {
         Self { read: true, write: true, direct: true, ..Default::default() }
     }
 
+    #[cfg(test)]
+    pub(crate) fn to_libc_flags_pub(self) -> i32 {
+        self.to_libc_flags()
+    }
+
     fn to_libc_flags(self) -> i32 {
         let mut flags = 0;
         flags |= match (self.read, self.write) {
@@ -244,4 +249,69 @@ fn submit_fsync(
         reactor.push_sqe(sqe);
         Ok(slot)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_flags_read_only() {
+        let flags = OpenFlags::read_only();
+        assert!(flags.read);
+        assert!(!flags.write);
+        assert!(!flags.create);
+        assert!(!flags.direct);
+    }
+
+    #[test]
+    fn open_flags_read_write() {
+        let flags = OpenFlags::read_write();
+        assert!(flags.read);
+        assert!(flags.write);
+    }
+
+    #[test]
+    fn open_flags_direct() {
+        let flags = OpenFlags::read_direct();
+        assert!(flags.read);
+        assert!(flags.direct);
+        assert!(!flags.write);
+    }
+
+    #[test]
+    fn open_flags_default() {
+        let flags = OpenFlags::default();
+        assert!(!flags.read);
+        assert!(!flags.write);
+        assert!(!flags.create);
+        assert!(!flags.truncate);
+        assert!(!flags.direct);
+        assert!(!flags.append);
+    }
+
+    #[test]
+    fn open_flags_to_libc() {
+        let flags = OpenFlags::read_only();
+        let libc_flags = flags.to_libc_flags_pub();
+        assert_eq!(libc_flags & libc::O_RDONLY, libc::O_RDONLY);
+
+        let flags = OpenFlags::read_write();
+        let libc_flags = flags.to_libc_flags_pub();
+        assert_ne!(libc_flags & libc::O_RDWR, 0);
+
+        let flags = OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            direct: true,
+            append: true,
+        };
+        let libc_flags = flags.to_libc_flags_pub();
+        assert_ne!(libc_flags & libc::O_CREAT, 0);
+        assert_ne!(libc_flags & libc::O_TRUNC, 0);
+        assert_ne!(libc_flags & libc::O_DIRECT, 0);
+        assert_ne!(libc_flags & libc::O_APPEND, 0);
+    }
 }

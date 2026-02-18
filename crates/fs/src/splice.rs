@@ -23,6 +23,34 @@ impl SpliceFlags {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_flags_default() {
+        let flags = SpliceFlags::default();
+        assert!(!flags.r#move);
+        assert!(!flags.nonblock);
+        assert_eq!(flags.to_libc(), 0);
+    }
+
+    #[test]
+    fn splice_flags_to_libc() {
+        let flags = SpliceFlags { r#move: true, nonblock: false };
+        assert_eq!(flags.to_libc(), libc::SPLICE_F_MOVE as u32);
+
+        let flags = SpliceFlags { r#move: false, nonblock: true };
+        assert_eq!(flags.to_libc(), libc::SPLICE_F_NONBLOCK as u32);
+
+        let flags = SpliceFlags { r#move: true, nonblock: true };
+        assert_eq!(
+            flags.to_libc(),
+            libc::SPLICE_F_MOVE as u32 | libc::SPLICE_F_NONBLOCK as u32
+        );
+    }
+}
+
 /// Create a pipe and register both ends as fixed fds.
 /// Returns `(read_end, write_end)`.
 pub async fn pipe() -> io::Result<(FixedFd, FixedFd)> {

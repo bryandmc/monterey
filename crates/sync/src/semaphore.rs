@@ -92,3 +92,70 @@ impl<'a> Drop for SemaphorePermit<'a> {
         self.sem.release(self.n);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn poll_once<F: Future>(f: &mut F) -> Poll<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        unsafe { Pin::new_unchecked(f).poll(&mut cx) }
+    }
+
+    #[test]
+    fn semaphore_acquire_release() {
+        let sem = Semaphore::new(2);
+        let permit = sem.try_acquire(1).unwrap();
+        assert_eq!(sem.available_permits(), 1);
+        drop(permit);
+        assert_eq!(sem.available_permits(), 2);
+    }
+
+    #[test]
+    fn semaphore_try_acquire() {
+        let sem = Semaphore::new(3);
+        // Must hold onto the permit to keep it acquired.
+        let _permit = sem.try_acquire(3).unwrap();
+        assert!(sem.try_acquire(1).is_none());
+    }
+
+    #[test]
+    fn semaphore_exhaust() {
+        let sem = Semaphore::new(2);
+        let _p1 = sem.try_acquire(1).unwrap();
+        let _p2 = sem.try_acquire(1).unwrap();
+        assert_eq!(sem.available_permits(), 0);
+        let mut fut = sem.acquire(1);
+        assert!(matches!(poll_once(&mut fut), Poll::Pending));
+    }
+
+    #[test]
+    fn semaphore_available_permits() {
+        let sem = Semaphore::new(5);
+        assert_eq!(sem.available_permits(), 5);
+        let p = sem.try_acquire(3).unwrap();
+        assert_eq!(sem.available_permits(), 2);
+        drop(p);
+        assert_eq!(sem.available_permits(), 5);
+    }
+
+    #[test]
+    fn semaphore_try_acquire_multi() {
+        let sem = Semaphore::new(3);
+        let _p1 = sem.try_acquire(2).unwrap();
+        assert_eq!(sem.available_permits(), 1);
+        // Can't get 2 more.
+        assert!(sem.try_acquire(2).is_none());
+        // But can get 1.
+        let _p2 = sem.try_acquire(1).unwrap();
+        assert_eq!(sem.available_permits(), 0);
+    }
+}

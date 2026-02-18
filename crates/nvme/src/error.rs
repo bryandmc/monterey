@@ -89,3 +89,93 @@ impl std::fmt::Display for NvmeError {
 }
 
 impl std::error::Error for NvmeError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvme_error_is_retryable() {
+        let err = NvmeError::CommandError {
+            status_code_type: 0,
+            status_code: 1,
+            dnr: false,
+            more: false,
+        };
+        assert!(err.is_retryable());
+    }
+
+    #[test]
+    fn nvme_error_not_retryable() {
+        let err = NvmeError::CommandError {
+            status_code_type: 0,
+            status_code: 1,
+            dnr: true,
+            more: false,
+        };
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn nvme_error_no_buffer_is_retryable() {
+        assert!(NvmeError::NoBufferAvailable.is_retryable());
+    }
+
+    #[test]
+    fn nvme_error_lba_out_of_range_not_retryable() {
+        let err = NvmeError::LbaOutOfRange { lba: 0, num_blocks: 1, ns_size: 0 };
+        assert!(!err.is_retryable());
+    }
+
+    #[test]
+    fn nvme_error_from_kernel_result_negative() {
+        match NvmeError::from_kernel_result(-libc::EIO) {
+            NvmeError::KernelError(e) => {
+                assert_eq!(e.raw_os_error(), Some(libc::EIO));
+            }
+            other => panic!("expected KernelError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn nvme_error_from_kernel_result_zero() {
+        match NvmeError::from_kernel_result(0) {
+            NvmeError::CommandError { status_code_type, status_code, dnr, more } => {
+                assert_eq!(status_code_type, 0);
+                assert_eq!(status_code, 0);
+                assert!(!dnr);
+                assert!(!more);
+            }
+            other => panic!("expected CommandError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn nvme_error_display() {
+        let err = NvmeError::CommandError {
+            status_code_type: 0x1,
+            status_code: 0x80,
+            dnr: true,
+            more: false,
+        };
+        let msg = format!("{}", err);
+        assert!(msg.contains("SCT="));
+        assert!(msg.contains("SC="));
+        assert!(msg.contains("DNR=true"));
+    }
+
+    #[test]
+    fn nvme_error_from_kernel_result_with_status_bits() {
+        // Construct a positive result with known status bits:
+        // DNR=1 (bit 30), SCT=1 (bits 27:25), SC=0x42 (bits 24:17)
+        let result: i32 = (1 << 30) | (1 << 25) | (0x42 << 17);
+        match NvmeError::from_kernel_result(result) {
+            NvmeError::CommandError { status_code_type, status_code, dnr, .. } => {
+                assert_eq!(status_code_type, 1);
+                assert_eq!(status_code, 0x42);
+                assert!(dnr);
+            }
+            other => panic!("expected CommandError, got {:?}", other),
+        }
+    }
+}

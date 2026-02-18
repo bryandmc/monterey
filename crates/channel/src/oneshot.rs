@@ -97,3 +97,63 @@ impl std::fmt::Display for RecvError {
     }
 }
 impl std::error::Error for RecvError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{RawWaker, RawWakerVTable};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn poll_once<F: Future>(f: &mut F) -> Poll<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        unsafe { Pin::new_unchecked(f).poll(&mut cx) }
+    }
+
+    #[test]
+    fn oneshot_send_recv() {
+        let (tx, mut rx) = oneshot::<i32>();
+        tx.send(42).unwrap();
+        match poll_once(&mut rx) {
+            Poll::Ready(Ok(42)) => {}
+            other => panic!("expected Ready(Ok(42)), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn oneshot_recv_before_send() {
+        let (tx, mut rx) = oneshot::<i32>();
+        assert!(matches!(poll_once(&mut rx), Poll::Pending));
+        tx.send(99).unwrap();
+        match poll_once(&mut rx) {
+            Poll::Ready(Ok(99)) => {}
+            other => panic!("expected Ready(Ok(99)), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn oneshot_drop_sender() {
+        let (tx, mut rx) = oneshot::<i32>();
+        drop(tx);
+        match poll_once(&mut rx) {
+            Poll::Ready(Err(RecvError)) => {}
+            other => panic!("expected Ready(Err(RecvError)), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn oneshot_send_drop_receiver() {
+        let (tx, rx) = oneshot::<i32>();
+        drop(rx);
+        // send succeeds because the value is stored; receiver just can't read it.
+        // Actually, the send always returns Ok because it sets the value before
+        // checking if receiver is dropped (it uses mem::forget to skip Drop).
+        let result = tx.send(42);
+        assert!(result.is_ok());
+    }
+}

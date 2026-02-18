@@ -251,3 +251,54 @@ impl BufferPool for NopPool {
     fn capacity(&self) -> usize { 1 }
     fn as_iovecs(&self) -> Vec<libc::iovec> { vec![] }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_buf_from_slice() {
+        let data = b"hello, monterey!";
+        let buf = OwnedBuf::from_slice(data);
+        assert_eq!(buf.as_slice(), data);
+        assert_eq!(buf.capacity(), data.len());
+    }
+
+    #[test]
+    fn owned_buf_into_ref() {
+        let data = b"test data";
+        let buf = OwnedBuf::from_slice(data);
+        let bref = buf.into_ref(5);
+        assert_eq!(bref.len(), 5);
+        assert_eq!(bref.as_slice(), &data[..5]);
+    }
+
+    #[test]
+    fn buffer_ref_as_slice() {
+        let data = b"0123456789";
+        let buf = OwnedBuf::from_slice(data);
+        let bref = buf.into_ref(10);
+        assert_eq!(bref.as_slice(), data.as_slice());
+        assert_eq!(bref.len(), 10);
+        assert!(!bref.is_empty());
+    }
+
+    #[test]
+    fn buffer_ref_empty() {
+        let buf = OwnedBuf::from_slice(b"x");
+        let bref = buf.into_ref(0);
+        assert!(bref.is_empty());
+        assert_eq!(bref.len(), 0);
+    }
+
+    #[test]
+    fn fixed_buf_slice_from_owned() {
+        let data = b"slice test data here";
+        let buf = OwnedBuf::from_slice(data);
+        let slice = FixedBufSlice::from_owned(&buf, 10);
+        assert_eq!(slice.len(), 10);
+        assert_eq!(slice.as_slice(), &data[..10]);
+        assert_eq!(slice.index(), buf.index());
+        assert!(!slice.is_empty());
+    }
+}

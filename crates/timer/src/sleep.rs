@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use monterey_reactor::{CompletionSlot, CURRENT_REACTOR};
+use monterey_reactor::{CompletionSlot, Timespec, instant_to_timespec, CURRENT_REACTOR};
 
 /// State machine for a sleep future.
 enum SleepState {
@@ -18,6 +18,9 @@ enum SleepState {
         user_data: u64,
         /// Shared completion slot — written by the reactor on CQE arrival.
         slot: Rc<CompletionSlot>,
+        /// The timespec must remain valid until the kernel consumes the SQE.
+        /// Stored here so it outlives the SQE submission.
+        _ts: Box<Timespec>,
     },
     /// CQE received — timer has fired or been cancelled.
     Done,
@@ -41,13 +44,15 @@ impl Future for SleepFuture {
             match &self.state {
                 SleepState::NotStarted => {
                     let deadline = self.deadline;
+                    let ts = Box::new(instant_to_timespec(deadline));
+                    let ts_ptr = &*ts as *const Timespec;
                     let (user_data, slot) = CURRENT_REACTOR.with(|r| {
                         r.borrow_mut()
                             .as_mut()
                             .expect("sleep called outside of a monterey runtime")
-                            .submit_timeout(deadline, cx.waker())
+                            .submit_timeout(ts_ptr, cx.waker())
                     });
-                    self.state = SleepState::Waiting { user_data, slot };
+                    self.state = SleepState::Waiting { user_data, slot, _ts: ts };
                     return Poll::Pending;
                 }
 

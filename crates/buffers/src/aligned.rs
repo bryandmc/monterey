@@ -50,3 +50,36 @@ impl Drop for AlignedBuffer {
         unsafe { dealloc(self.ptr, self.layout) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_alloc_basic() {
+        let buf = AlignedBuffer::alloc(4096, 4096);
+        assert!(!buf.as_ptr().is_null());
+        assert_eq!(buf.len(), 4096);
+    }
+
+    #[test]
+    fn aligned_alloc_alignment() {
+        for align in [512, 1024, 4096] {
+            let buf = AlignedBuffer::alloc(8192, align);
+            assert_eq!(buf.as_ptr() as usize % align, 0);
+        }
+    }
+
+    #[test]
+    fn aligned_alloc_write_read() {
+        let buf = AlignedBuffer::alloc(256, 64);
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf.ptr, buf.len) };
+        for (i, byte) in slice.iter_mut().enumerate() {
+            *byte = (i & 0xFF) as u8;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(buf.ptr, buf.len) };
+        for (i, &byte) in slice.iter().enumerate() {
+            assert_eq!(byte, (i & 0xFF) as u8);
+        }
+    }
+}

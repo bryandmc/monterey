@@ -60,11 +60,11 @@ pub fn core_main(
     });
 
     // 6. Initialize executor.
+    //    Store the real executor in CURRENT_EXECUTOR so that spawn() inside
+    //    init_fn inserts tasks into the executor that the event loop drives.
     let scheduler = (config.scheduler)();
-    let mut executor = Executor::new(config.core_id, scheduler);
     CURRENT_EXECUTOR.with(|e| *e.borrow_mut() = Some(
-        // Placeholder — we'll swap in/out as needed.
-        Executor::new(config.core_id, Box::new(FifoScheduler::default()))
+        Executor::new(config.core_id, scheduler)
     ));
 
     // 7. Run optional core-init function.
@@ -72,17 +72,24 @@ pub fn core_main(
         init();
     }
 
+    // Take the executor (now containing any tasks spawned by init_fn) back
+    // as a local variable for the event loop.  Re-install a placeholder so
+    // that spawn() during task execution still has somewhere to go.
+    let mut executor = CURRENT_EXECUTOR.with(|e| e.borrow_mut().take().unwrap());
+    CURRENT_EXECUTOR.with(|e| *e.borrow_mut() = Some(
+        Executor::new(config.core_id, Box::new(FifoScheduler::default()))
+    ));
+
     // 8. Event loop.
     loop {
-        let (idle, has_iopoll) = CURRENT_REACTOR.with(|r| {
+        // a. Poll completions from both rings → wake tasks.
+        //    Hold the reactor borrow only for completion polling,
+        //    then release it before running tasks (tasks re-borrow
+        //    CURRENT_REACTOR to submit new SQEs).
+        CURRENT_REACTOR.with(|r| {
             let mut reactor_ref = r.borrow_mut();
             let reactor = reactor_ref.as_mut().unwrap();
 
-            // a. Poll completions from both rings → wake tasks.
-            // MSG_RING events are buffered into a local Vec so that both
-            // closures don't simultaneously require `&mut executor` — which
-            // the borrow checker cannot verify is disjoint even though the
-            // two callbacks are always called one-at-a-time.
             let mut msg_events: Vec<(i32, u64)> = Vec::new();
             let _ = reactor.poll_completions(
                 |task_id| {
@@ -95,11 +102,17 @@ pub fn core_main(
             for (result, payload) in msg_events.drain(..) {
                 executor.handle_msg_ring_cqe(result, payload);
             }
+        });
 
-            // b. Run all ready tasks.
-            executor.run_ready(reactor);
+        // b. Run all ready tasks.  The reactor borrow is NOT held here,
+        //    so tasks can freely access CURRENT_REACTOR to submit SQEs.
+        executor.run_ready();
 
-            // c. Flush pending SQEs.
+        // c. Flush pending SQEs and compute idle/iopoll status.
+        let (idle, has_iopoll) = CURRENT_REACTOR.with(|r| {
+            let mut reactor_ref = r.borrow_mut();
+            let reactor = reactor_ref.as_mut().unwrap();
+
             if reactor.has_pending() {
                 reactor.submit().expect("submit failed");
             }

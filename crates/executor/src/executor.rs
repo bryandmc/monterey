@@ -3,7 +3,6 @@
 use slab::Slab;
 use std::task::Context;
 
-use monterey_reactor::Reactor;
 use monterey_buffers::FixedBufferPool;
 
 use crate::task::{Task, TaskId, TaskState};
@@ -157,7 +156,7 @@ impl Executor {
     /// New tasks may become ready during this pass (via channel sends, etc.).
     /// `drain_pending_wakes()` is called before and between each task to capture
     /// synchronous wakeups posted by the previous task's poll.
-    pub fn run_ready(&mut self, reactor: &mut Reactor) {
+    pub fn run_ready(&mut self) {
         self.drain_pending_wakes();
 
         while let Some(task_id) = self.scheduler.next() {
@@ -202,4 +201,56 @@ impl Executor {
 pub struct SpawnPayload {
     pub make_future:
         Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> + Send>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::FifoScheduler;
+
+    fn make_executor() -> Executor {
+        Executor::new(0, Box::new(FifoScheduler::default()))
+    }
+
+    #[test]
+    fn executor_spawn() {
+        let mut exec = make_executor();
+        assert_eq!(exec.task_count(), 0);
+        let id = exec.spawn(async {});
+        assert_eq!(id, TaskId(0));
+        assert_eq!(exec.task_count(), 1);
+    }
+
+    #[test]
+    fn executor_wake() {
+        let mut exec = make_executor();
+        let id = exec.spawn(std::future::pending::<()>());
+        // Task starts as Ready (enqueued by spawn).
+        // Simulate running it once so it becomes Waiting.
+        exec.tasks[id.0].state = TaskState::Waiting;
+        exec.wake(id);
+        assert_eq!(exec.tasks[id.0].state, TaskState::Ready);
+    }
+
+    #[test]
+    fn executor_is_idle() {
+        let mut exec = make_executor();
+        assert!(exec.is_idle());
+        exec.spawn(async {});
+        assert!(!exec.is_idle());
+    }
+
+    #[test]
+    fn executor_shutdown() {
+        let mut exec = make_executor();
+        assert!(!exec.is_shutdown());
+        exec.initiate_shutdown();
+        assert!(exec.is_shutdown());
+    }
+
+    #[test]
+    fn executor_core_id() {
+        let exec = Executor::new(7, Box::new(FifoScheduler::default()));
+        assert_eq!(exec.core_id(), 7);
+    }
 }

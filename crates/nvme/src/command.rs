@@ -121,3 +121,86 @@ impl NvmeCommand {
 pub const NVME_URING_CMD_IO: u32 = 0x44;
 pub const NVME_URING_CMD_IO_VEC: u32 = 0x45;
 pub const NVME_URING_CMD_ADMIN: u32 = 0x40;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nvme_cmd_read() {
+        let cmd = NvmeCommand::read(1, 100, 8);
+        assert_eq!(cmd.opcode, 0x02);
+        assert_eq!(cmd.nsid, 1);
+        assert_eq!(cmd.cdw10, 100); // LBA low
+        assert_eq!(cmd.cdw11, 0);   // LBA high
+        assert_eq!(cmd.cdw12, 7);   // num_blocks - 1
+    }
+
+    #[test]
+    fn nvme_cmd_write() {
+        let cmd = NvmeCommand::write(2, 200, 4);
+        assert_eq!(cmd.opcode, 0x01);
+        assert_eq!(cmd.nsid, 2);
+        assert_eq!(cmd.cdw10, 200);
+        assert_eq!(cmd.cdw12, 3); // 4 - 1
+    }
+
+    #[test]
+    fn nvme_cmd_write_fua() {
+        let cmd = NvmeCommand::write_fua(1, 0, 1);
+        assert_eq!(cmd.opcode, 0x01);
+        assert!(cmd.cdw12 & (1 << 30) != 0, "FUA bit not set");
+    }
+
+    #[test]
+    fn nvme_cmd_flush() {
+        let cmd = NvmeCommand::flush(3);
+        assert_eq!(cmd.opcode, 0x00);
+        assert_eq!(cmd.nsid, 3);
+    }
+
+    #[test]
+    fn nvme_cmd_dataset_management() {
+        let cmd = NvmeCommand::dataset_management(1, 4);
+        assert_eq!(cmd.opcode, 0x09);
+        assert_eq!(cmd.cdw10, 3); // num_ranges - 1
+        assert_eq!(cmd.cdw11, 0x04); // AD bit
+    }
+
+    #[test]
+    fn nvme_cmd_admin_identify_ns() {
+        let cmd = NvmeCommand::admin_identify_ns(1);
+        assert_eq!(cmd.opcode, 0x06);
+        assert_eq!(cmd.nsid, 1);
+        assert_eq!(cmd.cdw10, 0x00);
+    }
+
+    #[test]
+    fn nvme_cmd_admin_identify_ctrl() {
+        let cmd = NvmeCommand::admin_identify_ctrl();
+        assert_eq!(cmd.opcode, 0x06);
+        assert_eq!(cmd.nsid, 0xFFFF_FFFF);
+        assert_eq!(cmd.cdw10, 0x01);
+    }
+
+    #[test]
+    fn nvme_cmd_zeroed() {
+        let cmd = NvmeCommand::zeroed();
+        let bytes = cmd.as_bytes();
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn nvme_cmd_as_bytes_len() {
+        let cmd = NvmeCommand::zeroed();
+        assert_eq!(cmd.as_bytes().len(), std::mem::size_of::<NvmeCommand>());
+    }
+
+    #[test]
+    fn nvme_cmd_read_large_lba() {
+        let lba: u64 = (1u64 << 32) + 42;
+        let cmd = NvmeCommand::read(1, lba, 1);
+        assert_eq!(cmd.cdw10, 42);      // Low 32 bits
+        assert_eq!(cmd.cdw11, 1);       // High 32 bits
+    }
+}

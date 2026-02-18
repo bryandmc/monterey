@@ -81,3 +81,61 @@ pub fn create_waker(task_id: TaskId) -> Waker {
     // SAFETY: vtable functions are correct (see above), data is a valid usize.
     unsafe { Waker::from_raw(raw_waker(task_id)) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_waker_wake() {
+        // Clear any previous state.
+        PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
+
+        let waker = create_waker(TaskId(42));
+        waker.wake_by_ref();
+        PENDING_WAKES.with(|q| {
+            let queue = unsafe { &*q.get() };
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0], TaskId(42));
+        });
+
+        // Clean up.
+        PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
+    }
+
+    #[test]
+    fn push_wake_adds_to_queue() {
+        PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
+
+        push_wake(TaskId(10));
+        push_wake(TaskId(20));
+        push_wake(TaskId(30));
+
+        PENDING_WAKES.with(|q| {
+            let queue = unsafe { &*q.get() };
+            assert_eq!(queue.len(), 3);
+            assert_eq!(queue[0], TaskId(10));
+            assert_eq!(queue[1], TaskId(20));
+            assert_eq!(queue[2], TaskId(30));
+        });
+
+        PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
+    }
+
+    #[test]
+    fn waker_clone() {
+        PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
+
+        let w1 = create_waker(TaskId(7));
+        let w2 = w1.clone();
+        w2.wake();
+
+        PENDING_WAKES.with(|q| {
+            let queue = unsafe { &*q.get() };
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0], TaskId(7));
+        });
+
+        PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
+    }
+}

@@ -220,3 +220,143 @@ impl std::fmt::Display for TryRecvError {
     }
 }
 impl std::error::Error for TryRecvError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn poll_once<F: Future>(f: &mut F) -> Poll<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        unsafe { Pin::new_unchecked(f).poll(&mut cx) }
+    }
+
+    #[test]
+    fn bounded_send_recv() {
+        let (tx, mut rx) = bounded::<i32>(4);
+        tx.try_send(42).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), 42);
+    }
+
+    #[test]
+    fn bounded_try_send_full() {
+        let (tx, _rx) = bounded::<i32>(1);
+        tx.try_send(1).unwrap();
+        match tx.try_send(2) {
+            Err(TrySendError::Full(2)) => {}
+            other => panic!("expected Full, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn bounded_try_recv_empty() {
+        let (_tx, mut rx) = bounded::<i32>(4);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+    }
+
+    #[test]
+    fn bounded_try_recv_closed() {
+        let (tx, mut rx) = bounded::<i32>(4);
+        drop(tx);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[test]
+    fn bounded_recv_closed() {
+        let (tx, mut rx) = bounded::<i32>(4);
+        drop(tx);
+        let mut fut = rx.recv();
+        assert_eq!(poll_once(&mut fut), Poll::Ready(None));
+    }
+
+    #[test]
+    fn bounded_send_after_recv_dropped() {
+        // In this implementation, dropping the receiver does NOT close the
+        // channel from the sender's perspective. Sends still succeed.
+        let (tx, rx) = bounded::<i32>(4);
+        drop(rx);
+        // Send goes into the queue — no error.
+        assert!(tx.try_send(1).is_ok());
+    }
+
+    #[test]
+    fn bounded_send_closed_sender_side() {
+        // Verify that `closed` flag is set when all senders drop.
+        let (tx, mut rx) = bounded::<i32>(4);
+        tx.try_send(1).unwrap();
+        let tx2 = tx.clone();
+        drop(tx);
+        // Still open because tx2 exists.
+        tx2.try_send(2).unwrap();
+        drop(tx2);
+        // Now closed.
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert_eq!(rx.try_recv().unwrap(), 2);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[test]
+    fn bounded_multiple_values() {
+        let (tx, mut rx) = bounded::<i32>(8);
+        for i in 0..8 {
+            tx.try_send(i).unwrap();
+        }
+        for i in 0..8 {
+            assert_eq!(rx.try_recv().unwrap(), i);
+        }
+    }
+
+    #[test]
+    fn bounded_clone_sender() {
+        let (tx, mut rx) = bounded::<i32>(4);
+        let tx2 = tx.clone();
+        tx.try_send(1).unwrap();
+        tx2.try_send(2).unwrap();
+        drop(tx);
+        // Channel still open because tx2 exists.
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert_eq!(rx.try_recv().unwrap(), 2);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        drop(tx2);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+    }
+
+    #[test]
+    fn bounded_capacity_one() {
+        let (tx, mut rx) = bounded::<i32>(1);
+        tx.try_send(1).unwrap();
+        assert!(matches!(tx.try_send(2), Err(TrySendError::Full(2))));
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        tx.try_send(3).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), 3);
+    }
+
+    #[test]
+    fn bounded_async_send_wakes_recv() {
+        let (tx, mut rx) = bounded::<i32>(4);
+        let mut recv_fut = rx.recv();
+        assert_eq!(poll_once(&mut recv_fut), Poll::Pending);
+        tx.try_send(99).unwrap();
+        assert_eq!(poll_once(&mut recv_fut), Poll::Ready(Some(99)));
+    }
+
+    #[test]
+    fn bounded_async_recv_wakes_send() {
+        let (tx, mut rx) = bounded::<i32>(1);
+        tx.try_send(1).unwrap();
+        let mut send_fut = tx.send(2);
+        assert!(matches!(poll_once(&mut send_fut), Poll::Pending));
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert!(matches!(poll_once(&mut send_fut), Poll::Ready(Ok(()))));
+        assert_eq!(rx.try_recv().unwrap(), 2);
+    }
+}

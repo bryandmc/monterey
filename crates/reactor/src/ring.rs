@@ -566,9 +566,17 @@ impl Reactor {
 
     /// Submit an `IORING_OP_TIMEOUT` SQE for `deadline`.
     /// Returns the `(user_data, CompletionSlot)` pair.
+    /// Submit an `IORING_OP_TIMEOUT` SQE.
+    ///
+    /// # Safety
+    ///
+    /// `ts` must remain valid until the SQE is consumed by the kernel (i.e.,
+    /// until `submit()` or `submit_and_wait()` is called). The caller is
+    /// responsible for keeping the timespec alive — typically by storing it
+    /// in the future's state.
     pub fn submit_timeout(
         &mut self,
-        deadline: std::time::Instant,
+        ts: *const types::Timespec,
         waker: &std::task::Waker,
     ) -> (u64, Rc<CompletionSlot>) {
         let slot = CompletionSlot::new();
@@ -577,9 +585,7 @@ impl Reactor {
         let user_data = self.next_user_data(OpType::Timeout);
         self.completion_map.insert(user_data, slot.clone());
 
-        let ts = instant_to_timespec(deadline);
-
-        let sqe = io_uring::opcode::Timeout::new(&ts as *const types::Timespec)
+        let sqe = io_uring::opcode::Timeout::new(ts)
             .flags(io_uring::types::TimeoutFlags::ABS)
             .build()
             .user_data(user_data);
@@ -602,13 +608,16 @@ impl Reactor {
     }
 
     /// Update the deadline of an in-flight timer.
+    ///
+    /// # Safety
+    ///
+    /// `ts` must remain valid until the SQE is consumed by the kernel.
     pub fn update_timeout(
         &mut self,
         user_data: u64,
-        new_deadline: std::time::Instant,
+        ts: *const types::Timespec,
     ) -> io::Result<()> {
-        let ts = instant_to_timespec(new_deadline);
-        let sqe = io_uring::opcode::TimeoutUpdate::new(user_data, &ts as *const types::Timespec)
+        let sqe = io_uring::opcode::TimeoutUpdate::new(user_data, ts)
             .flags(io_uring::types::TimeoutFlags::ABS)
             .build()
             .user_data(0);

@@ -101,3 +101,39 @@ impl AsRef<[u8]> for ProvidedBufRef {
         self.as_slice()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provided_buf_ref_from_cqe() {
+        let data = [1u8, 2, 3, 4, 5];
+        let bref = ProvidedBufRef::from_cqe(data.as_ptr(), 5, 7, 42);
+        assert_eq!(bref.group_id(), 7);
+        assert_eq!(bref.buf_id(), 42);
+        assert_eq!(bref.len(), 5);
+        assert!(!bref.is_empty());
+        assert_eq!(bref.as_slice(), &[1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn provided_ring_config_default() {
+        let config = ProvidedRingConfig::default();
+        assert_eq!(config.entries, 256);
+        assert_eq!(config.buf_size, 4096);
+        assert_eq!(config.group_id, 0);
+    }
+
+    #[test]
+    fn provided_buf_ring_new() {
+        let config = ProvidedRingConfig {
+            entries: 128,
+            buf_size: 8192,
+            group_id: 3,
+        };
+        let ring = ProvidedBufRing::new(config);
+        assert_eq!(ring.group_id(), 3);
+        assert_eq!(ring.buf_size(), 8192);
+    }
+}

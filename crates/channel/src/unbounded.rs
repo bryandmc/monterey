@@ -112,3 +112,90 @@ impl<T: 'static> Future for UnboundedRecvFuture<T> {
         Poll::Pending
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{RawWaker, RawWakerVTable};
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    fn poll_once<F: Future>(f: &mut F) -> Poll<F::Output> {
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        unsafe { Pin::new_unchecked(f).poll(&mut cx) }
+    }
+
+    #[test]
+    fn unbounded_send_recv() {
+        let (tx, mut rx) = unbounded::<i32>();
+        tx.send(42).unwrap();
+        assert_eq!(rx.try_recv(), Some(42));
+    }
+
+    #[test]
+    fn unbounded_try_recv_empty() {
+        let (_tx, mut rx) = unbounded::<i32>();
+        assert_eq!(rx.try_recv(), None);
+    }
+
+    #[test]
+    fn unbounded_recv_closed() {
+        let (tx, mut rx) = unbounded::<i32>();
+        drop(tx);
+        let mut fut = rx.recv();
+        assert_eq!(poll_once(&mut fut), Poll::Ready(None));
+    }
+
+    #[test]
+    fn unbounded_send_after_recv_dropped() {
+        // Dropping receiver does NOT close the channel from sender's perspective.
+        let (tx, rx) = unbounded::<i32>();
+        drop(rx);
+        assert!(tx.send(1).is_ok());
+    }
+
+    #[test]
+    fn unbounded_send_closed_sender_side() {
+        let (tx, mut rx) = unbounded::<i32>();
+        tx.send(1).unwrap();
+        drop(tx);
+        assert_eq!(rx.try_recv(), Some(1));
+        // Channel drained and closed — recv returns None.
+        let mut fut = rx.recv();
+        assert_eq!(poll_once(&mut fut), Poll::Ready(None));
+    }
+
+    #[test]
+    fn unbounded_many_values() {
+        let (tx, mut rx) = unbounded::<i32>();
+        for i in 0..1000 {
+            tx.send(i).unwrap();
+        }
+        for i in 0..1000 {
+            assert_eq!(rx.try_recv(), Some(i));
+        }
+        assert_eq!(rx.try_recv(), None);
+    }
+
+    #[test]
+    fn unbounded_clone_sender() {
+        let (tx, mut rx) = unbounded::<i32>();
+        let tx2 = tx.clone();
+        tx.send(1).unwrap();
+        tx2.send(2).unwrap();
+        drop(tx);
+        assert_eq!(rx.try_recv(), Some(1));
+        assert_eq!(rx.try_recv(), Some(2));
+        // Channel still open.
+        assert_eq!(rx.try_recv(), None);
+        drop(tx2);
+        // Now closed.
+        let mut fut = rx.recv();
+        assert_eq!(poll_once(&mut fut), Poll::Ready(None));
+    }
+}

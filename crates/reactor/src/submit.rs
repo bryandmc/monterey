@@ -40,3 +40,52 @@ pub fn check_io_result(result: i32) -> std::io::Result<i32> {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_io_result_success() {
+        assert_eq!(check_io_result(42).unwrap(), 42);
+    }
+
+    #[test]
+    fn check_io_result_zero() {
+        assert_eq!(check_io_result(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn check_io_result_negative() {
+        let err = check_io_result(-libc::ENOENT).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    }
+
+    #[test]
+    fn yield_on_completion_resolves() {
+        use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+
+        let slot = CompletionSlot::new();
+        let mut fut = YieldOnCompletion::new(slot.clone());
+
+        // Before store: pending.
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Pending
+        ));
+
+        // Store result.
+        slot.store(100, 0x20);
+
+        // After store: ready.
+        match Pin::new(&mut fut).poll(&mut cx) {
+            Poll::Ready((100, 0x20)) => {}
+            other => panic!("expected Ready((100, 0x20)), got {:?}", other),
+        }
+    }
+}

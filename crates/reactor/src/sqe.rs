@@ -200,3 +200,35 @@ pub fn tee(
     .flags(splice_flags)
     .build()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqe_nop() {
+        let entry = nop(0xDEAD);
+        assert_eq!(entry.get_user_data(), 0xDEAD);
+    }
+
+    #[test]
+    fn sqe_socket() {
+        let entry = socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        // Just verify it builds without panic — the opcode is correct if
+        // io_uring crate builds it.
+        assert_eq!(entry.get_user_data(), 0);
+    }
+
+    #[test]
+    fn sqe_close_fixed() {
+        let entry = close_fixed(FixedFd(5));
+        assert_eq!(entry.get_user_data(), 0);
+    }
+
+    #[test]
+    fn sqe_msg_ring() {
+        let entry = msg_ring(3, 1, 0x1234, 0);
+        // MsgRingData builds correctly.
+        assert_eq!(entry.get_user_data(), 0);
+    }
+}

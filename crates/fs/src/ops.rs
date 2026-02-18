@@ -155,3 +155,32 @@ pub async fn statx(path: &Path, mask: StatxMask) -> io::Result<libc::statx> {
     check_io_result(result)?;
     Ok(stat)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statx_mask_basic() {
+        let mask = StatxMask::TYPE;
+        assert!(mask.contains(StatxMask::TYPE));
+        assert!(!mask.contains(StatxMask::SIZE));
+    }
+
+    #[test]
+    fn statx_mask_all_contains_basics() {
+        let all = StatxMask::ALL;
+        assert!(all.contains(StatxMask::TYPE));
+        assert!(all.contains(StatxMask::SIZE));
+        assert!(all.contains(StatxMask::INO));
+    }
+
+    #[test]
+    fn statx_mask_bitflags() {
+        let combined = StatxMask::TYPE | StatxMask::SIZE | StatxMask::MODE;
+        assert!(combined.contains(StatxMask::TYPE));
+        assert!(combined.contains(StatxMask::SIZE));
+        assert!(combined.contains(StatxMask::MODE));
+        assert!(!combined.contains(StatxMask::NLINK));
+    }
+}
