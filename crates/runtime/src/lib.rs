@@ -169,16 +169,8 @@ pub fn on_app_message(handler: impl Fn(u64) + 'static) {
 // ── Utility ───────────────────────────────────────────────────────────────────
 
 /// Returns the current core's 0-based index within the runtime.
-///
-/// # Panics
-/// Panics if called outside a monterey runtime thread.
 pub fn current_core_id() -> usize {
-    CURRENT_EXECUTOR.with(|e| {
-        e.borrow()
-            .as_ref()
-            .expect("current_core_id: not on a monterey core")
-            .core_id()
-    })
+    monterey_executor::CORE_ID.with(|id| id.get())
 }
 
 /// Returns the number of cores in the running runtime.

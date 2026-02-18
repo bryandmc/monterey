@@ -7,8 +7,7 @@ use monterey_reactor::{Reactor, RingConfig, RingFdTable, CURRENT_REACTOR, RING_F
 use monterey_buffers::{FixedBufferPool, BufferConfig};
 
 use crate::executor::Executor;
-use crate::scheduler::FifoScheduler;
-use crate::{CURRENT_EXECUTOR, Scheduler};
+use crate::{CURRENT_EXECUTOR, CORE_ID, Scheduler};
 
 /// Per-core configuration derived from `RuntimeConfig`.
 pub struct CoreConfig {
@@ -59,26 +58,28 @@ pub fn core_main(
         *p.borrow_mut() = Some(buf_pool.clone());
     });
 
-    // 6. Initialize executor.
-    //    Store the real executor in CURRENT_EXECUTOR so that spawn() inside
-    //    init_fn inserts tasks into the executor that the event loop drives.
+    // 6. Set CORE_ID thread-local (read by current_core_id()).
+    CORE_ID.with(|id| id.set(config.core_id));
+
+    // 7. Initialize executor.
+    //    Store in CURRENT_EXECUTOR so that on_app_message() can register
+    //    handlers during init_fn. spawn() goes through SPAWN_QUEUE instead.
     let scheduler = (config.scheduler)();
     CURRENT_EXECUTOR.with(|e| *e.borrow_mut() = Some(
         Executor::new(config.core_id, scheduler)
     ));
 
-    // 7. Run optional core-init function.
+    // 8. Run optional core-init function.
     if let Some(init) = config.init_fn {
         init();
     }
 
-    // Take the executor (now containing any tasks spawned by init_fn) back
-    // as a local variable for the event loop.  Re-install a placeholder so
-    // that spawn() during task execution still has somewhere to go.
+    // Take the executor as a local variable for the event loop.
+    // CURRENT_EXECUTOR is no longer needed (spawn() uses SPAWN_QUEUE).
     let mut executor = CURRENT_EXECUTOR.with(|e| e.borrow_mut().take().unwrap());
-    CURRENT_EXECUTOR.with(|e| *e.borrow_mut() = Some(
-        Executor::new(config.core_id, Box::new(FifoScheduler::default()))
-    ));
+
+    // Drain any tasks spawned by init_fn.
+    executor.drain_spawn_queue();
 
     // 8. Event loop.
     loop {
@@ -104,22 +105,17 @@ pub fn core_main(
             }
         });
 
-        // b. Run all ready tasks.  The reactor borrow is NOT held here,
+        // b. Drain spawn queue (picks up tasks spawned between turns).
+        executor.drain_spawn_queue();
+
+        // c. Run all ready tasks.  The reactor borrow is NOT held here,
         //    so tasks can freely access CURRENT_REACTOR to submit SQEs.
         executor.run_ready();
 
-        // b'. Adopt any tasks spawned by monterey::spawn() during task execution.
-        //     Those tasks land in the placeholder CURRENT_EXECUTOR; transfer them
-        //     to the real executor so they'll run on the next turn.
-        CURRENT_EXECUTOR.with(|e| {
-            if let Some(ref mut placeholder) = *e.borrow_mut() {
-                if placeholder.task_count() > 0 {
-                    executor.adopt_tasks_from(placeholder);
-                }
-            }
-        });
+        // d. Drain again (picks up tasks spawned during run_ready).
+        executor.drain_spawn_queue();
 
-        // c. Flush pending SQEs and compute idle/iopoll status.
+        // e. Flush pending SQEs and compute idle/iopoll status.
         let (idle, has_iopoll) = CURRENT_REACTOR.with(|r| {
             let mut reactor_ref = r.borrow_mut();
             let reactor = reactor_ref.as_mut().unwrap();
@@ -135,7 +131,7 @@ pub fn core_main(
              reactor.has_iopoll_inflight())
         });
 
-        // d. If idle, block until any CQE arrives (timer, I/O, or MSG_RING).
+        // f. If idle, block until any CQE arrives (timer, I/O, or MSG_RING).
         if idle {
             CURRENT_REACTOR.with(|r| {
                 let mut reactor_ref = r.borrow_mut();

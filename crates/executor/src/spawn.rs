@@ -6,9 +6,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use crate::executor::Executor;
-use crate::task::TaskId;
-use crate::CURRENT_EXECUTOR;
+use crate::SPAWN_QUEUE;
 
 // ── JoinState ─────────────────────────────────────────────────────────────────
 
@@ -97,11 +95,8 @@ where
     let handle = JoinHandle { state: state.clone() };
     let wrapper = JoinableTask { inner: future, state };
 
-    CURRENT_EXECUTOR.with(|exec| {
-        exec.borrow_mut()
-            .as_mut()
-            .expect("spawn called outside of a monterey runtime")
-            .spawn(wrapper);
+    SPAWN_QUEUE.with(|q| {
+        q.borrow_mut().push(Box::pin(wrapper));
     });
 
     handle

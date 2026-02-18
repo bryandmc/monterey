@@ -3,8 +3,6 @@
 use slab::Slab;
 use std::task::Context;
 
-use monterey_buffers::FixedBufferPool;
-
 use crate::task::{Task, TaskId, TaskState};
 use crate::scheduler::Scheduler;
 use crate::waker::{create_waker, PENDING_WAKES, CURRENT_TASK_ID};
@@ -129,30 +127,25 @@ impl Executor {
         self.task_count
     }
 
-    /// Drain all tasks from `other` into `self`, re-inserting and enqueuing them.
+    /// Drain the thread-local spawn queue into this executor.
     ///
-    /// Used by the event loop to adopt tasks spawned via `monterey::spawn()`
-    /// during task execution — those tasks land in the placeholder executor
-    /// stored in `CURRENT_EXECUTOR` and need to be transferred to the real
-    /// executor driving the event loop.
-    pub fn adopt_tasks_from(&mut self, other: &mut Executor) {
-        // Drain the slab in-order.
-        let task_ids: Vec<usize> = other.tasks.iter().map(|(id, _)| id).collect();
-        for old_id in task_ids {
-            let task = other.tasks.remove(old_id);
-            other.task_count -= 1;
-            let new_id = TaskId(self.tasks.vacant_key());
-            let adopted = Task {
-                id: new_id,
-                future: task.future,
-                state: TaskState::Ready,
-            };
-            self.tasks.insert(adopted);
-            self.scheduler.enqueue(new_id);
-            self.task_count += 1;
-        }
-        // Clear the other executor's scheduler (its entries are stale).
-        while other.scheduler.next().is_some() {}
+    /// Futures pushed by `spawn()` during task execution (or init) land in
+    /// `SPAWN_QUEUE`. This method moves them into the executor's slab and
+    /// enqueues them for scheduling.
+    pub fn drain_spawn_queue(&mut self) {
+        crate::SPAWN_QUEUE.with(|q| {
+            for future in q.borrow_mut().drain(..) {
+                let id = TaskId(self.tasks.vacant_key());
+                let task = Task {
+                    id,
+                    future,
+                    state: TaskState::Ready,
+                };
+                self.tasks.insert(task);
+                self.scheduler.enqueue(id);
+                self.task_count += 1;
+            }
+        });
     }
 
     // ── Wake queue drain ─────────────────────────────────────────────────────
