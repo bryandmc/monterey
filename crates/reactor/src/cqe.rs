@@ -1,7 +1,7 @@
 //! CQE decoding, user_data encoding, and completion slot management.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
@@ -110,44 +110,6 @@ impl CompletionSlot {
     }
 }
 
-// ── CompletionMap ──────────────────────────────────────────────────────────────
-
-/// Map from `user_data` → `CompletionSlot` for all in-flight operations.
-/// On completion, the slot is removed and the result stored.
-pub struct CompletionMap {
-    slots: HashMap<u64, Rc<CompletionSlot>>,
-}
-
-impl CompletionMap {
-    pub fn new() -> Self {
-        Self {
-            slots: HashMap::with_capacity(256),
-        }
-    }
-
-    pub fn insert(&mut self, user_data: u64, slot: Rc<CompletionSlot>) {
-        self.slots.insert(user_data, slot);
-    }
-
-    pub fn remove(&mut self, user_data: u64) -> Option<Rc<CompletionSlot>> {
-        self.slots.remove(&user_data)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-}
-
-impl Default for CompletionMap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 // ── MultiShotSlot ────────────────────────────────────────────────────────────
 
 /// Shared state for multishot operations (e.g. ZC RX).
@@ -201,6 +163,19 @@ impl MultiShotSlot {
         *self.waker.borrow_mut() = Some(cx.waker().clone());
         Poll::Pending
     }
+}
+
+// ── Slot ─────────────────────────────────────────────────────────────────────
+
+/// Unified slot type for the completion map.
+///
+/// Every in-flight SQE is tracked by exactly one entry in the reactor's
+/// slot map, keyed by its `user_data` token.
+pub enum Slot {
+    /// Single-shot: one SQE → one CQE → done. Removed on dispatch.
+    Single(Rc<CompletionSlot>),
+    /// Multi-shot: one SQE → many CQEs → done when `IORING_CQE_F_MORE` clears.
+    Multi(Rc<MultiShotSlot>),
 }
 
 #[cfg(test)]
@@ -278,31 +253,16 @@ mod tests {
     }
 
     #[test]
-    fn completion_map_insert_remove() {
-        let mut map = CompletionMap::new();
+    fn slot_single_variant() {
         let slot = CompletionSlot::new();
-        map.insert(100, slot.clone());
-        assert_eq!(map.len(), 1);
-        let removed = map.remove(100);
-        assert!(removed.is_some());
-        assert_eq!(map.len(), 0);
+        let s = Slot::Single(slot);
+        assert!(matches!(s, Slot::Single(_)));
     }
 
     #[test]
-    fn completion_map_remove_missing() {
-        let mut map = CompletionMap::new();
-        assert!(map.remove(999).is_none());
-    }
-
-    #[test]
-    fn completion_map_len() {
-        let mut map = CompletionMap::new();
-        assert!(map.is_empty());
-        map.insert(1, CompletionSlot::new());
-        map.insert(2, CompletionSlot::new());
-        assert_eq!(map.len(), 2);
-        assert!(!map.is_empty());
-        map.remove(1);
-        assert_eq!(map.len(), 1);
+    fn slot_multi_variant() {
+        let slot = MultiShotSlot::new();
+        let s = Slot::Multi(slot);
+        assert!(matches!(s, Slot::Multi(_)));
     }
 }

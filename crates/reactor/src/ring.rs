@@ -18,7 +18,7 @@ type IoPollRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry>;
 use monterey_buffers::BufferPool;
 
 use crate::cqe::{
-    CompletionMap, CompletionSlot, MultiShotSlot, OpType, RawCqe, decode_user_data,
+    CompletionSlot, MultiShotSlot, OpType, RawCqe, Slot, decode_user_data,
     encode_user_data,
 };
 use crate::registered::{FixedFd, FixedFileTable};
@@ -155,8 +155,8 @@ pub struct Reactor {
     /// Mid-turn flush trigger threshold.
     submit_threshold: usize,
 
-    /// Completion dispatch map — maps user_data to CompletionSlots.
-    completion_map: CompletionMap,
+    /// Unified slot map — maps user_data to single-shot or multi-shot slots.
+    slots: HashMap<u64, Slot>,
 
     /// Monotonically increasing counter for generating unique user_data tokens.
     next_token: u64,
@@ -166,10 +166,6 @@ pub struct Reactor {
 
     /// Approximate count of in-flight IOPOLL operations.
     iopoll_inflight: usize,
-
-    /// Multishot completion map — maps user_data → MultiShotSlot.
-    /// Used by multishot operations (e.g., ZC RX RecvZc) dispatched on the main ring.
-    multishot_map: HashMap<u64, Rc<MultiShotSlot>>,
 }
 
 impl Reactor {
@@ -207,11 +203,10 @@ impl Reactor {
             pending_sqes: 0,
             pending_iopoll_sqes: 0,
             submit_threshold: config.submit_threshold,
-            completion_map: CompletionMap::new(),
+            slots: HashMap::with_capacity(256),
             next_token: 1,
             core_id,
             iopoll_inflight: 0,
-            multishot_map: HashMap::new(),
         })
     }
 
@@ -305,7 +300,7 @@ impl Reactor {
     ) -> (u64, Rc<CompletionSlot>) {
         let ud = encode_user_data(OpType::Io, 0, task_id);
         let slot = CompletionSlot::new();
-        self.completion_map.insert(ud, slot.clone());
+        self.slots.insert(ud, Slot::Single(slot.clone()));
         (ud, slot)
     }
 
@@ -589,20 +584,22 @@ impl Reactor {
                 // user_data = encode_user_data(OpType::MsgRing, 0, 0) — no task to wake.
             }
             OpType::Timeout | OpType::Io | OpType::FutexWait => {
-                // Try single-shot completion first.
-                if let Some(slot) = self.completion_map.remove(raw.user_data) {
-                    slot.store(raw.result, raw.flags);
-                    wake_fn(task_id);
-                    return;
-                }
-                // Try multishot completion (e.g., ZC RX RecvZc).
-                if let Some(slot) = self.multishot_map.get(&raw.user_data) {
-                    slot.push(*raw);
-                    if !cqueue::more(raw.flags) {
-                        slot.mark_done();
-                        self.multishot_map.remove(&raw.user_data);
+                if let Some(slot) = self.slots.remove(&raw.user_data) {
+                    match slot {
+                        Slot::Single(s) => {
+                            s.store(raw.result, raw.flags);
+                            wake_fn(task_id);
+                        }
+                        Slot::Multi(s) => {
+                            s.push(*raw);
+                            if cqueue::more(raw.flags) {
+                                // More CQEs coming — re-insert.
+                                self.slots.insert(raw.user_data, Slot::Multi(s));
+                            } else {
+                                s.mark_done();
+                            }
+                        }
                     }
-                    return;
                 }
                 // No slot → stale, cancelled, or internal CQE → discard.
             }
@@ -630,7 +627,7 @@ impl Reactor {
         slot.poll_register_waker(waker);
 
         let user_data = self.next_user_data(OpType::Timeout);
-        self.completion_map.insert(user_data, slot.clone());
+        self.slots.insert(user_data, Slot::Single(slot.clone()));
 
         let sqe = io_uring::opcode::Timeout::new(ts)
             .flags(io_uring::types::TimeoutFlags::ABS)
@@ -643,10 +640,9 @@ impl Reactor {
 
     /// Submit `IORING_OP_ASYNC_CANCEL` targeting `user_data`.
     pub fn cancel_op(&mut self, user_data: u64) {
-        // Remove from both maps so dispatch_cqe() discards the
+        // Remove from the slot map so dispatch_cqe() discards the
         // eventual -ECANCELED CQE without trying to wake a dead task.
-        self.completion_map.remove(user_data);
-        self.multishot_map.remove(&user_data);
+        self.slots.remove(&user_data);
 
         let sqe = io_uring::opcode::AsyncCancel::new(user_data)
             .build()
@@ -684,7 +680,7 @@ impl Reactor {
 
     /// Insert a completion slot into the map (used by `LinkedChain`).
     pub fn completion_map_insert(&mut self, user_data: u64, slot: Rc<CompletionSlot>) {
-        self.completion_map.insert(user_data, slot);
+        self.slots.insert(user_data, Slot::Single(slot));
     }
 
     /// Send a cross-core message to another core via `IORING_OP_MSG_RING`.
@@ -704,12 +700,7 @@ impl Reactor {
 
     /// Register a multishot completion slot (e.g., for ZC RX RecvZc).
     pub fn multishot_insert(&mut self, ud: u64, slot: Rc<MultiShotSlot>) {
-        self.multishot_map.insert(ud, slot);
-    }
-
-    /// Remove a multishot slot (called on stream drop).
-    pub fn multishot_remove(&mut self, ud: u64) {
-        self.multishot_map.remove(&ud);
+        self.slots.insert(ud, Slot::Multi(slot));
     }
 
     // ── IFQ registration ────────────────────────────────────────────────────
