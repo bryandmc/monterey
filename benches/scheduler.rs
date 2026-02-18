@@ -9,10 +9,10 @@
 
 use std::time::Instant;
 
+use std::sync::Arc;
+
 use monterey::{
     Runtime, RuntimeConfig,
-    FifoScheduler, PriorityScheduler,
-    PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW, PRIORITY_IDLE,
     spawn,
 };
 
@@ -21,6 +21,9 @@ const TASKS: u64 = 100_000;
 fn main() {
     let config = RuntimeConfig {
         core_count: 1,
+        init_fn: Some(Arc::new(|| {
+            spawn(run_scheduler_bench());
+        })),
         ..RuntimeConfig::default()
     };
 
@@ -46,6 +49,9 @@ async fn run_scheduler_bench() {
 
     println!("\nPriorityScheduler — priority ordering test:");
     bench_priority_ordering().await;
+
+    println!("\nDone.");
+    std::process::exit(0);
 }
 
 async fn bench_fifo_scheduler() {

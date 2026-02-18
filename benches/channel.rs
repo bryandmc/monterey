@@ -12,6 +12,8 @@
 
 use std::time::Instant;
 
+use std::sync::Arc;
+
 use monterey::{
     Runtime, RuntimeConfig,
     bounded, unbounded, oneshot,
@@ -23,6 +25,9 @@ const MESSAGES: u64 = 1_000_000;
 fn main() {
     let config = RuntimeConfig {
         core_count: 1,
+        init_fn: Some(Arc::new(|| {
+            spawn(run_channel_bench());
+        })),
         ..RuntimeConfig::default()
     };
 
@@ -49,11 +54,14 @@ async fn run_channel_bench() {
 
     println!();
     bench_oneshot().await;
+
+    println!("\nDone.");
+    std::process::exit(0);
 }
 
 /// Benchmark a bounded channel with a given capacity.
 async fn bench_bounded(capacity: usize) {
-    let (tx, rx) = bounded::<u64>(capacity);
+    let (tx, mut rx) = bounded::<u64>(capacity);
 
     // Sender task.
     let sender = spawn(async move {
@@ -85,7 +93,7 @@ async fn bench_bounded(capacity: usize) {
 
 /// Benchmark the unbounded channel.
 async fn bench_unbounded() {
-    let (tx, rx) = unbounded::<u64>();
+    let (tx, mut rx) = unbounded::<u64>();
 
     // Sender task.
     let sender = spawn(async move {

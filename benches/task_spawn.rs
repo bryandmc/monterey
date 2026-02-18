@@ -8,6 +8,8 @@
 
 use std::time::Instant;
 
+use std::sync::Arc;
+
 use monterey::{Runtime, RuntimeConfig, spawn};
 
 const WARMUP_ITERS: u64 = 10_000;
@@ -16,6 +18,9 @@ const BENCH_ITERS: u64 = 1_000_000;
 fn main() {
     let config = RuntimeConfig {
         core_count: 1,
+        init_fn: Some(Arc::new(|| {
+            spawn(run_task_spawn_bench());
+        })),
         ..RuntimeConfig::default()
     };
 
@@ -111,4 +116,5 @@ async fn run_task_spawn_bench() {
     }
 
     println!("\nDone.");
+    std::process::exit(0);
 }

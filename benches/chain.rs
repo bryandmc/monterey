@@ -11,11 +11,13 @@
 
 use std::time::Instant;
 
+use std::sync::Arc;
+
 use monterey::{
     Runtime, RuntimeConfig,
     LinkedChain,
-    FixedFd,
     CURRENT_REACTOR,
+    spawn,
 };
 
 const ITERS: u64 = 100_000;
@@ -23,6 +25,9 @@ const ITERS: u64 = 100_000;
 fn main() {
     let config = RuntimeConfig {
         core_count: 1,
+        init_fn: Some(Arc::new(|| {
+            spawn(run_chain_bench());
+        })),
         ..RuntimeConfig::default()
     };
 
@@ -37,6 +42,9 @@ async fn run_chain_bench() {
     for chain_len in [1, 2, 4, 8, 16] {
         bench_nop_chain(chain_len).await;
     }
+
+    println!("\nDone.");
+    std::process::exit(0);
 }
 
 /// Benchmark submitting NOP chains of a given length.
@@ -73,7 +81,7 @@ async fn bench_nop_chain(chain_len: usize) {
 fn build_nop_chain(len: usize) -> LinkedChain {
     let mut chain = LinkedChain::new();
     for _ in 0..len {
-        chain.push_nop();
+        chain = chain.push(io_uring::opcode::Nop::new().build());
     }
     chain
 }
