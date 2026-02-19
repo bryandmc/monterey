@@ -7,15 +7,18 @@
 //! Usage:
 //!   cargo bench --bench net
 
+use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
     FixedFd, OwnedBuf, Runtime, RuntimeConfig,
-    accept_once, close, read, send, send_zc, shutdown,
+    accept, accept_once, close, read, send, send_zc, shutdown,
     spawn, tcp_connect, tcp_listen,
     udp_bind, send_to, recv_from,
+    pipe, splice, SpliceFlags,
     Shutdown, oneshot,
 };
 
@@ -33,6 +36,44 @@ const UDP_SEND_TO_ITERS: u64 = 100_000;
 const UDP_ECHO_ITERS: u64 = 10_000;
 
 const MSG_SIZE: usize = 1024;
+
+/// TCP streaming throughput: size → iterations (~100 MB total per size).
+const THROUGHPUT_SIZES: &[(usize, u64)] = &[
+    (1024,      100_000),  // 1 KiB   → ~100 MB
+    (4096,       25_000),  // 4 KiB   → ~100 MB
+    (16384,       6_000),  // 16 KiB  → ~96 MB
+    (65536,       1_500),  // 64 KiB  → ~96 MB
+    (262144,        400),  // 256 KiB → ~100 MB
+];
+
+/// TCP echo latency sweep sizes and iteration counts.
+const LATENCY_SIZES: &[(usize, u64)] = &[
+    (64,     50_000),
+    (256,    50_000),
+    (1024,   50_000),
+    (4096,   25_000),
+    (16384,  10_000),
+    (65536,   5_000),
+];
+
+/// UDP echo latency sweep sizes and iteration counts.
+const UDP_LATENCY_SIZES: &[(usize, u64)] = &[
+    (64,     50_000),
+    (256,    50_000),
+    (1024,   50_000),
+    (4096,   25_000),
+    (16384,  10_000),
+];
+
+const ACCEPT_ITERS: u64 = 10_000;
+
+/// TCP proxy comparison: manual read+send vs splice, by chunk size.
+const PROXY_SIZES: &[(usize, u64)] = &[
+    (1024,    50_000),  // 1 KiB
+    (4096,    25_000),  // 4 KiB
+    (16384,   10_000),  // 16 KiB
+    (65536,    2_500),  // 64 KiB
+];
 
 /// Send vs send_zc comparison sizes and iteration counts.
 const SEND_COMPARISON: &[(usize, u64)] = &[
@@ -85,6 +126,31 @@ async fn run_net_bench() {
     // UDP benchmarks.
     results.push(bench_udp_send_to_1k().await);
     results.push(bench_udp_echo_roundtrip().await);
+
+    // TCP streaming throughput.
+    for &(size, iters) in THROUGHPUT_SIZES {
+        results.push(bench_tcp_throughput(size, iters).await);
+    }
+
+    // TCP echo latency sweep.
+    for &(size, iters) in LATENCY_SIZES {
+        results.push(bench_tcp_echo_latency(size, iters).await);
+    }
+
+    // UDP echo latency sweep.
+    for &(size, iters) in UDP_LATENCY_SIZES {
+        results.push(bench_udp_echo_latency(size, iters).await);
+    }
+
+    // Accept comparison.
+    results.push(bench_accept_single().await);
+    results.push(bench_accept_multi().await);
+
+    // TCP proxy comparison: manual read+send vs splice.
+    for &(size, iters) in PROXY_SIZES {
+        results.push(bench_proxy_manual(size, iters).await);
+        results.push(bench_proxy_splice(size, iters).await);
+    }
 
     // ── Output ───────────────────────────────────────────────────────────
     print_table("monterey network benchmark suite", &results);
@@ -185,11 +251,12 @@ async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> Ben
 
     let size_label = format_size(size);
     let method = if zero_copy { "send_zc" } else { "send" };
-    bench_result(
+    bench_result_with_throughput(
         &format!("{method}_{size_label}"),
         "tcp_send",
         iters,
         elapsed,
+        size,
     )
 }
 
@@ -245,7 +312,7 @@ async fn bench_tcp_read_1k() -> BenchResult {
     let _ = close(server).await;
     let _ = close(listener).await;
 
-    bench_result("tcp_read_1k", "tcp", TCP_READ_ITERS, elapsed)
+    bench_result_with_throughput("tcp_read_1k", "tcp", TCP_READ_ITERS, elapsed, MSG_SIZE)
 }
 
 /// Echo benchmark: client send + read round-trip, server echoes until all
@@ -295,7 +362,7 @@ async fn bench_tcp_echo_roundtrip() -> BenchResult {
     let _ = close(client).await;
     let _ = close(listener).await;
 
-    bench_result("tcp_echo_roundtrip", "tcp", TCP_ECHO_ITERS, elapsed)
+    bench_result_with_throughput("tcp_echo_roundtrip", "tcp", TCP_ECHO_ITERS, elapsed, MSG_SIZE)
 }
 
 // ── TCP connection lifecycle benchmarks ──────────────────────────────────────
@@ -424,7 +491,7 @@ async fn bench_udp_send_to_1k() -> BenchResult {
     let _ = close(sender).await;
     let _ = close(receiver).await;
 
-    bench_result("udp_send_to_1k", "udp", UDP_SEND_TO_ITERS, elapsed)
+    bench_result_with_throughput("udp_send_to_1k", "udp", UDP_SEND_TO_ITERS, elapsed, MSG_SIZE)
 }
 
 async fn bench_udp_echo_roundtrip() -> BenchResult {
@@ -468,5 +535,435 @@ async fn bench_udp_echo_roundtrip() -> BenchResult {
     let _ = close(client_sock).await;
     let _ = close(server_sock).await;
 
-    bench_result("udp_echo_roundtrip", "udp", UDP_ECHO_ITERS, elapsed)
+    bench_result_with_throughput("udp_echo_roundtrip", "udp", UDP_ECHO_ITERS, elapsed, MSG_SIZE)
+}
+
+// ── TCP streaming throughput benchmarks ──────────────────────────────────────
+
+/// Sustained streaming throughput: sender and receiver run concurrently,
+/// clock measures the receiver's measured loop. Reports ns per chunk.
+async fn bench_tcp_throughput(size: usize, iters: u64) -> BenchResult {
+    let (listener, client, server) = loopback_pair().await;
+    let buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    let warmup = iters / WARMUP_FRACTION;
+
+    let (done_tx, done_rx) = oneshot::<()>();
+
+    // Sender task: sends warmup + measured chunks, then shuts down write side.
+    spawn(async move {
+        for _ in 0..(warmup + iters) {
+            if send(client, &buf).await.is_err() {
+                break;
+            }
+        }
+        let _ = shutdown(client, Shutdown::Write).await;
+        done_tx.send(()).ok();
+        let _ = close(client).await;
+    });
+
+    // Receiver: drain warmup bytes.
+    let warmup_bytes = warmup as usize * size;
+    let mut remaining = warmup_bytes;
+    while remaining > 0 {
+        let data = read(server, 0, size).await.unwrap();
+        remaining = remaining.saturating_sub(data.len());
+    }
+
+    // Measured receive.
+    let measured_bytes = iters as usize * size;
+    let mut remaining = measured_bytes;
+    let t0 = Instant::now();
+    while remaining > 0 {
+        let data = read(server, 0, size).await.unwrap();
+        if data.is_empty() {
+            break;
+        }
+        remaining = remaining.saturating_sub(data.len());
+    }
+    let elapsed = t0.elapsed();
+
+    done_rx.recv().await.ok();
+    let _ = close(server).await;
+    let _ = close(listener).await;
+
+    let label = format_size(size);
+    bench_result_with_throughput(
+        &format!("throughput_{label}"),
+        "tcp_throughput",
+        iters,
+        elapsed,
+        size,
+    )
+}
+
+// ── TCP echo latency sweep ──────────────────────────────────────────────────
+
+/// Ping-pong round-trip latency at a given message size.
+async fn bench_tcp_echo_latency(size: usize, iters: u64) -> BenchResult {
+    let (listener, client, server) = loopback_pair().await;
+    let client_buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    let warmup = iters / WARMUP_FRACTION;
+    let total_bytes = (iters + warmup) as usize * size;
+
+    let (done_tx, done_rx) = oneshot::<()>();
+
+    // Echo server: reads and echoes until total bytes processed.
+    spawn(async move {
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            match read(server, 0, size).await {
+                Ok(data) if data.is_empty() => break,
+                Ok(data) => {
+                    remaining = remaining.saturating_sub(data.len());
+                    let reply = OwnedBuf::from_slice(&data);
+                    if send(server, &reply).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        done_tx.send(()).ok();
+        let _ = close(server).await;
+    });
+
+    // Warmup.
+    for _ in 0..warmup {
+        send(client, &client_buf).await.unwrap();
+        let _ = read(client, 0, size).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        send(client, &client_buf).await.unwrap();
+        let _ = read(client, 0, size).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    done_rx.recv().await.ok();
+    let _ = close(client).await;
+    let _ = close(listener).await;
+
+    let label = format_size(size);
+    bench_result_with_throughput(
+        &format!("tcp_rtt_{label}"),
+        "tcp_latency",
+        iters,
+        elapsed,
+        size,
+    )
+}
+
+// ── UDP echo latency sweep ──────────────────────────────────────────────────
+
+/// Ping-pong round-trip latency over UDP at a given message size.
+async fn bench_udp_echo_latency(size: usize, iters: u64) -> BenchResult {
+    let client_sock = udp_bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let server_sock = udp_bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let server_addr = listener_local_addr(server_sock);
+    let warmup = iters / WARMUP_FRACTION;
+    let total = iters + warmup;
+
+    let data = vec![0xABu8; size];
+
+    let (done_tx, done_rx) = oneshot::<()>();
+
+    // Server echo task: handles exactly `total` datagrams.
+    spawn(async move {
+        for _ in 0..total {
+            match recv_from(server_sock, 0).await {
+                Ok((buf, peer)) => {
+                    let _ = send_to(server_sock, buf.as_slice(), peer).await;
+                }
+                Err(_) => break,
+            }
+        }
+        done_tx.send(()).ok();
+    });
+
+    // Warmup.
+    for _ in 0..warmup {
+        send_to(client_sock, &data, server_addr).await.unwrap();
+        let _ = recv_from(client_sock, 0).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        send_to(client_sock, &data, server_addr).await.unwrap();
+        let _ = recv_from(client_sock, 0).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    done_rx.recv().await.ok();
+    let _ = close(client_sock).await;
+    let _ = close(server_sock).await;
+
+    let label = format_size(size);
+    bench_result_with_throughput(
+        &format!("udp_rtt_{label}"),
+        "udp_latency",
+        iters,
+        elapsed,
+        size,
+    )
+}
+
+// ── Accept benchmarks ───────────────────────────────────────────────────────
+
+/// Single-shot accept in a loop via `accept_once`.
+async fn bench_accept_single() -> BenchResult {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let listener = tcp_listen(addr, 1024).await.expect("tcp_listen");
+    let local_addr = listener_local_addr(listener);
+    let warmup = ACCEPT_ITERS / WARMUP_FRACTION;
+
+    let (done_tx, done_rx) = oneshot::<()>();
+
+    // Connector task: connects then closes each fd.
+    spawn(async move {
+        for _ in 0..(warmup + ACCEPT_ITERS) {
+            let fd = tcp_connect(local_addr).await.unwrap();
+            let _ = close(fd).await;
+        }
+        done_tx.send(()).ok();
+    });
+
+    // Warmup.
+    for _ in 0..warmup {
+        let (server, _) = accept_once(listener).await.unwrap();
+        let _ = close(server).await;
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..ACCEPT_ITERS {
+        let (server, _) = accept_once(listener).await.unwrap();
+        let _ = close(server).await;
+    }
+    let elapsed = t0.elapsed();
+
+    done_rx.recv().await.ok();
+    let _ = close(listener).await;
+
+    bench_result("accept_single", "accept", ACCEPT_ITERS, elapsed)
+}
+
+/// Multishot accept via `AcceptStream`.
+async fn bench_accept_multi() -> BenchResult {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let listener = tcp_listen(addr, 1024).await.expect("tcp_listen");
+    let local_addr = listener_local_addr(listener);
+    let warmup = ACCEPT_ITERS / WARMUP_FRACTION;
+
+    let (done_tx, done_rx) = oneshot::<()>();
+
+    // Connector task: connects then closes each fd.
+    spawn(async move {
+        for _ in 0..(warmup + ACCEPT_ITERS) {
+            let fd = tcp_connect(local_addr).await.unwrap();
+            let _ = close(fd).await;
+        }
+        done_tx.send(()).ok();
+    });
+
+    let elapsed = {
+        let mut stream = accept(listener);
+
+        // Warmup.
+        for _ in 0..warmup {
+            let (server, _) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = close(server).await;
+        }
+
+        let t0 = Instant::now();
+        for _ in 0..ACCEPT_ITERS {
+            let (server, _) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+                .await
+                .unwrap()
+                .unwrap();
+            let _ = close(server).await;
+        }
+        t0.elapsed()
+        // stream dropped here → cancels multishot accept
+    };
+
+    done_rx.recv().await.ok();
+    let _ = close(listener).await;
+
+    bench_result("accept_multi", "accept", ACCEPT_ITERS, elapsed)
+}
+
+// ── TCP proxy benchmarks ────────────────────────────────────────────────────
+
+/// Manual proxy: read from one socket into userspace, then send to the other.
+async fn bench_proxy_manual(size: usize, iters: u64) -> BenchResult {
+    let (l1, client, proxy_in) = loopback_pair().await;
+    let (l2, proxy_out, server) = loopback_pair().await;
+    let warmup = iters / WARMUP_FRACTION;
+
+    let (sender_done_tx, sender_done_rx) = oneshot::<()>();
+    let (proxy_done_tx, proxy_done_rx) = oneshot::<()>();
+
+    // Sender: pushes warmup + measured chunks, then shuts down.
+    let send_buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    spawn(async move {
+        for _ in 0..(warmup + iters) {
+            if send(client, &send_buf).await.is_err() {
+                break;
+            }
+        }
+        let _ = shutdown(client, Shutdown::Write).await;
+        sender_done_tx.send(()).ok();
+        let _ = close(client).await;
+    });
+
+    // Manual proxy: read → send loop until EOF.
+    spawn(async move {
+        loop {
+            match read(proxy_in, 0, size).await {
+                Ok(data) if data.is_empty() => break,
+                Ok(data) => {
+                    let buf = OwnedBuf::from_slice(&data);
+                    if send(proxy_out, &buf).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = shutdown(proxy_out, Shutdown::Write).await;
+        proxy_done_tx.send(()).ok();
+        let _ = close(proxy_in).await;
+        let _ = close(proxy_out).await;
+    });
+
+    // Receiver: drain warmup bytes.
+    let warmup_bytes = warmup as usize * size;
+    let mut remaining = warmup_bytes;
+    while remaining > 0 {
+        let data = read(server, 0, size).await.unwrap();
+        if data.is_empty() {
+            break;
+        }
+        remaining = remaining.saturating_sub(data.len());
+    }
+
+    // Measured receive.
+    let measured_bytes = iters as usize * size;
+    let mut remaining = measured_bytes;
+    let t0 = Instant::now();
+    while remaining > 0 {
+        let data = read(server, 0, size).await.unwrap();
+        if data.is_empty() {
+            break;
+        }
+        remaining = remaining.saturating_sub(data.len());
+    }
+    let elapsed = t0.elapsed();
+
+    sender_done_rx.recv().await.ok();
+    proxy_done_rx.recv().await.ok();
+    let _ = close(server).await;
+    let _ = close(l1).await;
+    let _ = close(l2).await;
+
+    let label = format_size(size);
+    bench_result_with_throughput(
+        &format!("proxy_manual_{label}"),
+        "proxy",
+        iters,
+        elapsed,
+        size,
+    )
+}
+
+/// Splice proxy: zero-copy forward via kernel pipe, no userspace buffer.
+async fn bench_proxy_splice(size: usize, iters: u64) -> BenchResult {
+    let (l1, client, proxy_in) = loopback_pair().await;
+    let (l2, proxy_out, server) = loopback_pair().await;
+    let warmup = iters / WARMUP_FRACTION;
+
+    let (sender_done_tx, sender_done_rx) = oneshot::<()>();
+    let (proxy_done_tx, proxy_done_rx) = oneshot::<()>();
+
+    // Sender: pushes warmup + measured chunks, then shuts down.
+    let send_buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    spawn(async move {
+        for _ in 0..(warmup + iters) {
+            if send(client, &send_buf).await.is_err() {
+                break;
+            }
+        }
+        let _ = shutdown(client, Shutdown::Write).await;
+        sender_done_tx.send(()).ok();
+        let _ = close(client).await;
+    });
+
+    // Splice proxy: socket → pipe → socket, no userspace copy.
+    spawn(async move {
+        let (pipe_r, pipe_w) = pipe().await.expect("pipe");
+        let flags = SpliceFlags::default();
+        loop {
+            let n = match splice(proxy_in, None, pipe_w, None, size, flags).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            let mut remaining = n;
+            while remaining > 0 {
+                match splice(pipe_r, None, proxy_out, None, remaining, flags).await {
+                    Ok(0) => break,
+                    Ok(written) => remaining -= written,
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = shutdown(proxy_out, Shutdown::Write).await;
+        proxy_done_tx.send(()).ok();
+        let _ = close(proxy_in).await;
+        let _ = close(proxy_out).await;
+        let _ = close(pipe_r).await;
+        let _ = close(pipe_w).await;
+    });
+
+    // Receiver: drain warmup bytes.
+    let warmup_bytes = warmup as usize * size;
+    let mut remaining = warmup_bytes;
+    while remaining > 0 {
+        let data = read(server, 0, size).await.unwrap();
+        if data.is_empty() {
+            break;
+        }
+        remaining = remaining.saturating_sub(data.len());
+    }
+
+    // Measured receive.
+    let measured_bytes = iters as usize * size;
+    let mut remaining = measured_bytes;
+    let t0 = Instant::now();
+    while remaining > 0 {
+        let data = read(server, 0, size).await.unwrap();
+        if data.is_empty() {
+            break;
+        }
+        remaining = remaining.saturating_sub(data.len());
+    }
+    let elapsed = t0.elapsed();
+
+    sender_done_rx.recv().await.ok();
+    proxy_done_rx.recv().await.ok();
+    let _ = close(server).await;
+    let _ = close(l1).await;
+    let _ = close(l2).await;
+
+    let label = format_size(size);
+    bench_result_with_throughput(
+        &format!("proxy_splice_{label}"),
+        "proxy",
+        iters,
+        elapsed,
+        size,
+    )
 }

@@ -10,6 +10,8 @@ struct BenchResult {
     total_ns: u64,
     ns_per_op: f64,
     ops_per_sec: f64,
+    bytes_per_op: Option<usize>,
+    mb_per_sec: Option<f64>,
 }
 
 fn bench_result(
@@ -28,7 +30,22 @@ fn bench_result(
         total_ns,
         ns_per_op,
         ops_per_sec,
+        bytes_per_op: None,
+        mb_per_sec: None,
     }
+}
+
+fn bench_result_with_throughput(
+    name: &str,
+    category: &str,
+    iterations: u64,
+    elapsed: std::time::Duration,
+    bytes_per_op: usize,
+) -> BenchResult {
+    let mut r = bench_result(name, category, iterations, elapsed);
+    r.bytes_per_op = Some(bytes_per_op);
+    r.mb_per_sec = Some(bytes_per_op as f64 * r.ops_per_sec / 1_000_000.0);
+    r
 }
 
 fn format_commas(n: u64) -> String {
@@ -44,25 +61,49 @@ fn format_commas(n: u64) -> String {
 }
 
 fn print_table(title: &str, results: &[BenchResult]) {
+    let has_throughput = results.iter().any(|r| r.mb_per_sec.is_some());
+    let width = if has_throughput { 92 } else { 80 };
     println!();
     println!("{title}");
-    println!("{}", "=".repeat(72));
-    println!(
-        "{:<11}{:<24}{:>12}{:>12}{:>13}",
-        "Category", "Benchmark", "Iterations", "ns/op", "ops/sec"
-    );
-    println!("{}", "-".repeat(72));
-    for r in results {
+    println!("{}", "=".repeat(width));
+    if has_throughput {
         println!(
-            "{:<11}{:<24}{:>12}{:>12.1}{:>13.0}",
-            r.category,
-            r.name,
-            format_commas(r.iterations),
-            r.ns_per_op,
-            r.ops_per_sec,
+            "{:<16}{:<24}{:>12}{:>12}{:>12}{:>13}",
+            "Category", "Benchmark", "Iterations", "ns/op", "MB/s", "ops/sec"
+        );
+    } else {
+        println!(
+            "{:<16}{:<24}{:>12}{:>12}{:>13}",
+            "Category", "Benchmark", "Iterations", "ns/op", "ops/sec"
         );
     }
-    println!("{}", "=".repeat(72));
+    println!("{}", "-".repeat(width));
+    for r in results {
+        if has_throughput {
+            let tp = match r.mb_per_sec {
+                Some(v) => format!("{v:>10.1}"),
+                None => format!("{:>10}", "-"),
+            };
+            println!(
+                "{:<16}{:<24}{:>12}{:>12.1}  {tp}{:>13.0}",
+                r.category,
+                r.name,
+                format_commas(r.iterations),
+                r.ns_per_op,
+                r.ops_per_sec,
+            );
+        } else {
+            println!(
+                "{:<16}{:<24}{:>12}{:>12.1}{:>13.0}",
+                r.category,
+                r.name,
+                format_commas(r.iterations),
+                r.ns_per_op,
+                r.ops_per_sec,
+            );
+        }
+    }
+    println!("{}", "=".repeat(width));
     println!();
 }
 
@@ -111,7 +152,12 @@ fn write_json(filename: &str, results: &[BenchResult]) {
         json.push_str(&format!("      \"iterations\": {},\n", r.iterations));
         json.push_str(&format!("      \"total_ns\": {},\n", r.total_ns));
         json.push_str(&format!("      \"ns_per_op\": {:.1},\n", r.ns_per_op));
-        json.push_str(&format!("      \"ops_per_sec\": {:.1}\n", r.ops_per_sec));
+        json.push_str(&format!("      \"ops_per_sec\": {:.1}", r.ops_per_sec));
+        if let (Some(bpo), Some(mbps)) = (r.bytes_per_op, r.mb_per_sec) {
+            json.push_str(&format!(",\n      \"bytes_per_op\": {bpo}"));
+            json.push_str(&format!(",\n      \"mb_per_sec\": {mbps:.1}"));
+        }
+        json.push('\n');
         if i < results.len() - 1 {
             json.push_str("    },\n");
         } else {

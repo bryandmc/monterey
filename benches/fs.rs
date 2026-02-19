@@ -460,7 +460,7 @@ async fn bench_splice_to_pipe(
             .await
             .unwrap();
     }
-    bench_result("splice_to_pipe", "splice", SPLICE_ITERS, t0.elapsed())
+    bench_result_with_throughput("splice_to_pipe", "splice", SPLICE_ITERS, t0.elapsed(), 4096)
 }
 
 async fn bench_splice_from_pipe(
@@ -492,7 +492,7 @@ async fn bench_splice_from_pipe(
             .await
             .unwrap();
     }
-    bench_result("splice_from_pipe", "splice", SPLICE_ITERS, t0.elapsed())
+    bench_result_with_throughput("splice_from_pipe", "splice", SPLICE_ITERS, t0.elapsed(), 4096)
 }
 
 // ── Workspace helpers ────────────────────────────────────────────────────────

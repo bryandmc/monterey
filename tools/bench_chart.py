@@ -38,6 +38,10 @@ COLORS = {
     "tcp_send": "#E05555",
     "recv_buf": "#E05555",
     "read_buf": "#E05555",
+    "tcp_throughput": "#4A90D9",
+    "tcp_latency": "#9B59B6",
+    "udp_latency": "#50C878",
+    "proxy": "#E05555",
 }
 
 DEFAULT_COLOR = "#888888"
@@ -60,6 +64,14 @@ def _bar_color(category: str, name: str) -> str:
         if "fixed" in name:
             return "#4A90D9"  # blue for read_fixed (pre-pinned)
         return "#E05555"      # red for read_regular
+    if category == "accept":
+        if "multi" in name:
+            return "#4A90D9"  # blue for multishot
+        return "#E05555"      # red for single
+    if category == "proxy":
+        if "splice" in name:
+            return "#4A90D9"  # blue for splice (zero-copy)
+        return "#E05555"      # red for manual
     return COLORS.get(category, DEFAULT_COLOR)
 
 
@@ -82,7 +94,7 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
         max_ns = 1
 
     # Comparison charts use a local scale so the differences are readable.
-    if category in ("tcp_send", "recv_buf", "read_buf"):
+    if category in ("tcp_send", "recv_buf", "read_buf", "accept", "proxy"):
         max_ns = max(b["ns_per_op"] for b in benchmarks)
 
     total_height = top_margin + len(benchmarks) * (bar_height + padding) + padding
@@ -98,6 +110,11 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
         "tcp_send": "tcp_send: send (red) vs send_zc (blue)",
         "recv_buf": "recv_buf: heap (red) / prealloc (orange) / bufselect (blue)",
         "read_buf": "read_buf: regular (red) vs fixed (blue)",
+        "tcp_throughput": "tcp_throughput: sustained streaming (ns/chunk)",
+        "tcp_latency": "tcp_latency: echo round-trip by message size",
+        "udp_latency": "udp_latency: echo round-trip by message size",
+        "accept": "accept: single (red) vs multishot (blue)",
+        "proxy": "proxy: manual read+send (red) vs splice (blue)",
     }
     title = TITLES.get(category, category)
     lines.append(
@@ -133,6 +150,13 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
         else:
             label = f"{ns:.1f} ns"
 
+        mbps = b.get("mb_per_sec")
+        if mbps is not None:
+            if mbps >= 1_000:
+                label += f"  ({mbps / 1_000:.2f} GB/s)"
+            else:
+                label += f"  ({mbps:.1f} MB/s)"
+
         lines.append(
             f'  <text x="{label_width + bar_w + 8}" y="{y + bar_height // 2 + 5}" '
             f'fill="#555">{label}</text>'
@@ -160,16 +184,20 @@ def generate_html(benchmarks: list[dict], timestamp: str = "unknown") -> str:
         charts_html.append(f'<div class="chart">{svg}</div>')
 
     # Summary table.
+    has_throughput = any(b.get("mb_per_sec") is not None for b in benchmarks)
     table_rows = []
     for b in benchmarks:
         ns = b["ns_per_op"]
         ops = b["ops_per_sec"]
+        mbps = b.get("mb_per_sec")
+        tp_cell = f"<td class='num'>{mbps:,.1f}</td>" if mbps is not None else "<td class='num'>-</td>"
         table_rows.append(
             f"<tr>"
             f"<td>{b['category']}</td>"
             f"<td>{b['name']}</td>"
             f"<td class='num'>{b['iterations']:,}</td>"
             f"<td class='num'>{ns:,.1f}</td>"
+            f"{tp_cell if has_throughput else ''}"
             f"<td class='num'>{ops:,.0f}</td>"
             f"</tr>"
         )
@@ -239,6 +267,7 @@ def generate_html(benchmarks: list[dict], timestamp: str = "unknown") -> str:
         <th>Benchmark</th>
         <th style="text-align:right">Iterations</th>
         <th style="text-align:right">ns/op</th>
+        {'<th style="text-align:right">MB/s</th>' if has_throughput else ''}
         <th style="text-align:right">ops/sec</th>
       </tr>
     </thead>
