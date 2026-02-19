@@ -42,6 +42,12 @@ COLORS = {
     "tcp_latency": "#9B59B6",
     "udp_latency": "#50C878",
     "proxy": "#E05555",
+    "sqpoll_net_echo":    "#9B59B6",
+    "sqpoll_net_send":    "#E05555",
+    "sqpoll_net_thru":    "#4A90D9",
+    "sqpoll_disk_read":   "#50C878",
+    "sqpoll_disk_write":  "#E8963E",
+    "sqpoll_disk_fsync":  "#9B59B6",
 }
 
 DEFAULT_COLOR = "#888888"
@@ -72,6 +78,10 @@ def _bar_color(category: str, name: str) -> str:
         if "splice" in name:
             return "#4A90D9"  # blue for splice (zero-copy)
         return "#E05555"      # red for manual
+    if category.startswith("sqpoll_"):
+        if name.startswith("sqpoll_"):
+            return "#4A90D9"  # blue for SQPOLL
+        return "#E05555"      # red for default
     return COLORS.get(category, DEFAULT_COLOR)
 
 
@@ -94,7 +104,9 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
         max_ns = 1
 
     # Comparison charts use a local scale so the differences are readable.
-    if category in ("tcp_send", "recv_buf", "read_buf", "accept", "proxy"):
+    if category in ("tcp_send", "recv_buf", "read_buf", "accept", "proxy",
+                     "sqpoll_net_echo", "sqpoll_net_send", "sqpoll_net_thru",
+                     "sqpoll_disk_read", "sqpoll_disk_write", "sqpoll_disk_fsync"):
         max_ns = max(b["ns_per_op"] for b in benchmarks)
 
     total_height = top_margin + len(benchmarks) * (bar_height + padding) + padding
@@ -115,6 +127,12 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
         "udp_latency": "udp_latency: echo round-trip by message size",
         "accept": "accept: single (red) vs multishot (blue)",
         "proxy": "proxy: manual read+send (red) vs splice (blue)",
+        "sqpoll_net_echo": "sqpoll_net_echo: default (red) vs SQPOLL (blue) — TCP echo RTT",
+        "sqpoll_net_send": "sqpoll_net_send: default (red) vs SQPOLL (blue) — TCP send 1 KiB",
+        "sqpoll_net_thru": "sqpoll_net_thru: default (red) vs SQPOLL (blue) — TCP streaming",
+        "sqpoll_disk_read": "sqpoll_disk_read: default (red) vs SQPOLL (blue) — buffered read 4 KiB",
+        "sqpoll_disk_write": "sqpoll_disk_write: default (red) vs SQPOLL (blue) — buffered write 4 KiB",
+        "sqpoll_disk_fsync": "sqpoll_disk_fsync: default (red) vs SQPOLL (blue) — write + fsync 4 KiB",
     }
     title = TITLES.get(category, category)
     lines.append(

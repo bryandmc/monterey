@@ -1,0 +1,515 @@
+//! SQPOLL comparison benchmark suite for monterey.
+//!
+//! Runs the same network and disk workloads under default mode and SQPOLL mode,
+//! comparing latency and throughput. Each mode runs in its own short-lived
+//! runtime within the same process.
+//!
+//! SQPOLL dedicates a kernel thread to poll the SQ ring, eliminating
+//! `io_uring_enter()` syscalls on the submission path.
+//!
+//! Usage:
+//!   cargo bench --bench sqpoll
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use monterey::{
+    FixedFd, LinkedChain, OwnedBuf, Runtime, RuntimeConfig, RingConfig, SqPollConfig,
+    accept_once, close, fsync, open, read, send, shutdown, spawn, tcp_connect, tcp_listen,
+    oneshot, OpenFlags, Shutdown, CURRENT_REACTOR,
+};
+
+// ── Constants ────────────────────────────────────────────────────────────────
+
+const WARMUP_FRACTION: u64 = 100;
+
+// Network workloads.
+const ECHO_ITERS: u64 = 50_000;
+const SEND_ITERS: u64 = 100_000;
+const MSG_SIZE: usize = 1024;
+
+const NET_THROUGHPUT_SIZES: &[(usize, u64)] = &[
+    (1024,   100_000),
+    (4096,    25_000),
+    (16384,    6_000),
+    (65536,    1_500),
+];
+
+// Disk workloads.
+const DISK_READ_ITERS: u64 = 100_000;
+const DISK_WRITE_ITERS: u64 = 100_000;
+const DISK_FSYNC_ITERS: u64 = 1_000;
+const DISK_BUF_SIZE: usize = 4096;
+
+include!("bench_util.rs");
+
+// ── Network helpers (duplicated from net.rs — bench binaries are standalone) ──
+
+async fn loopback_pair() -> (FixedFd, FixedFd, FixedFd) {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let listener = tcp_listen(addr, 128).await.expect("tcp_listen");
+    let local_addr = listener_local_addr(listener);
+
+    let client = tcp_connect(local_addr).await.expect("tcp_connect");
+    let (server, _peer) = accept_once(listener).await.expect("accept_once");
+
+    (listener, client, server)
+}
+
+fn listener_local_addr(fd: FixedFd) -> SocketAddr {
+    CURRENT_REACTOR.with(|r| {
+        let guard = r.borrow();
+        let reactor = guard.as_ref().expect("reactor");
+        let raw_fd = reactor.fixed_fd_raw(fd).expect("unknown FixedFd");
+
+        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockname(
+                raw_fd,
+                &mut addr as *mut libc::sockaddr_storage as *mut libc::sockaddr,
+                &mut len,
+            )
+        };
+        assert_eq!(ret, 0, "getsockname failed");
+
+        let sa = unsafe { &*(&addr as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
+        SocketAddr::from((
+            std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)),
+            u16::from_be(sa.sin_port),
+        ))
+    })
+}
+
+fn format_size(bytes: usize) -> String {
+    if bytes >= 1024 && bytes % 1024 == 0 {
+        format!("{}k", bytes / 1024)
+    } else {
+        format!("{}b", bytes)
+    }
+}
+
+// ── Disk helpers ─────────────────────────────────────────────────────────────
+
+/// Buffered write via raw SQE + LinkedChain (same technique as fs.rs).
+async fn do_buffered_write(fd: FixedFd, data: &[u8]) -> std::io::Result<()> {
+    let sqe = io_uring::opcode::Write::new(
+        io_uring::types::Fixed(fd.index()),
+        data.as_ptr(),
+        data.len() as u32,
+    )
+    .offset(0)
+    .build();
+    let chain = LinkedChain::new().push(sqe);
+    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
+    future.await.map_err(|e| e.error)?;
+    Ok(())
+}
+
+// ── Network workloads ────────────────────────────────────────────────────────
+
+/// TCP echo ping-pong round-trip at MSG_SIZE.
+async fn bench_echo(prefix: &str) -> BenchResult {
+    let (listener, client, server) = loopback_pair().await;
+    let client_buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+    let warmup = ECHO_ITERS / WARMUP_FRACTION;
+    let total_bytes = (ECHO_ITERS + warmup) as usize * MSG_SIZE;
+
+    let (done_tx, done_rx) = oneshot::<()>();
+
+    spawn(async move {
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            match read(server, 0, MSG_SIZE).await {
+                Ok(data) if data.is_empty() => break,
+                Ok(data) => {
+                    remaining = remaining.saturating_sub(data.len());
+                    let reply = OwnedBuf::from_slice(&data);
+                    if send(server, &reply).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        done_tx.send(()).ok();
+        let _ = close(server).await;
+    });
+
+    for _ in 0..warmup {
+        send(client, &client_buf).await.unwrap();
+        let _ = read(client, 0, MSG_SIZE).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..ECHO_ITERS {
+        send(client, &client_buf).await.unwrap();
+        let _ = read(client, 0, MSG_SIZE).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    done_rx.recv().await.ok();
+    let _ = close(client).await;
+    let _ = close(listener).await;
+
+    bench_result_with_throughput(
+        &format!("{prefix}_echo_1k"),
+        "sqpoll_net_echo",
+        ECHO_ITERS,
+        elapsed,
+        MSG_SIZE,
+    )
+}
+
+/// Fire-and-forget TCP sends at MSG_SIZE.
+async fn bench_send(prefix: &str) -> BenchResult {
+    let (listener, client, server) = loopback_pair().await;
+    let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+
+    let (done_tx, done_rx) = oneshot::<()>();
+
+    spawn(async move {
+        loop {
+            match read(server, 0, 65536).await {
+                Ok(data) if data.is_empty() => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        done_tx.send(()).ok();
+        let _ = close(server).await;
+    });
+
+    let warmup = SEND_ITERS / WARMUP_FRACTION;
+    for _ in 0..warmup {
+        send(client, &buf).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..SEND_ITERS {
+        send(client, &buf).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    shutdown(client, Shutdown::Write).await.unwrap();
+    done_rx.recv().await.ok();
+    let _ = close(client).await;
+    let _ = close(listener).await;
+
+    bench_result_with_throughput(
+        &format!("{prefix}_send_1k"),
+        "sqpoll_net_send",
+        SEND_ITERS,
+        elapsed,
+        MSG_SIZE,
+    )
+}
+
+/// Sustained TCP streaming throughput: concurrent sender/receiver.
+async fn bench_throughput(prefix: &str, size: usize, iters: u64) -> BenchResult {
+    let (listener, client, server) = loopback_pair().await;
+    let buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    let warmup = iters / WARMUP_FRACTION;
+
+    let (done_tx, done_rx) = oneshot::<()>();
+
+    spawn(async move {
+        for _ in 0..(warmup + iters) {
+            if send(client, &buf).await.is_err() {
+                break;
+            }
+        }
+        let _ = shutdown(client, Shutdown::Write).await;
+        done_tx.send(()).ok();
+        let _ = close(client).await;
+    });
+
+    // Drain warmup bytes.
+    let warmup_bytes = warmup as usize * size;
+    let mut remaining = warmup_bytes;
+    while remaining > 0 {
+        let data = read(server, 0, size).await.unwrap();
+        remaining = remaining.saturating_sub(data.len());
+    }
+
+    // Measured receive.
+    let measured_bytes = iters as usize * size;
+    let mut remaining = measured_bytes;
+    let t0 = Instant::now();
+    while remaining > 0 {
+        let data = read(server, 0, size).await.unwrap();
+        if data.is_empty() {
+            break;
+        }
+        remaining = remaining.saturating_sub(data.len());
+    }
+    let elapsed = t0.elapsed();
+
+    done_rx.recv().await.ok();
+    let _ = close(server).await;
+    let _ = close(listener).await;
+
+    let label = format_size(size);
+    bench_result_with_throughput(
+        &format!("{prefix}_thru_{label}"),
+        "sqpoll_net_thru",
+        iters,
+        elapsed,
+        size,
+    )
+}
+
+// ── Disk workloads ───────────────────────────────────────────────────────────
+
+/// Buffered 4 KiB reads from a pre-filled file.
+async fn bench_disk_read(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let path = bench_dir.join(format!("{prefix}_read"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open read file");
+
+    // Pre-fill with 4 KiB.
+    let data = vec![0xABu8; DISK_BUF_SIZE];
+    do_buffered_write(fd, &data).await.expect("pre-fill read file");
+
+    let warmup = DISK_READ_ITERS / WARMUP_FRACTION;
+    for _ in 0..warmup {
+        let _ = read(fd, 0, DISK_BUF_SIZE).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..DISK_READ_ITERS {
+        let _ = read(fd, 0, DISK_BUF_SIZE).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_read_4k"),
+        "sqpoll_disk_read",
+        DISK_READ_ITERS,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
+/// Buffered 4 KiB writes to a file.
+async fn bench_disk_write(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let path = bench_dir.join(format!("{prefix}_write"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open write file");
+
+    let data = vec![0xABu8; DISK_BUF_SIZE];
+
+    let warmup = DISK_WRITE_ITERS / WARMUP_FRACTION;
+    for _ in 0..warmup {
+        do_buffered_write(fd, &data).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..DISK_WRITE_ITERS {
+        do_buffered_write(fd, &data).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_write_4k"),
+        "sqpoll_disk_write",
+        DISK_WRITE_ITERS,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
+/// Write 4 KiB + fsync in a loop.
+async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let path = bench_dir.join(format!("{prefix}_fsync"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open fsync file");
+
+    let data = vec![0xABu8; DISK_BUF_SIZE];
+
+    let warmup = DISK_FSYNC_ITERS / WARMUP_FRACTION;
+    for _ in 0..warmup {
+        do_buffered_write(fd, &data).await.unwrap();
+        fsync(fd).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..DISK_FSYNC_ITERS {
+        do_buffered_write(fd, &data).await.unwrap();
+        fsync(fd).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_fsync_4k"),
+        "sqpoll_disk_fsync",
+        DISK_FSYNC_ITERS,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
+// ── Orchestration ────────────────────────────────────────────────────────────
+
+/// Run all workloads and return the collected results.
+async fn run_all_workloads(prefix: &str, bench_dir: &Path) -> Vec<BenchResult> {
+    let mut results = Vec::new();
+
+    // Network workloads.
+    results.push(bench_echo(prefix).await);
+    results.push(bench_send(prefix).await);
+
+    for &(size, iters) in NET_THROUGHPUT_SIZES {
+        results.push(bench_throughput(prefix, size, iters).await);
+    }
+
+    // Disk workloads.
+    results.push(bench_disk_read(prefix, bench_dir).await);
+    results.push(bench_disk_write(prefix, bench_dir).await);
+    results.push(bench_disk_fsync(prefix, bench_dir).await);
+
+    results
+}
+
+// ── Two-phase runtime driver ─────────────────────────────────────────────────
+
+/// Run benchmarks inside a 1-core runtime with the given config.
+/// Returns None if the runtime fails to start (e.g. SQPOLL without permissions).
+fn run_phase(
+    config: RuntimeConfig,
+    prefix: &'static str,
+    bench_dir: PathBuf,
+) -> Option<Vec<BenchResult>> {
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let results2 = results.clone();
+    let done2 = done.clone();
+
+    let mut cfg = config;
+    cfg.core_count = 1;
+    cfg.init_fn = Some(Arc::new(move || {
+        let results = results2.clone();
+        let done = done2.clone();
+        let bench_dir = bench_dir.clone();
+        spawn(async move {
+            let r = run_all_workloads(prefix, &bench_dir).await;
+            *results.lock().unwrap() = r;
+            done.store(true, Ordering::SeqCst);
+        });
+    }));
+
+    let (_handle, _join) = match Runtime::start(cfg) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("[sqpoll bench] skipping {prefix} phase: {e}");
+            return None;
+        }
+    };
+
+    // Spin-wait for completion.
+    let start = Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > std::time::Duration::from_secs(120) {
+            eprintln!("[sqpoll bench] {prefix} phase timed out");
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    // Brief sleep for cleanup before dropping handles.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let r = std::mem::take(&mut *results.lock().unwrap());
+    Some(r)
+}
+
+// ── Entry point ──────────────────────────────────────────────────────────────
+
+/// Pick a CPU for the SQPOLL kernel thread that won't collide with core 0.
+/// The runtime pins its single core thread to CPU 0, so SQPOLL needs its own CPU.
+fn sqpoll_cpu() -> Option<u32> {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus >= 2 { Some(1) } else { None }
+}
+
+fn main() {
+    // Set up a temp directory for disk benchmarks.
+    let bench_dir = std::env::temp_dir().join(format!("monterey_sqpoll_bench_{}", std::process::id()));
+    std::fs::create_dir_all(&bench_dir).expect("create bench temp dir");
+
+    let mut all_results = Vec::new();
+
+    // Phase 1: default mode.
+    println!("[sqpoll bench] Phase 1: default mode");
+    let default_config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    if let Some(results) = run_phase(default_config, "default", bench_dir.clone()) {
+        all_results.extend(results);
+    }
+
+    // Phase 2: SQPOLL mode.
+    println!("[sqpoll bench] Phase 2: SQPOLL mode");
+    let sqpoll_config = RuntimeConfig {
+        ring: RingConfig {
+            sqpoll: Some(SqPollConfig {
+                idle_ms: 1000,
+                cpu_affinity: sqpoll_cpu(),
+            }),
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    if let Some(results) = run_phase(sqpoll_config, "sqpoll", bench_dir.clone()) {
+        all_results.extend(results);
+    }
+
+    // Clean up.
+    let _ = std::fs::remove_dir_all(&bench_dir);
+
+    if all_results.is_empty() {
+        eprintln!("[sqpoll bench] No results collected.");
+        std::process::exit(1);
+    }
+
+    // Output.
+    print_table("monterey SQPOLL comparison benchmark", &all_results);
+    write_json("bench-sqpoll-results.json", &all_results);
+
+    std::process::exit(0);
+}

@@ -215,16 +215,17 @@ impl Reactor {
         // and 32-byte CQEs (for ZC RX big_cqe). IORING_SETUP_SQE128 and
         // IORING_SETUP_CQE32 are set automatically by the type parameters.
         let mut builder = MainRing::builder();
-        // Unconditional flags (Linux 6.7+ required):
-        builder
-            .setup_single_issuer()    // IORING_SETUP_SINGLE_ISSUER — single-thread optimization
-            .setup_defer_taskrun();   // IORING_SETUP_DEFER_TASKRUN — explicit completion control
+        builder.setup_single_issuer();  // Compatible with both modes.
 
         if let Some(ref sq) = config.sqpoll {
+            // SQPOLL: kernel thread polls the SQ ring. Incompatible with DEFER_TASKRUN.
             builder.setup_sqpoll(sq.idle_ms);
             if let Some(cpu) = sq.cpu_affinity {
                 builder.setup_sqpoll_cpu(cpu);
             }
+        } else {
+            // Default: DEFER_TASKRUN for explicit completion control.
+            builder.setup_defer_taskrun();
         }
 
         builder.build(config.ring_size)

@@ -91,6 +91,11 @@ name = "buffers"
 path = "../../benches/buffers.rs"
 harness = false
 
+[[bench]]
+name = "sqpoll"
+path = "../../benches/sqpoll.rs"
+harness = false
+
 [[bin]]
 name = "nvme_bench"
 path = "../../tools/nvme_bench.rs"

@@ -7,7 +7,7 @@ use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use monterey::{
-    Runtime, RuntimeConfig, RingConfig,
+    Runtime, RuntimeConfig, RingConfig, SqPollConfig,
     bounded, sleep, timeout,
     open, OpenFlags,
     read, write_direct, fsync, fdatasync,
@@ -593,6 +593,178 @@ fn tcp_shutdown_eof() {
 
         close(conn).await.ok();
         close(listener).await.ok();
+    });
+}
+
+// ── SQPOLL integration tests ─────────────────────────────────────────────────
+
+/// Like `run_async_test_with_config` but returns `false` (skip) instead of
+/// panicking if `Runtime::start` fails — SQPOLL requires `CAP_SYS_NICE` on
+/// older kernels so CI may lack permissions.
+fn try_run_async_test_with_config<F>(
+    mut config: RuntimeConfig,
+    f: impl Fn() -> F + Send + Sync + 'static,
+) -> bool
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
+
+    config.core_count = 1;
+    config.init_fn = Some(Arc::new(move || {
+        let done = done2.clone();
+        let fut = f();
+        monterey::spawn(async move {
+            fut.await;
+            done.store(true, Ordering::SeqCst);
+        });
+    }));
+
+    let rt = match Runtime::start(config) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("SQPOLL test skipped: runtime start failed: {e}");
+            return false;
+        }
+    };
+    let (_handle, _join) = rt;
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("test timed out after 10 seconds");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    true
+}
+
+/// Pick a CPU for the SQPOLL kernel thread that won't collide with core 0.
+fn sqpoll_cpu() -> Option<u32> {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus >= 2 { Some(1) } else { None }
+}
+
+/// RuntimeConfig with SQPOLL enabled and IOPOLL disabled.
+/// Pins the SQPOLL kernel thread to a different CPU than the runtime thread.
+fn sqpoll_config() -> RuntimeConfig {
+    RuntimeConfig {
+        ring: RingConfig {
+            sqpoll: Some(SqPollConfig {
+                idle_ms: 1000,
+                cpu_affinity: sqpoll_cpu(),
+            }),
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    }
+}
+
+#[test]
+fn sqpoll_tcp_echo() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    try_run_async_test_with_config(sqpoll_config(), move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            let buf = OwnedBuf::from_slice(b"sqpoll ping");
+            send(client, &buf).await.expect("send failed");
+
+            let response = read(client, 0, 1024).await.expect("read response failed");
+            tx.send(response).await.ok();
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let data = read(conn, 0, 1024).await.expect("server read failed");
+        assert_eq!(&data, b"sqpoll ping");
+
+        let echo_buf = OwnedBuf::from_slice(&data);
+        send(conn, &echo_buf).await.expect("echo send failed");
+        close(conn).await.ok();
+        close(listener).await.ok();
+
+        let response = rx.recv().await.expect("channel recv failed");
+        assert_eq!(&response, b"sqpoll ping");
+    });
+}
+
+#[test]
+fn sqpoll_pipe_splice() {
+    let src_path = test_path("sqpoll_splice_src");
+    let dst_path = test_path("sqpoll_splice_dst");
+    let data = b"sqpoll splice data";
+    std::fs::write(&src_path, data).unwrap();
+    let _ = std::fs::remove_file(&dst_path);
+
+    let ran = try_run_async_test_with_config(sqpoll_config(), move || {
+        let src_path = src_path.clone();
+        let dst_path = dst_path.clone();
+        async move {
+            let src_fd = open(&src_path, OpenFlags::read_only())
+                .await.expect("open src failed");
+
+            let dst_fd = open(&dst_path, OpenFlags {
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }).await.expect("open dst failed");
+
+            let (pipe_r, pipe_w) = pipe().await.expect("pipe failed");
+
+            let spliced = splice(
+                src_fd, Some(0),
+                pipe_w, None,
+                data.len(),
+                SpliceFlags::default(),
+            ).await.expect("splice src→pipe failed");
+            assert_eq!(spliced, data.len());
+
+            let spliced = splice(
+                pipe_r, None,
+                dst_fd, Some(0),
+                data.len(),
+                SpliceFlags::default(),
+            ).await.expect("splice pipe→dst failed");
+            assert_eq!(spliced, data.len());
+
+            close(src_fd).await.ok();
+            close(dst_fd).await.ok();
+            close(pipe_r).await.ok();
+            close(pipe_w).await.ok();
+
+            let result = std::fs::read(&dst_path).unwrap();
+            assert_eq!(&result, data);
+
+            std::fs::remove_file(&src_path).ok();
+            std::fs::remove_file(&dst_path).ok();
+        }
+    });
+
+    if !ran {
+        // Clean up temp files even if skipped.
+        let _ = std::fs::remove_file(test_path("sqpoll_splice_src"));
+        let _ = std::fs::remove_file(test_path("sqpoll_splice_dst"));
+    }
+}
+
+#[test]
+fn sqpoll_timer() {
+    try_run_async_test_with_config(sqpoll_config(), || async {
+        let start = std::time::Instant::now();
+        sleep(Duration::from_millis(25)).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(25), "sleep returned too early: {:?}", elapsed);
+        assert!(elapsed < Duration::from_millis(500), "sleep took too long: {:?}", elapsed);
     });
 }
 
