@@ -13,6 +13,7 @@ struct Inner<T> {
     value: Cell<Option<T>>,
     waker: RefCell<Option<Waker>>,
     sender_dropped: Cell<bool>,
+    receiver_dropped: Cell<bool>,
 }
 
 /// Create a oneshot channel. The sender can send exactly one value.
@@ -21,6 +22,7 @@ pub fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
         value: Cell::new(None),
         waker: RefCell::new(None),
         sender_dropped: Cell::new(false),
+        receiver_dropped: Cell::new(false),
     });
     (
         OneshotSender { inner: inner.clone() },
@@ -39,6 +41,9 @@ impl<T> OneshotSender<T> {
     /// Send the value. Consumes self. Wakes the receiver.
     /// Returns `Err(value)` if the receiver has been dropped.
     pub fn send(self, value: T) -> Result<(), T> {
+        if self.inner.receiver_dropped.get() {
+            return Err(value);
+        }
         self.inner.value.set(Some(value));
         if let Some(w) = self.inner.waker.borrow_mut().take() {
             w.wake();
@@ -63,6 +68,12 @@ impl<T> Drop for OneshotSender<T> {
 /// The receiving half of a oneshot channel.
 pub struct OneshotReceiver<T> {
     inner: Rc<Inner<T>>,
+}
+
+impl<T> Drop for OneshotReceiver<T> {
+    fn drop(&mut self) {
+        self.inner.receiver_dropped.set(true);
+    }
 }
 
 impl<T: 'static> Future for OneshotReceiver<T> {
@@ -150,10 +161,17 @@ mod tests {
     fn oneshot_send_drop_receiver() {
         let (tx, rx) = oneshot::<i32>();
         drop(rx);
-        // send succeeds because the value is stored; receiver just can't read it.
-        // Actually, the send always returns Ok because it sets the value before
-        // checking if receiver is dropped (it uses mem::forget to skip Drop).
+        // send returns Err because the receiver has been dropped.
         let result = tx.send(42);
-        assert!(result.is_ok());
+        assert_eq!(result, Err(42));
+    }
+
+    #[test]
+    fn oneshot_send_before_recv_drop_succeeds() {
+        let (tx, rx) = oneshot::<i32>();
+        // Receiver is still alive, so send succeeds.
+        assert!(tx.send(99).is_ok());
+        // Dropping receiver after send is fine — value was already stored.
+        drop(rx);
     }
 }

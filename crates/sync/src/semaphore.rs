@@ -43,8 +43,7 @@ impl Semaphore {
         let mut waiters = self.waiters.borrow_mut();
         while let Some((needed, _)) = waiters.front() {
             if self.permits.get() >= *needed {
-                let (needed, waker) = waiters.pop_front().unwrap();
-                self.permits.set(self.permits.get() - needed);
+                let (_needed, waker) = waiters.pop_front().unwrap();
                 drop(waiters);
                 waker.wake();
                 waiters = self.waiters.borrow_mut();
@@ -145,6 +144,29 @@ mod tests {
         assert_eq!(sem.available_permits(), 2);
         drop(p);
         assert_eq!(sem.available_permits(), 5);
+    }
+
+    #[test]
+    fn semaphore_acquire_release_cycle() {
+        let sem = Semaphore::new(1);
+        // Task A acquires the permit.
+        let permit = sem.try_acquire(1).unwrap();
+        assert_eq!(sem.available_permits(), 0);
+        // Task B tries to acquire — goes pending.
+        let mut fut = sem.acquire(1);
+        assert!(matches!(poll_once(&mut fut), Poll::Pending));
+        // Task A releases → should wake Task B.
+        drop(permit);
+        // Task B re-polls — should now acquire successfully.
+        let result = poll_once(&mut fut);
+        match result {
+            Poll::Ready(permit) => {
+                assert_eq!(sem.available_permits(), 0);
+                drop(permit);
+                assert_eq!(sem.available_permits(), 1);
+            }
+            Poll::Pending => panic!("expected Ready, got Pending — deadlock!"),
+        };
     }
 
     #[test]
