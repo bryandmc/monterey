@@ -24,10 +24,8 @@ use monterey::{
 const WARMUP_FRACTION: u64 = 100; // 1% of iteration count
 
 const TCP_CONNECT_ITERS: u64 = 10_000;
-const TCP_SEND_ITERS: u64 = 100_000;
 const TCP_READ_ITERS: u64 = 100_000;
 const TCP_ECHO_ITERS: u64 = 10_000;
-const TCP_SEND_ZC_ITERS: u64 = 100_000;
 const TCP_SHUTDOWN_ITERS: u64 = 10_000;
 const TCP_CLOSE_ITERS: u64 = 10_000;
 
@@ -35,6 +33,18 @@ const UDP_SEND_TO_ITERS: u64 = 100_000;
 const UDP_ECHO_ITERS: u64 = 10_000;
 
 const MSG_SIZE: usize = 1024;
+
+/// Send vs send_zc comparison sizes and iteration counts.
+const SEND_COMPARISON: &[(usize, u64)] = &[
+    (256,           100_000),  // 256 B
+    (1024,          100_000),  // 1 KiB
+    (4096,          100_000),  // 4 KiB
+    (16384,          50_000),  // 16 KiB
+    (65536,          10_000),  // 64 KiB
+    (262144,          2_000),  // 256 KiB
+    (1048576,           500),  // 1 MiB
+    (10485760,           50),  // 10 MiB
+];
 
 include!("bench_util.rs");
 
@@ -57,16 +67,20 @@ fn main() {
 async fn run_net_bench() {
     let mut results = Vec::new();
 
-    // TCP connection lifecycle (run first — these are known to work).
+    // TCP connection lifecycle.
     results.push(bench_tcp_connect().await);
     results.push(bench_tcp_shutdown().await);
     results.push(bench_tcp_close().await);
 
     // TCP throughput benchmarks.
-    results.push(bench_tcp_send_1k().await);
     results.push(bench_tcp_read_1k().await);
     results.push(bench_tcp_echo_roundtrip().await);
-    results.push(bench_tcp_send_zc_1k().await);
+
+    // send vs send_zc comparison at multiple message sizes.
+    for &(size, iters) in SEND_COMPARISON {
+        results.push(bench_tcp_send_generic(size, iters, false).await);
+        results.push(bench_tcp_send_generic(size, iters, true).await);
+    }
 
     // UDP benchmarks.
     results.push(bench_udp_send_to_1k().await);
@@ -122,22 +136,20 @@ fn listener_local_addr(fd: FixedFd) -> SocketAddr {
 
 // ── TCP throughput benchmarks ────────────────────────────────────────────────
 
-/// Send benchmark: client sends in a hot loop, spawned drain reads until all
-/// expected bytes arrive, then signals completion via oneshot channel.
-async fn bench_tcp_send_1k() -> BenchResult {
+/// Generic send benchmark: runs either regular send or send_zc at a given
+/// message size. Client sends in a hot loop, spawned drain reads until EOF.
+async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> BenchResult {
     let (listener, client, server) = loopback_pair().await;
-    let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
-    let total_bytes = (TCP_SEND_ITERS + TCP_SEND_ITERS / WARMUP_FRACTION) as usize * MSG_SIZE;
+    let buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
 
     let (done_tx, done_rx) = oneshot::<()>();
 
-    // Drain task reads until all expected bytes consumed.
+    // Drain task reads until EOF (triggered by client close after sends).
     spawn(async move {
-        let mut remaining = total_bytes;
-        while remaining > 0 {
+        loop {
             match read(server, 0, 65536).await {
                 Ok(data) if data.is_empty() => break,
-                Ok(data) => remaining = remaining.saturating_sub(data.len()),
+                Ok(_) => {}
                 Err(_) => break,
             }
         }
@@ -146,22 +158,47 @@ async fn bench_tcp_send_1k() -> BenchResult {
     });
 
     // Warmup.
-    let warmup = TCP_SEND_ITERS / WARMUP_FRACTION;
+    let warmup = iters / WARMUP_FRACTION;
     for _ in 0..warmup {
-        send(client, &buf).await.unwrap();
+        if zero_copy {
+            send_zc(client, &buf).await.unwrap();
+        } else {
+            send(client, &buf).await.unwrap();
+        }
     }
 
     let t0 = Instant::now();
-    for _ in 0..TCP_SEND_ITERS {
-        send(client, &buf).await.unwrap();
+    for _ in 0..iters {
+        if zero_copy {
+            send_zc(client, &buf).await.unwrap();
+        } else {
+            send(client, &buf).await.unwrap();
+        }
     }
     let elapsed = t0.elapsed();
 
+    // Shutdown write side to send FIN → drain reads EOF → signals done.
+    shutdown(client, Shutdown::Write).await.unwrap();
     done_rx.recv().await.ok();
     let _ = close(client).await;
     let _ = close(listener).await;
 
-    bench_result("tcp_send_1k", "tcp", TCP_SEND_ITERS, elapsed)
+    let size_label = format_size(size);
+    let method = if zero_copy { "send_zc" } else { "send" };
+    bench_result(
+        &format!("{method}_{size_label}"),
+        "tcp_send",
+        iters,
+        elapsed,
+    )
+}
+
+fn format_size(bytes: usize) -> String {
+    if bytes >= 1024 && bytes % 1024 == 0 {
+        format!("{}k", bytes / 1024)
+    } else {
+        format!("{}b", bytes)
+    }
 }
 
 /// Read benchmark: spawned sender writes a known byte count, main task reads
@@ -259,47 +296,6 @@ async fn bench_tcp_echo_roundtrip() -> BenchResult {
     let _ = close(listener).await;
 
     bench_result("tcp_echo_roundtrip", "tcp", TCP_ECHO_ITERS, elapsed)
-}
-
-/// Zero-copy send benchmark.
-async fn bench_tcp_send_zc_1k() -> BenchResult {
-    let (listener, client, server) = loopback_pair().await;
-    let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
-    let total_bytes = (TCP_SEND_ZC_ITERS + TCP_SEND_ZC_ITERS / WARMUP_FRACTION) as usize * MSG_SIZE;
-
-    let (done_tx, done_rx) = oneshot::<()>();
-
-    // Drain task reads until all expected bytes consumed.
-    spawn(async move {
-        let mut remaining = total_bytes;
-        while remaining > 0 {
-            match read(server, 0, 65536).await {
-                Ok(data) if data.is_empty() => break,
-                Ok(data) => remaining = remaining.saturating_sub(data.len()),
-                Err(_) => break,
-            }
-        }
-        done_tx.send(()).ok();
-        let _ = close(server).await;
-    });
-
-    // Warmup.
-    let warmup = TCP_SEND_ZC_ITERS / WARMUP_FRACTION;
-    for _ in 0..warmup {
-        send_zc(client, &buf).await.unwrap();
-    }
-
-    let t0 = Instant::now();
-    for _ in 0..TCP_SEND_ZC_ITERS {
-        send_zc(client, &buf).await.unwrap();
-    }
-    let elapsed = t0.elapsed();
-
-    done_rx.recv().await.ok();
-    let _ = close(client).await;
-    let _ = close(listener).await;
-
-    bench_result("tcp_send_zc_1k", "tcp", TCP_SEND_ZC_ITERS, elapsed)
 }
 
 // ── TCP connection lifecycle benchmarks ──────────────────────────────────────
