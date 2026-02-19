@@ -165,6 +165,52 @@ pub fn core_main(
             break;
         }
     }
+
+    // ── Explicit teardown ────────────────────────────────────────────────
+    //
+    // Thread-local destructors run in unspecified order when the thread
+    // exits.  If CURRENT_PROVIDED_RING or CURRENT_BUF_POOL is destroyed
+    // before CURRENT_REACTOR, we free/munmap buffer memory while the
+    // kernel's io_uring ring still holds references to it (registered
+    // buffers / provided buffer ring) — a use-after-free.
+    //
+    // Fix: take everything out of thread-locals and drop in a safe order.
+    //
+    //   1. Executor   — drops all tasks → releases OwnedBuf / ProvidedBufRef
+    //   2. Reactor    — ring fd closed → kernel unregisters all resources
+    //   3. Buffers    — memory freed (mmap / heap), now safe
+    //
+    // The kernel automatically unregisters fixed buffers and provided
+    // buffer rings when the ring fd is closed, so explicit
+    // IORING_UNREGISTER calls are not strictly necessary.  We call
+    // unregister_buf_ring anyway for defense-in-depth (makes the
+    // unregistration visible, avoids relying on implicit cleanup).
+
+    // 1. Drop executor — all in-flight futures release their buffer handles.
+    drop(executor);
+
+    // 2. Take resources out of thread-locals so their destructors don't
+    //    fire in an arbitrary order when the thread exits.
+    let provided_ring = CURRENT_PROVIDED_RING.with(|r| r.borrow_mut().take());
+    let buf_pool_tl = monterey_buffers::CURRENT_BUF_POOL.with(|p| p.borrow_mut().take());
+    let mut reactor = CURRENT_REACTOR.with(|r| r.borrow_mut().take());
+
+    // 3. Unregister provided buffer ring while the reactor is still alive.
+    if let (Some(ref ring), Some(ref mut r)) = (&provided_ring, &mut reactor) {
+        let _ = r.unregister_buf_ring(ring.group_id());
+    }
+
+    // 4. Drop reactor — closes ring fd, kernel releases fixed buffer
+    //    registrations and any remaining provided buffer ring state.
+    drop(reactor);
+
+    // 5. Now safe to free buffer memory.
+    drop(provided_ring); // ProvidedBufRing::drop → munmap
+    drop(buf_pool_tl);   // FixedBufferPool::drop → dealloc aligned buffers
+    drop(buf_pool);      // local Rc — may be the last ref if thread-local was the other
+
+    // 6. Clear remaining thread-locals (no ordering constraints).
+    RING_FD_TABLE.with(|t| *t.borrow_mut() = None);
 }
 
 /// Pin the current OS thread to the given physical CPU core.
