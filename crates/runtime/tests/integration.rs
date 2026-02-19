@@ -14,6 +14,7 @@ use monterey::{
     rename, mkdir, unlink, rmdir, statx, StatxMask,
     pipe, splice, SpliceFlags,
     tcp_listen, tcp_connect, accept_once,
+    recv, recv_once,
     send, shutdown, close, Shutdown,
     OwnedBuf, acquire_buf, current_buf_pool,
 };
@@ -590,6 +591,85 @@ fn tcp_shutdown_eof() {
         let eof = read(conn, 0, 1024).await.expect("server read eof failed");
         assert!(eof.is_empty(), "expected EOF (empty read), got {} bytes", eof.len());
 
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+// ── Buffer-select recv tests ────────────────────────────────────────────────
+
+#[test]
+fn recv_once_buffer_select() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            let buf = OwnedBuf::from_slice(b"hello bufselect");
+            send(client, &buf).await.expect("send failed");
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+
+        // recv_once with buffer group 0 (provided ring).
+        let bref = recv_once(conn, 0).await.expect("recv_once failed");
+        assert_eq!(bref.as_slice(), b"hello bufselect");
+
+        // ProvidedBufRef dropped here → buffer recycled to ring.
+        drop(bref);
+
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+#[test]
+fn recv_multishot_buffer_select() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            // Send three messages with a small delay so they arrive as separate CQEs.
+            for msg in &[b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
+                let buf = OwnedBuf::from_slice(msg);
+                send(client, &buf).await.expect("send failed");
+                sleep(Duration::from_millis(10)).await;
+            }
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+
+        // Start multishot recv with buffer group 0.
+        let mut stream = recv(conn, 0);
+        let mut received = Vec::new();
+
+        loop {
+            let item = futures::future::poll_fn(|cx| {
+                std::pin::Pin::new(&mut stream).poll_next(cx)
+            }).await;
+            match item {
+                Some(Ok(bref)) => {
+                    received.extend_from_slice(bref.as_slice());
+                }
+                Some(Err(e)) => panic!("recv error: {e}"),
+                None => break,
+            }
+        }
+
+        assert_eq!(&received, b"onetwothree");
+
+        drop(stream);
         close(conn).await.ok();
         close(listener).await.ok();
     });
