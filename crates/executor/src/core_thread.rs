@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use monterey_reactor::{Reactor, RingConfig, RingFdTable, CURRENT_REACTOR, RING_FD_TABLE};
-use monterey_buffers::{FixedBufferPool, BufferConfig};
+use monterey_buffers::{FixedBufferPool, BufferConfig, ProvidedBufRing, CURRENT_PROVIDED_RING};
 
 use crate::executor::Executor;
 use crate::{CURRENT_EXECUTOR, CORE_ID, Scheduler};
@@ -46,6 +46,19 @@ pub fn core_main(
         .register_buffers(&*buf_pool.borrow())
         .expect("buffer registration failed");
 
+    // 3b. Initialize provided buffer ring.
+    let provided_ring = ProvidedBufRing::new(config.buffers.provided_ring.clone())
+        .expect("provided buffer ring allocation failed");
+    reactor
+        .register_buf_ring(
+            provided_ring.ring_addr(),
+            provided_ring.entries(),
+            provided_ring.group_id(),
+        )
+        .expect("provided buffer ring registration failed");
+    provided_ring.fill_initial();
+    let provided_ring = std::rc::Rc::new(provided_ring);
+
     // 4. Publish our ring fd and wait for all cores to be ready.
     ring_fd_table.publish(config.core_id, reactor.ring_fd());
     init_barrier.wait();
@@ -56,6 +69,9 @@ pub fn core_main(
     RING_FD_TABLE.with(|t| *t.borrow_mut() = Some(ring_fd_table));
     monterey_buffers::CURRENT_BUF_POOL.with(|p| {
         *p.borrow_mut() = Some(buf_pool.clone());
+    });
+    CURRENT_PROVIDED_RING.with(|r| {
+        *r.borrow_mut() = Some(provided_ring);
     });
 
     // 6. Set CORE_ID thread-local (read by current_core_id()).

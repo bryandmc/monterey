@@ -12,12 +12,33 @@ pub mod pool;
 pub mod provided;
 pub mod waiting;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 pub use pool::{BufferPool, OwnedBuf, BufferRef, SharedBufferPool, FixedBufSlice, acquire_buf,
                CURRENT_BUF_POOL, current_buf_pool};
 pub use fixed::FixedBufferPool;
 pub use provided::{ProvidedBufRing, ProvidedBufRef, ProvidedRingConfig};
 pub use waiting::WaitingBufferPool;
 pub use aligned::AlignedBuffer;
+
+thread_local! {
+    /// The current core's provided buffer ring.
+    /// Set by `core_main` after initializing and registering the ring.
+    pub static CURRENT_PROVIDED_RING: RefCell<Option<Rc<ProvidedBufRing>>> = RefCell::new(None);
+}
+
+/// Get the current core's provided buffer ring.
+///
+/// # Panics
+/// Panics if called outside a monterey core thread.
+pub fn current_provided_ring() -> Rc<ProvidedBufRing> {
+    CURRENT_PROVIDED_RING.with(|r| {
+        r.borrow()
+            .clone()
+            .expect("current_provided_ring: not on a monterey core thread")
+    })
+}
 
 /// Configuration for the per-core buffer system.
 #[derive(Clone, Debug)]

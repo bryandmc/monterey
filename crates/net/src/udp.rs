@@ -3,7 +3,6 @@
 use std::io;
 use std::net::SocketAddr;
 
-use monterey_buffers::ProvidedBufRef;
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
@@ -163,15 +162,10 @@ pub async fn send_to(
 }
 
 /// Receive a datagram via `IORING_OP_RECVMSG`, returning the data and sender.
-///
-/// A pre-allocated 64 KiB buffer is used for the receive. The returned
-/// `ProvidedBufRef` points into heap memory that is deliberately leaked
-/// since `ProvidedBufRef` has no `Drop` implementation (the caller is
-/// expected to process the data and discard the reference).
 pub async fn recv_from(
     fd: FixedFd,
     _buf_group: u16,
-) -> io::Result<(ProvidedBufRef, SocketAddr)> {
+) -> io::Result<(Vec<u8>, SocketAddr)> {
     // Maximum UDP payload (65507 bytes) rounded up to 64 KiB.
     const MAX_UDP: usize = 65536;
 
@@ -217,21 +211,8 @@ pub async fn recv_from(
 
     let peer_sockaddr = parse_sockaddr(&peer_addr, msg.msg_namelen)?;
 
-    // Truncate buffer and hand off ownership to a heap-stable allocation.
     recv_buf.truncate(bytes_received);
-    let buf_box = recv_buf.into_boxed_slice();
-    // SAFETY: buf_box is non-empty (bytes_received > 0 from a successful recv).
-    let ptr = Box::into_raw(buf_box);
-    // SAFETY: ptr is valid for bytes_received bytes; we leak it intentionally
-    // because ProvidedBufRef has no Drop (the buffer ring tracks lifetime).
-    let provided = ProvidedBufRef::from_cqe(
-        unsafe { (*ptr).as_ptr() },
-        bytes_received,
-        _buf_group,
-        0, // buf_id unused for heap-backed buffers
-    );
-
-    Ok((provided, peer_sockaddr))
+    Ok((recv_buf, peer_sockaddr))
 }
 
 fn sockaddr_storage(addr: SocketAddr) -> (Vec<u8>, libc::socklen_t) {

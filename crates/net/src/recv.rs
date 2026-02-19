@@ -71,9 +71,8 @@ pub async fn recv_once(fd: FixedFd, buf_group: u16) -> io::Result<ProvidedBufRef
     // Extract the buffer ID from the CQE flags.
     let buf_id = (flags >> 16) as u16;
 
-    // TODO: look up the actual buffer pointer from the provided buf ring.
-    // For now, return a placeholder.
-    Ok(ProvidedBufRef::from_cqe(std::ptr::null(), len, buf_group, buf_id))
+    let ring = monterey_buffers::current_provided_ring();
+    Ok(ProvidedBufRef::from_cqe(ring, len, buf_id))
 }
 
 /// A stream of received messages from a multishot recv.
@@ -104,10 +103,9 @@ impl RecvStream {
                 // The kernel puts the selected buffer ID in CQE flags bits 31..16.
                 let buf_id = (raw.flags >> 16) as u16;
 
-                // TODO: look up the actual buffer pointer from the provided buf ring.
-                // For now, return a placeholder.
+                let ring = monterey_buffers::current_provided_ring();
                 Poll::Ready(Some(Ok(
-                    ProvidedBufRef::from_cqe(std::ptr::null(), len, self.buf_group, buf_id),
+                    ProvidedBufRef::from_cqe(ring, len, buf_id),
                 )))
             }
             Poll::Ready(None) => Poll::Ready(None),

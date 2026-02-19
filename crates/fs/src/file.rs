@@ -116,10 +116,11 @@ pub async fn read_direct(
         let slot = monterey_reactor::CompletionSlot::new();
         reactor.completion_map_insert(ud, slot.clone());
 
-        let sqe = io_uring::opcode::Read::new(
+        let sqe = io_uring::opcode::ReadFixed::new(
             io_uring::types::Fixed(fd.index()),
             buf.as_ptr(),
             buf.capacity() as u32,
+            buf.index(),
         )
         .offset(offset)
         .build()
@@ -154,10 +155,11 @@ pub async fn write_direct(
         let slot = monterey_reactor::CompletionSlot::new();
         reactor.completion_map_insert(ud, slot.clone());
 
-        let sqe = io_uring::opcode::Write::new(
+        let sqe = io_uring::opcode::WriteFixed::new(
             io_uring::types::Fixed(fd.index()),
-            buf.as_ptr(),
+            buf.as_ptr() as *const u8,
             buf.capacity() as u32,
+            buf.index(),
         )
         .offset(offset)
         .build()

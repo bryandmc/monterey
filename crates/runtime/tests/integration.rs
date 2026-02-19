@@ -15,7 +15,7 @@ use monterey::{
     pipe, splice, SpliceFlags,
     tcp_listen, tcp_connect, accept_once,
     send, shutdown, close, Shutdown,
-    OwnedBuf,
+    OwnedBuf, acquire_buf, current_buf_pool,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -297,12 +297,14 @@ fn fs_write_read_roundtrip() {
             }).await.expect("open failed");
 
             let data = b"roundtrip write+read via monterey";
-            let buf = OwnedBuf::from_slice(data);
+            let pool = current_buf_pool();
+            let mut buf = acquire_buf(&pool).expect("no buffer available");
+            buf.as_mut_slice()[..data.len()].copy_from_slice(data);
             let written = write_direct(fd, 0, &buf).await.expect("write failed");
-            assert_eq!(written, data.len());
+            assert!(written >= data.len());
 
             let result = read(fd, 0, data.len()).await.expect("read failed");
-            assert_eq!(&result, data);
+            assert_eq!(&result[..], &data[..]);
 
             close(fd).await.expect("close failed");
             std::fs::remove_file(&path).ok();
@@ -406,7 +408,10 @@ fn fs_fsync_fdatasync() {
                 ..Default::default()
             }).await.expect("open failed");
 
-            let buf = OwnedBuf::from_slice(b"fsync test data");
+            let pool = current_buf_pool();
+            let mut buf = acquire_buf(&pool).expect("no buffer available");
+            let data = b"fsync test data";
+            buf.as_mut_slice()[..data.len()].copy_from_slice(data);
             write_direct(fd, 0, &buf).await.expect("write failed");
 
             // Both fsync and fdatasync should succeed without error.

@@ -275,19 +275,51 @@ impl Reactor {
     /// After this call, buffers in the pool can be referenced by index in SQEs.
     pub fn register_buffers(&mut self, pool: &dyn BufferPool) -> io::Result<()> {
         let iovecs = pool.as_iovecs();
+        let iov_vec: Vec<_> = iovecs
+            .iter()
+            .map(|v| libc::iovec {
+                iov_base: v.iov_base,
+                iov_len: v.iov_len,
+            })
+            .collect();
         // SAFETY: iovecs are valid for the lifetime of the pool.
         unsafe {
-            self.ring.submitter().register_buffers(
-                &iovecs
-                    .iter()
-                    .map(|v| libc::iovec {
-                        iov_base: v.iov_base,
-                        iov_len: v.iov_len,
-                    })
-                    .collect::<Vec<_>>(),
-            )?;
+            self.ring.submitter().register_buffers(&iov_vec)?;
+        }
+        // Mirror to IOPOLL ring so ReadFixed/WriteFixed work on both rings.
+        if let Some(ref iopoll) = self.iopoll_ring {
+            unsafe {
+                iopoll.submitter().register_buffers(&iov_vec)?;
+            }
         }
         Ok(())
+    }
+
+    // ── Provided buffer ring registration ─────────────────────────────────────
+
+    /// Register a provided buffer ring with the main ring.
+    ///
+    /// # Safety
+    ///
+    /// The ring memory at `ring_addr` must remain valid until `unregister_buf_ring`
+    /// is called or the ring is destroyed.
+    pub fn register_buf_ring(
+        &self,
+        ring_addr: u64,
+        entries: u16,
+        bgid: u16,
+    ) -> io::Result<()> {
+        unsafe {
+            self.ring
+                .submitter()
+                .register_buf_ring_with_flags(ring_addr, entries, bgid, 0)?;
+        }
+        Ok(())
+    }
+
+    /// Unregister a provided buffer ring.
+    pub fn unregister_buf_ring(&self, bgid: u16) -> io::Result<()> {
+        self.ring.submitter().unregister_buf_ring(bgid)
     }
 
     // ── Completion slot management ────────────────────────────────────────────
