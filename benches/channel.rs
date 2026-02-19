@@ -22,6 +22,8 @@ use monterey::{
 
 const MESSAGES: u64 = 1_000_000;
 
+include!("bench_util.rs");
+
 fn main() {
     let config = RuntimeConfig {
         core_count: 1,
@@ -36,31 +38,30 @@ fn main() {
 }
 
 async fn run_channel_bench() {
-    println!("channel throughput benchmark");
-    println!("{}", "─".repeat(60));
+    let mut results = Vec::new();
 
     // ── Bounded channel ───────────────────────────────────────────────────────
 
     for capacity in [1, 8, 64, 256, 1024] {
-        bench_bounded(capacity).await;
+        results.push(bench_bounded(capacity).await);
     }
 
     // ── Unbounded channel ─────────────────────────────────────────────────────
 
-    println!();
-    bench_unbounded().await;
+    results.push(bench_unbounded().await);
 
     // ── Oneshot channel ───────────────────────────────────────────────────────
 
-    println!();
-    bench_oneshot().await;
+    results.push(bench_oneshot().await);
 
-    println!("\nDone.");
+    print_table("channel throughput benchmark", &results);
+    write_json("bench-channel-results.json", &results);
+
     std::process::exit(0);
 }
 
 /// Benchmark a bounded channel with a given capacity.
-async fn bench_bounded(capacity: usize) {
+async fn bench_bounded(capacity: usize) -> BenchResult {
     let (tx, mut rx) = bounded::<u64>(capacity);
 
     // Sender task.
@@ -84,15 +85,11 @@ async fn bench_bounded(capacity: usize) {
     let elapsed = t0.elapsed();
     sender.await;
 
-    let msgs_per_sec = received as f64 / elapsed.as_secs_f64();
-    let ns_per_msg = elapsed.as_nanos() as f64 / received as f64;
-    println!(
-        "  bounded(cap={capacity:5}): {msgs_per_sec:.0} msgs/sec, {ns_per_msg:.1} ns/msg"
-    );
+    bench_result(&format!("bounded_cap_{capacity}"), "channel", MESSAGES, elapsed)
 }
 
 /// Benchmark the unbounded channel.
-async fn bench_unbounded() {
+async fn bench_unbounded() -> BenchResult {
     let (tx, mut rx) = unbounded::<u64>();
 
     // Sender task.
@@ -114,15 +111,11 @@ async fn bench_unbounded() {
             break;
         }
     }
-    let elapsed = t0.elapsed();
-
-    let msgs_per_sec = received as f64 / elapsed.as_secs_f64();
-    let ns_per_msg = elapsed.as_nanos() as f64 / received as f64;
-    println!("  unbounded:              {msgs_per_sec:.0} msgs/sec, {ns_per_msg:.1} ns/msg");
+    bench_result("unbounded", "channel", MESSAGES, t0.elapsed())
 }
 
 /// Benchmark the oneshot channel (one value per channel pair).
-async fn bench_oneshot() {
+async fn bench_oneshot() -> BenchResult {
     const ONESHOT_ITERS: u64 = 1_000_000;
 
     // Warmup.
@@ -138,9 +131,5 @@ async fn bench_oneshot() {
         tx.send(i).ok();
         let _ = rx.recv().await;
     }
-    let elapsed = t0.elapsed();
-
-    let iters_per_sec = ONESHOT_ITERS as f64 / elapsed.as_secs_f64();
-    let ns_per_iter = elapsed.as_nanos() as f64 / ONESHOT_ITERS as f64;
-    println!("  oneshot:                {iters_per_sec:.0} pairs/sec, {ns_per_iter:.1} ns/pair");
+    bench_result("oneshot", "channel", ONESHOT_ITERS, t0.elapsed())
 }

@@ -21,6 +21,8 @@ use monterey::{
 const WARMUP_MSGS: u64 = 10_000;
 const BENCH_MSGS: u64 = 1_000_000;
 
+include!("bench_util.rs");
+
 fn main() {
     let core_count = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -30,9 +32,6 @@ fn main() {
         eprintln!("msg_ring bench requires ≥2 cores (found {core_count})");
         return;
     }
-
-    println!("msg_ring benchmark ({core_count} cores available)");
-    println!("{}", "─".repeat(60));
 
     let config = RuntimeConfig {
         core_count: core_count.min(4), // Cap at 4 for the bench.
@@ -65,8 +64,6 @@ async fn run_core0_bench() {
     // Wait for core 1 to be ready.
     sleep(Duration::from_millis(50)).await;
 
-    println!("One-way throughput ({BENCH_MSGS} messages, core 0 → core 1):");
-
     // Warmup.
     for i in 0..WARMUP_MSGS {
         send_to_core(1, i);
@@ -80,10 +77,12 @@ async fn run_core0_bench() {
     }
     let elapsed = t0.elapsed();
 
-    let msg_per_sec = BENCH_MSGS as f64 / elapsed.as_secs_f64();
-    let ns_per_msg = elapsed.as_nanos() as f64 / BENCH_MSGS as f64;
-    println!("  {msg_per_sec:.0} msgs/sec, {ns_per_msg:.1} ns/msg");
+    let results = vec![
+        bench_result("msg_ring_oneway", "msg_ring", BENCH_MSGS, elapsed),
+    ];
 
-    println!("\nDone.");
+    print_table("msg_ring benchmark", &results);
+    write_json("bench-msg_ring-results.json", &results);
+
     std::process::exit(0);
 }

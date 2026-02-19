@@ -37,6 +37,42 @@ pub async fn udp_bind(addr: SocketAddr) -> io::Result<FixedFd> {
     let (result, _) = YieldOnCompletion::new(slot).await;
     let raw_fd = check_io_result(result)?;
 
+    // Bind via io_uring IORING_OP_BIND (before registering as FixedFd).
+    let (sockaddr_bytes, addrlen) = sockaddr_storage(addr);
+    let bind_slot = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("udp_bind: reactor not initialized");
+
+        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
+        let slot = monterey_reactor::CompletionSlot::new();
+        reactor.completion_map_insert(ud, slot.clone());
+
+        let sqe = io_uring::opcode::Bind::new(
+            io_uring::types::Fd(raw_fd),
+            sockaddr_bytes.as_ptr() as *const libc::sockaddr,
+            addrlen,
+        )
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot
+    });
+
+    let (bind_result, _) = YieldOnCompletion::new(bind_slot).await;
+    if let Err(e) = check_io_result(bind_result) {
+        // Fire-and-forget close on bind failure.
+        CURRENT_REACTOR.with(|r| {
+            let mut guard = r.borrow_mut();
+            let reactor = guard.as_mut().unwrap();
+            let sqe = io_uring::opcode::Close::new(io_uring::types::Fd(raw_fd))
+                .build()
+                .user_data(0);
+            reactor.push_sqe(sqe);
+        });
+        return Err(e);
+    }
+
     let fixed = CURRENT_REACTOR.with(|r| {
         r.borrow_mut()
             .as_mut()

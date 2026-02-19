@@ -69,5 +69,14 @@ pub async fn close(fd: FixedFd) -> io::Result<()> {
 
     let (result, _) = YieldOnCompletion::new(slot).await;
     check_io_result(result)?;
+
+    // Release the slot from our local tracking table. The kernel has already
+    // removed the fd from its fixed file table as part of the close.
+    CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().unwrap();
+        reactor.deregister_fixed_fd(fd);
+    });
+
     Ok(())
 }

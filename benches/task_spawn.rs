@@ -15,6 +15,8 @@ use monterey::{Runtime, RuntimeConfig, spawn};
 const WARMUP_ITERS: u64 = 10_000;
 const BENCH_ITERS: u64 = 1_000_000;
 
+include!("bench_util.rs");
+
 fn main() {
     let config = RuntimeConfig {
         core_count: 1,
@@ -29,15 +31,13 @@ fn main() {
 }
 
 async fn run_task_spawn_bench() {
-    println!("task_spawn benchmark");
-    println!("{}", "─".repeat(60));
+    let mut results = Vec::new();
 
     // ── Single-task spawn ─────────────────────────────────────────────────────
     //
     // Spawn one task at a time, await its JoinHandle before spawning the next.
     // Measures the minimum round-trip cost.
 
-    println!("Sequential spawn+await ({BENCH_ITERS} iterations):");
     {
         // Warmup.
         for _ in 0..WARMUP_ITERS {
@@ -48,10 +48,7 @@ async fn run_task_spawn_bench() {
         for _ in 0..BENCH_ITERS {
             spawn(async {}).await;
         }
-        let elapsed = t0.elapsed();
-        let ns_per_iter = elapsed.as_nanos() as f64 / BENCH_ITERS as f64;
-        let iters_per_sec = BENCH_ITERS as f64 / elapsed.as_secs_f64();
-        println!("  {ns_per_iter:.1} ns/spawn, {iters_per_sec:.0} spawns/sec");
+        results.push(bench_result("spawn_sequential", "task_spawn", BENCH_ITERS, t0.elapsed()));
     }
 
     // ── Batch spawn ───────────────────────────────────────────────────────────
@@ -61,7 +58,6 @@ async fn run_task_spawn_bench() {
 
     const BATCH: u64 = 1_000;
     let batches = BENCH_ITERS / BATCH;
-    println!("\nBatch spawn ({BATCH} tasks/batch, {batches} batches):");
     {
         // Warmup.
         let handles: Vec<_> = (0..WARMUP_ITERS).map(|_| spawn(async {})).collect();
@@ -72,11 +68,8 @@ async fn run_task_spawn_bench() {
             let handles: Vec<_> = (0..BATCH).map(|_| spawn(async {})).collect();
             for h in handles { h.await; }
         }
-        let elapsed = t0.elapsed();
         let total = batches * BATCH;
-        let ns_per_iter = elapsed.as_nanos() as f64 / total as f64;
-        let iters_per_sec = total as f64 / elapsed.as_secs_f64();
-        println!("  {ns_per_iter:.1} ns/spawn, {iters_per_sec:.0} spawns/sec");
+        results.push(bench_result("spawn_batch", "task_spawn", total, t0.elapsed()));
     }
 
     // ── Yield-then-complete ───────────────────────────────────────────────────
@@ -84,7 +77,6 @@ async fn run_task_spawn_bench() {
     // Each task yields once (Poll::Pending) before completing.
     // Measures the cost of a single task re-schedule.
 
-    println!("\nYield-once tasks ({BENCH_ITERS} iterations):");
     {
         async fn yield_once() {
             let mut polled = false;
@@ -109,12 +101,11 @@ async fn run_task_spawn_bench() {
         for _ in 0..BENCH_ITERS {
             spawn(yield_once()).await;
         }
-        let elapsed = t0.elapsed();
-        let ns_per_iter = elapsed.as_nanos() as f64 / BENCH_ITERS as f64;
-        let iters_per_sec = BENCH_ITERS as f64 / elapsed.as_secs_f64();
-        println!("  {ns_per_iter:.1} ns/task, {iters_per_sec:.0} tasks/sec");
+        results.push(bench_result("yield_once", "task_spawn", BENCH_ITERS, t0.elapsed()));
     }
 
-    println!("\nDone.");
+    print_table("task_spawn benchmark", &results);
+    write_json("bench-task_spawn-results.json", &results);
+
     std::process::exit(0);
 }

@@ -692,6 +692,20 @@ impl Reactor {
         self.core_id
     }
 
+    /// Look up the raw fd for a registered `FixedFd`.
+    pub fn fixed_fd_raw(&self, fd: FixedFd) -> Option<RawFd> {
+        self.fixed_files.get(fd)
+    }
+
+    /// Release a `FixedFd` slot from the local tracking table.
+    ///
+    /// Called after `IORING_OP_CLOSE` on a fixed fd completes — the kernel
+    /// has already unregistered the fd from its internal table, so we just
+    /// need to free the slot in our parallel bookkeeping.
+    pub fn deregister_fixed_fd(&mut self, fd: FixedFd) {
+        self.fixed_files.remove(fd);
+    }
+
     /// Insert a completion slot into the map (used by `LinkedChain`).
     pub fn completion_map_insert(&mut self, user_data: u64, slot: Rc<CompletionSlot>) {
         self.slots.insert(user_data, Slot::Single(slot));

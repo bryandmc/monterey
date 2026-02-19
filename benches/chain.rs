@@ -22,6 +22,8 @@ use monterey::{
 
 const ITERS: u64 = 100_000;
 
+include!("bench_util.rs");
+
 fn main() {
     let config = RuntimeConfig {
         core_count: 1,
@@ -36,19 +38,20 @@ fn main() {
 }
 
 async fn run_chain_bench() {
-    println!("chain submission benchmark");
-    println!("{}", "─".repeat(60));
+    let mut results = Vec::new();
 
     for chain_len in [1, 2, 4, 8, 16] {
-        bench_nop_chain(chain_len).await;
+        results.push(bench_nop_chain(chain_len).await);
     }
 
-    println!("\nDone.");
+    print_table("chain submission benchmark", &results);
+    write_json("bench-chain-results.json", &results);
+
     std::process::exit(0);
 }
 
 /// Benchmark submitting NOP chains of a given length.
-async fn bench_nop_chain(chain_len: usize) {
+async fn bench_nop_chain(chain_len: usize) -> BenchResult {
     // Warmup.
     for _ in 0..1000 {
         let chain = build_nop_chain(chain_len);
@@ -66,15 +69,8 @@ async fn bench_nop_chain(chain_len: usize) {
         // Await the chain completion.
         let _ = future.await;
     }
-    let elapsed = t0.elapsed();
 
-    let ns_per_chain = elapsed.as_nanos() as f64 / ITERS as f64;
-    let chains_per_sec = ITERS as f64 / elapsed.as_secs_f64();
-
-    println!(
-        "  chain_len={chain_len:2}: {ns_per_chain:.1} ns/chain, \
-         {chains_per_sec:.0} chains/sec"
-    );
+    bench_result(&format!("nop_chain_{chain_len}"), "chain", ITERS, t0.elapsed())
 }
 
 /// Build a NOP chain of `len` linked SQEs.

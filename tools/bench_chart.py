@@ -2,12 +2,14 @@
 """Generate an HTML report with SVG bar charts from benchmark results.
 
 Usage:
-    python3 tools/bench_chart.py                        # default input
-    python3 tools/bench_chart.py path/to/results.json   # custom input
-    python3 tools/bench_chart.py results.json --output report.html
+    python3 tools/bench_chart.py                        # default: all bench-*-results.json in target/
+    python3 tools/bench_chart.py path/to/results.json   # single input
+    python3 tools/bench_chart.py a.json b.json c.json   # merge multiple inputs
+    python3 tools/bench_chart.py target/*.json --output report.html
 """
 
 import argparse
+import glob
 import json
 import sys
 from pathlib import Path
@@ -24,14 +26,28 @@ COLORS = {
     "metadata": "#50C878",
     "sync":     "#E8963E",
     "splice":   "#9B59B6",
+    "task_spawn": "#4A90D9",
+    "scheduler": "#E8963E",
+    "chain":    "#9B59B6",
+    "msg_ring": "#E05555",
+    "tcp":      "#4A90D9",
+    "udp":      "#50C878",
+    "accept":   "#E8963E",
+    "net":      "#9B59B6",
+    "connection": "#E8963E",
 }
 
 DEFAULT_COLOR = "#888888"
 
 # ── SVG chart generation ─────────────────────────────────────────────────────
 
-def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> str:
-    """Generate an SVG horizontal bar chart for a single category."""
+def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
+                   global_max_ns: float | None = None) -> str:
+    """Generate an SVG horizontal bar chart for a single category.
+
+    If global_max_ns is provided, all charts share the same x-axis scale
+    so bars are directly comparable across categories.
+    """
     color = COLORS.get(category, DEFAULT_COLOR)
     bar_height = 36
     label_width = 200
@@ -40,7 +56,7 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> s
     padding = 8
     top_margin = 40
 
-    max_ns = max(b["ns_per_op"] for b in benchmarks)
+    max_ns = global_max_ns if global_max_ns else max(b["ns_per_op"] for b in benchmarks)
     if max_ns == 0:
         max_ns = 1
 
@@ -96,19 +112,19 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> s
 
 # ── HTML report ──────────────────────────────────────────────────────────────
 
-def generate_html(data: dict) -> str:
-    timestamp = data.get("timestamp", "unknown")
-    benchmarks = data.get("benchmarks", [])
-
+def generate_html(benchmarks: list[dict], timestamp: str = "unknown") -> str:
     # Group by category, preserving order.
     categories: dict[str, list[dict]] = {}
     for b in benchmarks:
         cat = b["category"]
         categories.setdefault(cat, []).append(b)
 
+    # Use a single scale across all charts so bars are directly comparable.
+    global_max_ns = max(b["ns_per_op"] for b in benchmarks) if benchmarks else 1
+
     charts_html = []
     for cat, benches in categories.items():
-        svg = make_bar_chart(cat, benches)
+        svg = make_bar_chart(cat, benches, global_max_ns=global_max_ns)
         charts_html.append(f'<div class="chart">{svg}</div>')
 
     # Summary table.
@@ -205,33 +221,51 @@ def generate_html(data: dict) -> str:
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 
-def _derive_output_path(input_path: Path) -> Path:
-    """Derive output path from input: bench-foo-results.json -> bench-foo-report.html."""
-    stem = input_path.stem  # e.g. "bench-fs-results"
-    if stem.endswith("-results"):
-        return input_path.parent / f"{stem[:-len('-results')]}-report.html"
-    return input_path.parent / "bench-report.html"
+def _find_default_inputs() -> list[Path]:
+    """Find all bench*results.json files in target/."""
+    paths = sorted(Path("target").glob("bench*results.json"))
+    return paths
 
 
 def main():
     parser = argparse.ArgumentParser(description="Generate HTML benchmark report")
-    parser.add_argument("input", nargs="?", default="target/bench-results.json",
-                        help="Path to benchmark JSON results (default: target/bench-results.json)")
+    parser.add_argument("inputs", nargs="*",
+                        help="Paths to benchmark JSON results (default: all bench-*-results.json in target/)")
     parser.add_argument("--output", "-o", default=None,
-                        help="Output HTML path (default: derived from input name)")
+                        help="Output HTML path (default: target/bench-report.html)")
     args = parser.parse_args()
 
-    input_path = Path(args.input)
-    output_path = Path(args.output) if args.output else _derive_output_path(input_path)
+    if args.inputs:
+        input_paths = [Path(p) for p in args.inputs]
+    else:
+        input_paths = _find_default_inputs()
 
-    if not input_path.exists():
-        print(f"Error: {input_path} not found. Run `cargo bench` first.", file=sys.stderr)
+    if not input_paths:
+        print("Error: no benchmark JSON files found. Run `cargo bench` first.", file=sys.stderr)
         sys.exit(1)
 
-    with open(input_path) as f:
-        data = json.load(f)
+    output_path = Path(args.output) if args.output else Path("target/bench-report.html")
 
-    html = generate_html(data)
+    # Merge all JSON files.
+    all_benchmarks = []
+    latest_timestamp = "unknown"
+    for path in input_paths:
+        if not path.exists():
+            print(f"Warning: {path} not found, skipping.", file=sys.stderr)
+            continue
+        with open(path) as f:
+            data = json.load(f)
+        latest_timestamp = data.get("timestamp", latest_timestamp)
+        all_benchmarks.extend(data.get("benchmarks", []))
+
+    if not all_benchmarks:
+        print("Error: no benchmarks found in input files.", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Merging {len(input_paths)} file(s): {', '.join(p.name for p in input_paths)}")
+    print(f"Total benchmarks: {len(all_benchmarks)}")
+
+    html = generate_html(all_benchmarks, latest_timestamp)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(html)
     print(f"Report written to {output_path}")

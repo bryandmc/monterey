@@ -81,6 +81,11 @@ name = "fs"
 path = "../../benches/fs.rs"
 harness = false
 
+[[bench]]
+name = "net"
+path = "../../benches/net.rs"
+harness = false
+
 [[bin]]
 name = "nvme_bench"
 path = "../../tools/nvme_bench.rs"
