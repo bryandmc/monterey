@@ -35,11 +35,33 @@ COLORS = {
     "accept":   "#E8963E",
     "net":      "#9B59B6",
     "connection": "#E8963E",
+    "tcp_send": "#E05555",
+    "recv_buf": "#E05555",
+    "read_buf": "#E05555",
 }
 
 DEFAULT_COLOR = "#888888"
 
 # ── SVG chart generation ─────────────────────────────────────────────────────
+
+def _bar_color(category: str, name: str) -> str:
+    """Pick a bar color, with special handling for comparison categories."""
+    if category == "tcp_send":
+        if name.startswith("send_zc"):
+            return "#4A90D9"  # blue for zero-copy
+        return "#E05555"      # red for regular send
+    if category == "recv_buf":
+        if "bufselect" in name:
+            return "#4A90D9"  # blue for buffer-select (provided ring)
+        if "prealloc" in name:
+            return "#E8963E"  # orange for pre-allocated
+        return "#E05555"      # red for heap
+    if category == "read_buf":
+        if "fixed" in name:
+            return "#4A90D9"  # blue for read_fixed (pre-pinned)
+        return "#E05555"      # red for read_regular
+    return COLORS.get(category, DEFAULT_COLOR)
+
 
 def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
                    global_max_ns: float | None = None) -> str:
@@ -48,7 +70,6 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
     If global_max_ns is provided, all charts share the same x-axis scale
     so bars are directly comparable across categories.
     """
-    color = COLORS.get(category, DEFAULT_COLOR)
     bar_height = 36
     label_width = 200
     value_width = 100
@@ -60,6 +81,10 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
     if max_ns == 0:
         max_ns = 1
 
+    # Comparison charts use a local scale so the differences are readable.
+    if category in ("tcp_send", "recv_buf", "read_buf"):
+        max_ns = max(b["ns_per_op"] for b in benchmarks)
+
     total_height = top_margin + len(benchmarks) * (bar_height + padding) + padding
     lines = []
     lines.append(
@@ -69,15 +94,22 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
     )
 
     # Title.
+    TITLES = {
+        "tcp_send": "tcp_send: send (red) vs send_zc (blue)",
+        "recv_buf": "recv_buf: heap (red) / prealloc (orange) / bufselect (blue)",
+        "read_buf": "read_buf: regular (red) vs fixed (blue)",
+    }
+    title = TITLES.get(category, category)
     lines.append(
         f'  <text x="{width // 2}" y="24" text-anchor="middle" '
-        f'font-size="16" font-weight="bold" fill="#333">{category}</text>'
+        f'font-size="16" font-weight="bold" fill="#333">{title}</text>'
     )
 
     for i, b in enumerate(benchmarks):
         y = top_margin + i * (bar_height + padding)
         bar_w = (b["ns_per_op"] / max_ns) * chart_width
         bar_w = max(bar_w, 2)  # minimum visible width
+        color = _bar_color(category, b["name"])
 
         # Label.
         lines.append(
