@@ -72,7 +72,7 @@ impl NvmeDevice {
             r.borrow_mut()
                 .as_mut()
                 .expect("NvmeDevice::open: reactor not initialized")
-                .register_files(&[raw_fd])
+                .register_files_all(&[raw_fd])
         })
         .map_err(NvmeError::KernelError)?[0];
 

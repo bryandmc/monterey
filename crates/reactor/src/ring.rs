@@ -166,6 +166,9 @@ pub struct Reactor {
 
     /// Approximate count of in-flight IOPOLL operations.
     iopoll_inflight: usize,
+
+    /// Whether SQPOLL mode is active (kernel thread polls SQ ring).
+    sqpoll: bool,
 }
 
 impl Reactor {
@@ -207,6 +210,7 @@ impl Reactor {
             next_token: 1,
             core_id,
             iopoll_inflight: 0,
+            sqpoll: config.sqpoll.is_some(),
         })
     }
 
@@ -218,7 +222,8 @@ impl Reactor {
         builder.setup_single_issuer();  // Compatible with both modes.
 
         if let Some(ref sq) = config.sqpoll {
-            // SQPOLL: kernel thread polls the SQ ring. Incompatible with DEFER_TASKRUN.
+            // SQPOLL: kernel thread polls the SQ ring. Incompatible with both
+            // DEFER_TASKRUN and COOP_TASKRUN.
             builder.setup_sqpoll(sq.idle_ms);
             if let Some(cpu) = sq.cpu_affinity {
                 builder.setup_sqpoll_cpu(cpu);
@@ -245,11 +250,10 @@ impl Reactor {
         self.ring.as_raw_fd()
     }
 
-    /// Register file descriptors with the ring. Returns `FixedFd` handles.
+    /// Register file descriptors with the main ring only.
     ///
-    /// Uses `register_files_update` to update individual slots in the
-    /// pre-registered sparse file table, avoiding EBUSY errors that would
-    /// occur from full re-registration while SQEs reference existing fds.
+    /// Use for fds that never touch the IOPOLL ring: network sockets,
+    /// pipes, timers, etc.
     pub fn register_files(&mut self, fds: &[RawFd]) -> io::Result<Vec<FixedFd>> {
         let mut result = Vec::with_capacity(fds.len());
         for &fd in fds {
@@ -260,8 +264,26 @@ impl Reactor {
             self.ring
                 .submitter()
                 .register_files_update(fixed.index(), &[fd])?;
-            // Mirror the registration on the IOPOLL ring so that fixed fds
-            // work on both rings (write_direct/read_direct route to IOPOLL).
+            result.push(fixed);
+        }
+        Ok(result)
+    }
+
+    /// Register file descriptors with both the main ring and the IOPOLL ring.
+    ///
+    /// Use for fds whose I/O routes to the IOPOLL ring: O_DIRECT file fds
+    /// (read/write) and NVMe character devices (URING_CMD).  These fds also
+    /// need the main ring for non-pollable ops (fsync, close, admin cmds).
+    pub fn register_files_all(&mut self, fds: &[RawFd]) -> io::Result<Vec<FixedFd>> {
+        let mut result = Vec::with_capacity(fds.len());
+        for &fd in fds {
+            let fixed = self
+                .fixed_files
+                .insert(fd)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "fixed file table full"))?;
+            self.ring
+                .submitter()
+                .register_files_update(fixed.index(), &[fd])?;
             if let Some(ref iopoll) = self.iopoll_ring {
                 iopoll
                     .submitter()
@@ -482,6 +504,29 @@ impl Reactor {
     /// True if there are in-flight operations on the IOPOLL ring.
     pub fn has_iopoll_inflight(&self) -> bool {
         self.iopoll_inflight > 0
+    }
+
+    /// Whether SQPOLL mode is active (kernel thread polls the SQ ring).
+    pub fn is_sqpoll(&self) -> bool {
+        self.sqpoll
+    }
+
+    /// Non-blocking peek at the CQ ring for available completions.
+    ///
+    /// Syncs the CQ tail from shared memory (an atomic load, no syscall)
+    /// and returns true if any CQEs are waiting. Does not consume them —
+    /// they remain in the ring for the next `poll_completions()` call.
+    ///
+    /// This is the SQPOLL fast-path: the kernel thread writes CQEs directly
+    /// to the shared CQ ring, so we can detect them without `io_uring_enter()`.
+    pub fn has_completions(&mut self) -> bool {
+        // Use ManuallyDrop to avoid the CompletionQueue::Drop impl, which
+        // writes CQ head with Release ordering even when we didn't consume
+        // any entries. In a tight spin loop, that spurious write causes
+        // cache-line bouncing with the kernel SQPOLL thread.
+        let cq = std::mem::ManuallyDrop::new(self.ring.completion());
+        // completion() already reads both head and tail with Acquire ordering.
+        !cq.is_empty()
     }
 
     // ── Completion polling ────────────────────────────────────────────────────

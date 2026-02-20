@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use monterey::{
     FixedFd, LinkedChain, OwnedBuf, Runtime, RuntimeConfig, RingConfig, SqPollConfig,
-    accept_once, close, fsync, open, read, send, shutdown, spawn, tcp_connect, tcp_listen,
+    accept_once, close, fsync, open, pipe, read, send, shutdown, spawn, tcp_connect, tcp_listen,
     oneshot, OpenFlags, Shutdown, CURRENT_REACTOR,
 };
 
@@ -43,6 +43,14 @@ const DISK_READ_ITERS: u64 = 100_000;
 const DISK_WRITE_ITERS: u64 = 100_000;
 const DISK_FSYNC_ITERS: u64 = 1_000;
 const DISK_BUF_SIZE: usize = 4096;
+
+// Task throughput workloads.
+const TASK_SEQUENTIAL_ITERS: u64 = 1_000_000;
+const TASK_BATCH_ITERS: u64 = 1_000_000;
+const TASK_BATCH_SIZE: u64 = 1_000;
+const TASK_IO_ITERS: u64 = 100_000;
+const TASK_IO_BATCH_ITERS: u64 = 100_000;
+const TASK_IO_BATCH_SIZE: u64 = 100;
 
 include!("bench_util.rs");
 
@@ -376,6 +384,139 @@ async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
     )
 }
 
+// ── Task throughput workloads ─────────────────────────────────────────────────
+
+/// Spawn + await one task at a time. Pure executor overhead baseline.
+async fn bench_task_sequential(prefix: &str) -> BenchResult {
+    let warmup = TASK_SEQUENTIAL_ITERS / WARMUP_FRACTION;
+    for _ in 0..warmup {
+        spawn(async {}).await;
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..TASK_SEQUENTIAL_ITERS {
+        spawn(async {}).await;
+    }
+    bench_result(
+        &format!("{prefix}_seq"),
+        "sqpoll_task_spawn",
+        TASK_SEQUENTIAL_ITERS,
+        t0.elapsed(),
+    )
+}
+
+/// Spawn N tasks in a batch, then await all. Scheduler pressure test.
+async fn bench_task_batch(prefix: &str) -> BenchResult {
+    let batches = TASK_BATCH_ITERS / TASK_BATCH_SIZE;
+
+    // Warmup.
+    let handles: Vec<_> = (0..TASK_BATCH_SIZE).map(|_| spawn(async {})).collect();
+    for h in handles { h.await; }
+
+    let t0 = Instant::now();
+    for _ in 0..batches {
+        let handles: Vec<_> = (0..TASK_BATCH_SIZE).map(|_| spawn(async {})).collect();
+        for h in handles { h.await; }
+    }
+    let total = batches * TASK_BATCH_SIZE;
+    bench_result(
+        &format!("{prefix}_batch"),
+        "sqpoll_task_spawn",
+        total,
+        t0.elapsed(),
+    )
+}
+
+/// Each task does a pipe write + read. Measures I/O-per-task throughput where
+/// SQPOLL should help by eliminating io_uring_enter() on each SQE submission.
+async fn bench_task_io(prefix: &str) -> BenchResult {
+    let (pipe_r, pipe_w) = pipe().await.expect("pipe");
+    let warmup = TASK_IO_ITERS / WARMUP_FRACTION;
+
+    for _ in 0..warmup {
+        do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
+        let _ = read(pipe_r, 0, 64).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..TASK_IO_ITERS {
+        do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
+        let _ = read(pipe_r, 0, 64).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    let _ = close(pipe_r).await;
+    let _ = close(pipe_w).await;
+
+    bench_result(
+        &format!("{prefix}_io_pipe"),
+        "sqpoll_task_io",
+        TASK_IO_ITERS,
+        elapsed,
+    )
+}
+
+/// Spawn many concurrent I/O tasks, each doing a pipe write+read.
+/// Tests SQE submission throughput under concurrent task pressure.
+async fn bench_task_io_batch(prefix: &str) -> BenchResult {
+    let (pipe_r, pipe_w) = pipe().await.expect("pipe");
+    let batches = TASK_IO_BATCH_ITERS / TASK_IO_BATCH_SIZE;
+
+    // Warmup: one batch.
+    {
+        let handles: Vec<_> = (0..TASK_IO_BATCH_SIZE).map(|_| {
+            spawn(async move {
+                do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
+            })
+        }).collect();
+        for h in handles { h.await; }
+        // Drain reads.
+        for _ in 0..TASK_IO_BATCH_SIZE {
+            let _ = read(pipe_r, 0, 64).await.unwrap();
+        }
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..batches {
+        let handles: Vec<_> = (0..TASK_IO_BATCH_SIZE).map(|_| {
+            spawn(async move {
+                do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
+            })
+        }).collect();
+        for h in handles { h.await; }
+        // Drain reads.
+        for _ in 0..TASK_IO_BATCH_SIZE {
+            let _ = read(pipe_r, 0, 64).await.unwrap();
+        }
+    }
+    let elapsed = t0.elapsed();
+    let total = batches * TASK_IO_BATCH_SIZE;
+
+    let _ = close(pipe_r).await;
+    let _ = close(pipe_w).await;
+
+    bench_result(
+        &format!("{prefix}_io_batch"),
+        "sqpoll_task_io",
+        total,
+        elapsed,
+    )
+}
+
+/// Buffered write to a pipe fd (no file offset).
+async fn do_buffered_pipe_write(fd: FixedFd, data: &[u8]) -> std::io::Result<()> {
+    let sqe = io_uring::opcode::Write::new(
+        io_uring::types::Fixed(fd.index()),
+        data.as_ptr(),
+        data.len() as u32,
+    )
+    .build();
+    let chain = LinkedChain::new().push(sqe);
+    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
+    future.await.map_err(|e| e.error)?;
+    Ok(())
+}
+
 // ── Orchestration ────────────────────────────────────────────────────────────
 
 /// Run all workloads and return the collected results.
@@ -394,6 +535,12 @@ async fn run_all_workloads(prefix: &str, bench_dir: &Path) -> Vec<BenchResult> {
     results.push(bench_disk_read(prefix, bench_dir).await);
     results.push(bench_disk_write(prefix, bench_dir).await);
     results.push(bench_disk_fsync(prefix, bench_dir).await);
+
+    // Task throughput workloads.
+    results.push(bench_task_sequential(prefix).await);
+    results.push(bench_task_batch(prefix).await);
+    results.push(bench_task_io(prefix).await);
+    results.push(bench_task_io_batch(prefix).await);
 
     results
 }

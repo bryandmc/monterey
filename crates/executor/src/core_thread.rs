@@ -97,6 +97,11 @@ pub fn core_main(
     // Drain any tasks spawned by init_fn.
     executor.drain_spawn_queue();
 
+    // Cache SQPOLL mode flag — constant for this core's lifetime.
+    let is_sqpoll = CURRENT_REACTOR.with(|r| {
+        r.borrow().as_ref().unwrap().is_sqpoll()
+    });
+
     // 8. Event loop.
     loop {
         // a. Poll completions from both rings → wake tasks.
@@ -143,22 +148,58 @@ pub fn core_main(
                 reactor.submit_iopoll().expect("iopoll submit failed");
             }
 
-            (executor.is_idle() && !reactor.has_pending(),
+            // SQPOLL fast-path: the kernel thread may have already processed
+            // our SQEs between submit() and now.  Peek at the CQ ring (one
+            // atomic load) to skip the blocking wait when completions are
+            // already available.
+            let has_cqes = is_sqpoll && reactor.has_completions();
+
+            (executor.is_idle() && !reactor.has_pending() && !has_cqes,
              reactor.has_iopoll_inflight())
         });
 
-        // f. If idle, block until any CQE arrives (timer, I/O, or MSG_RING).
+        // f. If idle, wait for a CQE to arrive (timer, I/O, or MSG_RING).
         if idle {
-            CURRENT_REACTOR.with(|r| {
-                let mut reactor_ref = r.borrow_mut();
-                let reactor = reactor_ref.as_mut().unwrap();
-                if has_iopoll {
-                    // IOPOLL ring needs periodic polling; cap the wait.
-                    let _ = reactor.submit_and_wait_timeout(1, Duration::from_millis(1));
-                } else {
-                    let _ = reactor.submit_and_wait(1);
+            if is_sqpoll {
+                // SQPOLL fast-path: spin-poll the CQ ring briefly.  The kernel
+                // SQPOLL thread writes CQEs to shared memory, so we can detect
+                // completions with an atomic load instead of an io_uring_enter()
+                // syscall.  If nothing arrives within ~256 iterations, fall back
+                // to the blocking syscall to avoid burning CPU on slow I/O.
+                let found = CURRENT_REACTOR.with(|r| {
+                    let mut reactor_ref = r.borrow_mut();
+                    let reactor = reactor_ref.as_mut().unwrap();
+                    for _ in 0..256 {
+                        if reactor.has_completions() {
+                            return true;
+                        }
+                        std::hint::spin_loop();
+                    }
+                    false
+                });
+                if !found {
+                    CURRENT_REACTOR.with(|r| {
+                        let mut reactor_ref = r.borrow_mut();
+                        let reactor = reactor_ref.as_mut().unwrap();
+                        if has_iopoll {
+                            let _ = reactor.submit_and_wait_timeout(1, Duration::from_millis(1));
+                        } else {
+                            let _ = reactor.submit_and_wait(1);
+                        }
+                    });
                 }
-            });
+            } else {
+                CURRENT_REACTOR.with(|r| {
+                    let mut reactor_ref = r.borrow_mut();
+                    let reactor = reactor_ref.as_mut().unwrap();
+                    if has_iopoll {
+                        // IOPOLL ring needs periodic polling; cap the wait.
+                        let _ = reactor.submit_and_wait_timeout(1, Duration::from_millis(1));
+                    } else {
+                        let _ = reactor.submit_and_wait(1);
+                    }
+                });
+            }
         }
 
         if executor.is_shutdown() {

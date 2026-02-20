@@ -93,7 +93,7 @@ pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
         r.borrow_mut()
             .as_mut()
             .expect("fs::open: reactor not initialized")
-            .register_files(&[raw_fd])
+            .register_files_all(&[raw_fd])
     })?[0];
 
     Ok(fixed)
