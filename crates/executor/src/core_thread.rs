@@ -160,46 +160,16 @@ pub fn core_main(
 
         // f. If idle, wait for a CQE to arrive (timer, I/O, or MSG_RING).
         if idle {
-            if is_sqpoll {
-                // SQPOLL fast-path: spin-poll the CQ ring briefly.  The kernel
-                // SQPOLL thread writes CQEs to shared memory, so we can detect
-                // completions with an atomic load instead of an io_uring_enter()
-                // syscall.  If nothing arrives within ~256 iterations, fall back
-                // to the blocking syscall to avoid burning CPU on slow I/O.
-                let found = CURRENT_REACTOR.with(|r| {
-                    let mut reactor_ref = r.borrow_mut();
-                    let reactor = reactor_ref.as_mut().unwrap();
-                    for _ in 0..256 {
-                        if reactor.has_completions() {
-                            return true;
-                        }
-                        std::hint::spin_loop();
-                    }
-                    false
-                });
-                if !found {
-                    CURRENT_REACTOR.with(|r| {
-                        let mut reactor_ref = r.borrow_mut();
-                        let reactor = reactor_ref.as_mut().unwrap();
-                        if has_iopoll {
-                            let _ = reactor.submit_and_wait_timeout(1, Duration::from_millis(1));
-                        } else {
-                            let _ = reactor.submit_and_wait(1);
-                        }
-                    });
+            CURRENT_REACTOR.with(|r| {
+                let mut reactor_ref = r.borrow_mut();
+                let reactor = reactor_ref.as_mut().unwrap();
+                if has_iopoll {
+                    // IOPOLL ring needs periodic polling; cap the wait.
+                    let _ = reactor.submit_and_wait_timeout(1, Duration::from_millis(1));
+                } else {
+                    let _ = reactor.submit_and_wait(1);
                 }
-            } else {
-                CURRENT_REACTOR.with(|r| {
-                    let mut reactor_ref = r.borrow_mut();
-                    let reactor = reactor_ref.as_mut().unwrap();
-                    if has_iopoll {
-                        // IOPOLL ring needs periodic polling; cap the wait.
-                        let _ = reactor.submit_and_wait_timeout(1, Duration::from_millis(1));
-                    } else {
-                        let _ = reactor.submit_and_wait(1);
-                    }
-                });
-            }
+            });
         }
 
         if executor.is_shutdown() {

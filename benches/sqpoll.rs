@@ -44,6 +44,10 @@ const DISK_WRITE_ITERS: u64 = 100_000;
 const DISK_FSYNC_ITERS: u64 = 1_000;
 const DISK_BUF_SIZE: usize = 4096;
 
+// Concurrent disk workloads.
+const DISK_CONC: u64 = 64;
+const DISK_CONC_ITERS_PER_TASK: u64 = 4_000;
+
 // Task throughput workloads.
 const TASK_SEQUENTIAL_ITERS: u64 = 1_000_000;
 const TASK_BATCH_ITERS: u64 = 1_000_000;
@@ -384,6 +388,114 @@ async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
     )
 }
 
+// ── Concurrent disk workloads ─────────────────────────────────────────────────
+
+/// 64 concurrent tasks each doing buffered 4 KiB reads from page cache.
+///
+/// With SQPOLL, the kernel thread picks up SQEs from shared memory as soon as
+/// tasks push them — no io_uring_enter() syscall required.  In default mode,
+/// SQEs are only submitted to the kernel during the explicit submit() call
+/// at the end of each event-loop turn.  The SQPOLL pipeline effect — kernel
+/// processing SQEs concurrently while the user thread runs more tasks — is
+/// what makes SQPOLL faster for concurrent I/O.
+async fn bench_concurrent_read(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let total = DISK_CONC * DISK_CONC_ITERS_PER_TASK;
+    let path = bench_dir.join(format!("{prefix}_conc_read"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open concurrent read file");
+
+    // Pre-fill with enough data so each task reads a distinct 4 KiB block.
+    let file_size = DISK_CONC as usize * DISK_BUF_SIZE;
+    let data = vec![0xABu8; file_size];
+    do_buffered_write(fd, &data).await.expect("pre-fill concurrent read file");
+
+    // Warmup: one batch of concurrent reads.
+    {
+        let handles: Vec<_> = (0..DISK_CONC).map(|i| {
+            let offset = (i as usize * DISK_BUF_SIZE) as u64;
+            spawn(async move {
+                let _ = read(fd, offset, DISK_BUF_SIZE).await.unwrap();
+            })
+        }).collect();
+        for h in handles { h.await; }
+    }
+
+    let t0 = Instant::now();
+    let handles: Vec<_> = (0..DISK_CONC).map(|i| {
+        let offset = (i as usize * DISK_BUF_SIZE) as u64;
+        spawn(async move {
+            for _ in 0..DISK_CONC_ITERS_PER_TASK {
+                let _ = read(fd, offset, DISK_BUF_SIZE).await.unwrap();
+            }
+        })
+    }).collect();
+    for h in handles { h.await; }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_conc_read_4k"),
+        "sqpoll_disk_conc",
+        total,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
+/// 64 concurrent tasks each doing buffered 4 KiB writes.
+async fn bench_concurrent_write(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let total = DISK_CONC * DISK_CONC_ITERS_PER_TASK;
+    let path = bench_dir.join(format!("{prefix}_conc_write"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open concurrent write file");
+
+    // Warmup.
+    {
+        let data = [0xABu8; DISK_BUF_SIZE];
+        let handles: Vec<_> = (0..DISK_CONC).map(|_| {
+            spawn(async move {
+                do_buffered_write(fd, &data).await.unwrap();
+            })
+        }).collect();
+        for h in handles { h.await; }
+    }
+
+    let data = [0xABu8; DISK_BUF_SIZE];
+    let t0 = Instant::now();
+    let handles: Vec<_> = (0..DISK_CONC).map(|_| {
+        spawn(async move {
+            for _ in 0..DISK_CONC_ITERS_PER_TASK {
+                do_buffered_write(fd, &data).await.unwrap();
+            }
+        })
+    }).collect();
+    for h in handles { h.await; }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_conc_write_4k"),
+        "sqpoll_disk_conc",
+        total,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
 // ── Task throughput workloads ─────────────────────────────────────────────────
 
 /// Spawn + await one task at a time. Pure executor overhead baseline.
@@ -531,10 +643,14 @@ async fn run_all_workloads(prefix: &str, bench_dir: &Path) -> Vec<BenchResult> {
         results.push(bench_throughput(prefix, size, iters).await);
     }
 
-    // Disk workloads.
+    // Disk workloads (serial).
     results.push(bench_disk_read(prefix, bench_dir).await);
     results.push(bench_disk_write(prefix, bench_dir).await);
     results.push(bench_disk_fsync(prefix, bench_dir).await);
+
+    // Disk workloads (concurrent).
+    results.push(bench_concurrent_read(prefix, bench_dir).await);
+    results.push(bench_concurrent_write(prefix, bench_dir).await);
 
     // Task throughput workloads.
     results.push(bench_task_sequential(prefix).await);

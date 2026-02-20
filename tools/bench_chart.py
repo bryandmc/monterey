@@ -48,6 +48,7 @@ COLORS = {
     "sqpoll_disk_read":   "#50C878",
     "sqpoll_disk_write":  "#E8963E",
     "sqpoll_disk_fsync":  "#9B59B6",
+    "sqpoll_disk_conc":   "#4A90D9",
     "sqpoll_task_spawn":  "#4A90D9",
     "sqpoll_task_io":     "#50C878",
 }
@@ -109,6 +110,7 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
     if category in ("tcp_send", "recv_buf", "read_buf", "accept", "proxy",
                      "sqpoll_net_echo", "sqpoll_net_send", "sqpoll_net_thru",
                      "sqpoll_disk_read", "sqpoll_disk_write", "sqpoll_disk_fsync",
+                     "sqpoll_disk_conc",
                      "sqpoll_task_spawn", "sqpoll_task_io"):
         max_ns = max(b["ns_per_op"] for b in benchmarks)
 
@@ -136,6 +138,7 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
         "sqpoll_disk_read": "sqpoll_disk_read: default (red) vs SQPOLL (blue) — buffered read 4 KiB",
         "sqpoll_disk_write": "sqpoll_disk_write: default (red) vs SQPOLL (blue) — buffered write 4 KiB",
         "sqpoll_disk_fsync": "sqpoll_disk_fsync: default (red) vs SQPOLL (blue) — write + fsync 4 KiB",
+        "sqpoll_disk_conc": "sqpoll_disk_conc: default (red) vs SQPOLL (blue) — 64 concurrent 4 KiB",
         "sqpoll_task_spawn": "sqpoll_task_spawn: default (red) vs SQPOLL (blue) — spawn throughput",
         "sqpoll_task_io": "sqpoll_task_io: default (red) vs SQPOLL (blue) — I/O task throughput",
     }
