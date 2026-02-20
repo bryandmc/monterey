@@ -546,11 +546,7 @@ impl Reactor {
     {
         let mut total = 0;
 
-        // ── Phase 1: Main ring ──────────────────────────────────────────────
-        self.ring.completion().sync();
-        total += self.collect_and_dispatch_main(&mut wake_fn, &mut msg_fn);
-
-        // ── Phase 2: IOPOLL ring ────────────────────────────────────────────
+        // ── Phase 1: IOPOLL ring (latency-sensitive O_DIRECT / NVMe) ─────
         if self.iopoll_ring.is_some() {
             // Non-blocking poll: ask the kernel to check the block device queue.
             if let Some(ref mut iopoll) = self.iopoll_ring {
@@ -559,6 +555,10 @@ impl Reactor {
             }
             total += self.collect_and_dispatch_iopoll(&mut wake_fn, &mut msg_fn);
         }
+
+        // ── Phase 2: Main ring ──────────────────────────────────────────────
+        self.ring.completion().sync();
+        total += self.collect_and_dispatch_main(&mut wake_fn, &mut msg_fn);
 
         total
     }

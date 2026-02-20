@@ -141,11 +141,11 @@ pub fn core_main(
             let mut reactor_ref = r.borrow_mut();
             let reactor = reactor_ref.as_mut().unwrap();
 
-            if reactor.has_pending() {
-                reactor.submit().expect("submit failed");
-            }
             if reactor.has_pending_iopoll() {
                 reactor.submit_iopoll().expect("iopoll submit failed");
+            }
+            if reactor.has_pending() {
+                reactor.submit().expect("submit failed");
             }
 
             // SQPOLL fast-path: the kernel thread may have already processed
