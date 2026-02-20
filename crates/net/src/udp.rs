@@ -155,8 +155,8 @@ pub async fn send_to(
     // Keep the heap data alive across the await.
     let (result, _) = YieldOnCompletion::new(slot).await;
     drop(sockaddr_box);
-    drop(iov);
-    drop(msg);
+    let _ = iov;
+    let _ = msg;
 
     Ok(check_io_result(result)? as usize)
 }

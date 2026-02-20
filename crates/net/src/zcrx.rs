@@ -266,7 +266,7 @@ impl Drop for ZcRxBuf {
 ///
 /// Cancelled via `IORING_OP_ASYNC_CANCEL` on the main ring when dropped.
 pub struct ZcRxStream {
-    fd: FixedFd,
+    _fd: FixedFd,
     user_data: u64,
     ifq: *const ZcRxIfq,
     slot: Rc<MultiShotSlot>,
@@ -347,7 +347,7 @@ pub fn recv_zc(fd: FixedFd, ifq: &ZcRxIfq) -> ZcRxStream {
     });
 
     ZcRxStream {
-        fd,
+        _fd: fd,
         user_data,
         ifq: ifq as *const ZcRxIfq,
         slot,

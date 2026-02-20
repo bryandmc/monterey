@@ -48,6 +48,13 @@ const DISK_BUF_SIZE: usize = 4096;
 const DISK_CONC: u64 = 64;
 const DISK_CONC_ITERS_PER_TASK: u64 = 4_000;
 
+// Random disk workloads.
+const DISK_RANDOM_FILE_SIZE: usize = 64 * 1024 * 1024; // 64 MiB
+const DISK_RANDOM_READ_ITERS: u64 = 100_000;
+const DISK_RANDOM_WRITE_ITERS: u64 = 100_000;
+const DISK_RANDOM_CONC: u64 = 64;
+const DISK_RANDOM_CONC_ITERS_PER_TASK: u64 = 4_000;
+
 // Task throughput workloads.
 const TASK_SEQUENTIAL_ITERS: u64 = 1_000_000;
 const TASK_BATCH_ITERS: u64 = 1_000_000;
@@ -115,6 +122,23 @@ fn format_size(bytes: usize) -> String {
     }
 }
 
+// ── PRNG helpers ─────────────────────────────────────────────────────────────
+
+fn xorshift64(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn random_offset(state: &mut u64, file_size: usize) -> u64 {
+    let pages = file_size / DISK_BUF_SIZE;
+    let page = (xorshift64(state) as usize) % pages;
+    (page * DISK_BUF_SIZE) as u64
+}
+
 // ── Disk helpers ─────────────────────────────────────────────────────────────
 
 /// Buffered write via raw SQE + LinkedChain (same technique as fs.rs).
@@ -130,6 +154,33 @@ async fn do_buffered_write(fd: FixedFd, data: &[u8]) -> std::io::Result<()> {
     let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
     future.await.map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Buffered write at an explicit offset.
+async fn do_buffered_write_at(fd: FixedFd, data: &[u8], offset: u64) -> std::io::Result<()> {
+    let sqe = io_uring::opcode::Write::new(
+        io_uring::types::Fixed(fd.index()),
+        data.as_ptr(),
+        data.len() as u32,
+    )
+    .offset(offset)
+    .build();
+    let chain = LinkedChain::new().push(sqe);
+    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
+    future.await.map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Pre-fill a file to `size` bytes in 1 MiB chunks.
+async fn prefill_file(fd: FixedFd, size: usize) {
+    const CHUNK: usize = 1024 * 1024;
+    let data = vec![0xABu8; CHUNK];
+    let mut offset = 0u64;
+    while (offset as usize) < size {
+        let len = CHUNK.min(size - offset as usize);
+        do_buffered_write_at(fd, &data[..len], offset).await.expect("prefill");
+        offset += len as u64;
+    }
 }
 
 // ── Network workloads ────────────────────────────────────────────────────────
@@ -721,6 +772,191 @@ async fn bench_concurrent_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     )
 }
 
+// ── Random disk workloads ─────────────────────────────────────────────────────
+
+/// Serial random 4 KiB reads across a 64 MiB file.
+async fn bench_random_read(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let path = bench_dir.join(format!("{prefix}_rand_read"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open random read file");
+
+    prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
+
+    let warmup = DISK_RANDOM_READ_ITERS / WARMUP_FRACTION;
+    let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+    for _ in 0..warmup {
+        let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+        let _ = read(fd, off, DISK_BUF_SIZE).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..DISK_RANDOM_READ_ITERS {
+        let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+        let _ = read(fd, off, DISK_BUF_SIZE).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_rand_read_4k"),
+        "sqpoll_disk_rand",
+        DISK_RANDOM_READ_ITERS,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
+/// Serial random 4 KiB writes across a 64 MiB file.
+async fn bench_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let path = bench_dir.join(format!("{prefix}_rand_write"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open random write file");
+
+    prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
+
+    let data = [0xABu8; DISK_BUF_SIZE];
+    let warmup = DISK_RANDOM_WRITE_ITERS / WARMUP_FRACTION;
+    let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+    for _ in 0..warmup {
+        let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+        do_buffered_write_at(fd, &data, off).await.unwrap();
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..DISK_RANDOM_WRITE_ITERS {
+        let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+        do_buffered_write_at(fd, &data, off).await.unwrap();
+    }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_rand_write_4k"),
+        "sqpoll_disk_rand",
+        DISK_RANDOM_WRITE_ITERS,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
+/// 64 concurrent tasks each doing random 4 KiB reads across a 64 MiB file.
+async fn bench_concurrent_random_read(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let total = DISK_RANDOM_CONC * DISK_RANDOM_CONC_ITERS_PER_TASK;
+    let path = bench_dir.join(format!("{prefix}_conc_rand_read"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open concurrent random read file");
+
+    prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
+
+    // Warmup: one batch.
+    {
+        let handles: Vec<_> = (0..DISK_RANDOM_CONC).map(|i| {
+            spawn(async move {
+                let mut rng = 0xDEAD_0000u64 + i;
+                let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+                let _ = read(fd, off, DISK_BUF_SIZE).await.unwrap();
+            })
+        }).collect();
+        for h in handles { h.await; }
+    }
+
+    let t0 = Instant::now();
+    let handles: Vec<_> = (0..DISK_RANDOM_CONC).map(|i| {
+        spawn(async move {
+            let mut rng = 0xCAFE_0000u64 + i;
+            for _ in 0..DISK_RANDOM_CONC_ITERS_PER_TASK {
+                let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+                let _ = read(fd, off, DISK_BUF_SIZE).await.unwrap();
+            }
+        })
+    }).collect();
+    for h in handles { h.await; }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_conc_rand_read_4k"),
+        "sqpoll_disk_rand_conc",
+        total,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
+/// 64 concurrent tasks each doing random 4 KiB writes across a 64 MiB file.
+async fn bench_concurrent_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
+    let total = DISK_RANDOM_CONC * DISK_RANDOM_CONC_ITERS_PER_TASK;
+    let path = bench_dir.join(format!("{prefix}_conc_rand_write"));
+    let fd = open(&path, OpenFlags {
+        read: true,
+        write: true,
+        create: true,
+        truncate: true,
+        ..Default::default()
+    }).await.expect("open concurrent random write file");
+
+    prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
+
+    let data = [0xABu8; DISK_BUF_SIZE];
+
+    // Warmup.
+    {
+        let handles: Vec<_> = (0..DISK_RANDOM_CONC).map(|i| {
+            spawn(async move {
+                let mut rng = 0xDEAD_0000u64 + i;
+                let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+                do_buffered_write_at(fd, &data, off).await.unwrap();
+            })
+        }).collect();
+        for h in handles { h.await; }
+    }
+
+    let t0 = Instant::now();
+    let handles: Vec<_> = (0..DISK_RANDOM_CONC).map(|i| {
+        spawn(async move {
+            let mut rng = 0xCAFE_0000u64 + i;
+            for _ in 0..DISK_RANDOM_CONC_ITERS_PER_TASK {
+                let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+                do_buffered_write_at(fd, &data, off).await.unwrap();
+            }
+        })
+    }).collect();
+    for h in handles { h.await; }
+    let elapsed = t0.elapsed();
+
+    let _ = close(fd).await;
+    let _ = std::fs::remove_file(&path);
+
+    bench_result_with_throughput(
+        &format!("{prefix}_conc_rand_write_4k"),
+        "sqpoll_disk_rand_conc",
+        total,
+        elapsed,
+        DISK_BUF_SIZE,
+    )
+}
+
 // ── Task throughput workloads ─────────────────────────────────────────────────
 
 /// Spawn + await one task at a time. Pure executor overhead baseline.
@@ -884,6 +1120,14 @@ async fn run_all_workloads(prefix: &str, bench_dir: &Path) -> Vec<BenchResult> {
     // Disk workloads (concurrent).
     results.push(bench_concurrent_read(prefix, bench_dir).await);
     results.push(bench_concurrent_write(prefix, bench_dir).await);
+
+    // Disk workloads (random).
+    results.push(bench_random_read(prefix, bench_dir).await);
+    results.push(bench_random_write(prefix, bench_dir).await);
+
+    // Disk workloads (concurrent random).
+    results.push(bench_concurrent_random_read(prefix, bench_dir).await);
+    results.push(bench_concurrent_random_write(prefix, bench_dir).await);
 
     // Task throughput workloads.
     results.push(bench_task_sequential(prefix).await);

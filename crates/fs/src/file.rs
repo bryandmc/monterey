@@ -106,9 +106,9 @@ pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
 pub async fn read_direct(
     fd: FixedFd,
     offset: u64,
-    mut buf: OwnedBuf,
+    buf: OwnedBuf,
 ) -> io::Result<BufferRef> {
-    let (user_data, slot) = CURRENT_REACTOR.with(|r| {
+    let (_user_data, slot) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("read_direct: reactor not initialized");
 
@@ -147,7 +147,7 @@ pub async fn write_direct(
     offset: u64,
     buf: &OwnedBuf,
 ) -> io::Result<usize> {
-    let (user_data, slot) = CURRENT_REACTOR.with(|r| {
+    let (_user_data, slot) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("write_direct: reactor not initialized");
 
@@ -182,7 +182,7 @@ pub async fn write_direct(
 pub async fn read(fd: FixedFd, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; len];
 
-    let (user_data, slot) = CURRENT_REACTOR.with(|r| {
+    let (_user_data, slot) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("fs::read: reactor not initialized");
 

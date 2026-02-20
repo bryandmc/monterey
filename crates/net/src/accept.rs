@@ -34,7 +34,7 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
     });
 
     AcceptStream {
-        listener,
+        _listener: listener,
         user_data,
         slot,
     }
@@ -140,7 +140,7 @@ fn getpeername(raw_fd: i32) -> io::Result<SocketAddr> {
 ///
 /// Cancelled via `IORING_OP_ASYNC_CANCEL` on drop.
 pub struct AcceptStream {
-    listener: FixedFd,
+    _listener: FixedFd,
     user_data: u64,
     slot: Rc<MultiShotSlot>,
 }

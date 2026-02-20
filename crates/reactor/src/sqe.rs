@@ -97,8 +97,8 @@ pub fn connect(
 /// Helper to build an `IORING_OP_ACCEPT` SQE (multishot).
 pub fn accept_multishot(
     fixed: FixedFd,
-    addr: *mut libc::sockaddr,
-    addrlen: *mut libc::socklen_t,
+    _addr: *mut libc::sockaddr,
+    _addrlen: *mut libc::socklen_t,
 ) -> squeue::Entry {
     opcode::AcceptMulti::new(types::Fixed(fixed.0))
         .build()

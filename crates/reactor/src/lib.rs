@@ -20,17 +20,17 @@ pub use chain::{LinkedChain, ChainFuture, ChainError};
 pub use registered::{FixedFd, FixedFileTable};
 pub use submit::{YieldOnCompletion, check_io_result};
 
-/// Thread-local reference to the current core's reactor.
-/// Set by the core thread before entering the event loop.
-///
-/// Uses `Option` so the thread-local exists but is unset until the core initializes.
 thread_local! {
+    // Thread-local reference to the current core's reactor.
+    // Set by the core thread before entering the event loop.
+    //
+    // Uses `Option` so the thread-local exists but is unset until the core initializes.
     pub static CURRENT_REACTOR: std::cell::RefCell<Option<Reactor>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// Thread-local reference to the ring fd table (for cross-core messaging).
 thread_local! {
+    // Thread-local reference to the ring fd table (for cross-core messaging).
     pub static RING_FD_TABLE: std::cell::RefCell<Option<std::sync::Arc<RingFdTable>>> =
         const { std::cell::RefCell::new(None) };
 }

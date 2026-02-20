@@ -34,9 +34,9 @@ pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
     });
 
     RecvStream {
-        fd,
+        _fd: fd,
         user_data,
-        buf_group,
+        _buf_group: buf_group,
         slot,
     }
 }
@@ -79,9 +79,9 @@ pub async fn recv_once(fd: FixedFd, buf_group: u16) -> io::Result<ProvidedBufRef
 ///
 /// Cancelled via `IORING_OP_ASYNC_CANCEL` on drop.
 pub struct RecvStream {
-    fd: FixedFd,
+    _fd: FixedFd,
     user_data: u64,
-    buf_group: u16,
+    _buf_group: u16,
     slot: Rc<MultiShotSlot>,
 }
 
