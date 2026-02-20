@@ -14,12 +14,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use monterey::{
     FixedFd, LinkedChain, OwnedBuf, Runtime, RuntimeConfig, RingConfig, SqPollConfig,
-    accept_once, close, fsync, open, pipe, read, send, shutdown, spawn, tcp_connect, tcp_listen,
-    oneshot, OpenFlags, Shutdown, CURRENT_REACTOR,
+    accept_once, close, fsync, open, pipe, read, send, shutdown, sleep, spawn, tcp_connect,
+    tcp_listen, oneshot, OpenFlags, Shutdown, CURRENT_REACTOR,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -55,6 +55,17 @@ const TASK_BATCH_SIZE: u64 = 1_000;
 const TASK_IO_ITERS: u64 = 100_000;
 const TASK_IO_BATCH_ITERS: u64 = 100_000;
 const TASK_IO_BATCH_SIZE: u64 = 100;
+
+// Concurrent network workloads.
+const NET_CONC: u64 = 32;
+const NET_CONC_ECHO_ITERS_PER_CONN: u64 = 1_000;
+const NET_CONC_SEND_ITERS_PER_CONN: u64 = 3_000;
+
+// Timer workloads.
+const TIMER_SERIAL_ITERS: u64 = 10_000;
+const TIMER_CONC: u64 = 64;
+const TIMER_CONC_ITERS_PER_TASK: u64 = 500;
+const TIMER_SLEEP_US: u64 = 50;
 
 include!("bench_util.rs");
 
@@ -271,6 +282,220 @@ async fn bench_throughput(prefix: &str, size: usize, iters: u64) -> BenchResult 
         iters,
         elapsed,
         size,
+    )
+}
+
+// ── Concurrent network workloads ─────────────────────────────────────────────
+
+/// 32 concurrent TCP connections, each doing echo ping-pong at MSG_SIZE.
+///
+/// With SQPOLL, the kernel thread picks up SQEs (send/recv) from shared memory
+/// as tasks submit them — no io_uring_enter() syscall required.  This pipeline
+/// effect lets the kernel process one connection's I/O while the user thread
+/// runs tasks for other connections.
+async fn bench_concurrent_echo(prefix: &str) -> BenchResult {
+    let conns = NET_CONC;
+    let iters = NET_CONC_ECHO_ITERS_PER_CONN;
+    let total = conns * iters;
+
+    let mut listeners = Vec::new();
+    let mut clients = Vec::new();
+    let mut servers = Vec::new();
+    for _ in 0..conns {
+        let (l, c, s) = loopback_pair().await;
+        listeners.push(l);
+        clients.push(c);
+        servers.push(s);
+    }
+
+    // Spawn server echo tasks — each reads until EOF.
+    let server_handles: Vec<_> = servers.into_iter().map(|server| {
+        spawn(async move {
+            loop {
+                match read(server, 0, MSG_SIZE).await {
+                    Ok(data) if data.is_empty() => break,
+                    Ok(data) => {
+                        let reply = OwnedBuf::from_slice(&data);
+                        if send(server, &reply).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = close(server).await;
+        })
+    }).collect();
+
+    // Warmup: one echo per connection.
+    for &client in &clients {
+        let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+        send(client, &buf).await.unwrap();
+        let _ = read(client, 0, MSG_SIZE).await.unwrap();
+    }
+
+    // Measured: spawn N tasks, each doing M echo iterations.
+    let t0 = Instant::now();
+    let client_handles: Vec<_> = clients.iter().map(|&client| {
+        spawn(async move {
+            let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+            for _ in 0..iters {
+                send(client, &buf).await.unwrap();
+                let _ = read(client, 0, MSG_SIZE).await.unwrap();
+            }
+        })
+    }).collect();
+    for h in client_handles { h.await; }
+    let elapsed = t0.elapsed();
+
+    // Shutdown.
+    for &client in &clients {
+        let _ = shutdown(client, Shutdown::Write).await;
+    }
+    for h in server_handles { h.await; }
+    for &client in &clients {
+        let _ = close(client).await;
+    }
+    for &listener in &listeners {
+        let _ = close(listener).await;
+    }
+
+    bench_result_with_throughput(
+        &format!("{prefix}_conc_echo_1k"),
+        "sqpoll_net_conc",
+        total,
+        elapsed,
+        MSG_SIZE,
+    )
+}
+
+/// 32 concurrent TCP connections, each doing fire-and-forget sends at MSG_SIZE.
+async fn bench_concurrent_send(prefix: &str) -> BenchResult {
+    let conns = NET_CONC;
+    let iters = NET_CONC_SEND_ITERS_PER_CONN;
+    let total = conns * iters;
+
+    let mut listeners = Vec::new();
+    let mut clients = Vec::new();
+    let mut servers = Vec::new();
+    for _ in 0..conns {
+        let (l, c, s) = loopback_pair().await;
+        listeners.push(l);
+        clients.push(c);
+        servers.push(s);
+    }
+
+    // Spawn drain tasks on server side.
+    let drain_handles: Vec<_> = servers.into_iter().map(|server| {
+        spawn(async move {
+            loop {
+                match read(server, 0, 65536).await {
+                    Ok(data) if data.is_empty() => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = close(server).await;
+        })
+    }).collect();
+
+    // Warmup.
+    for &client in &clients {
+        let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+        send(client, &buf).await.unwrap();
+    }
+
+    // Measured.
+    let t0 = Instant::now();
+    let sender_handles: Vec<_> = clients.iter().map(|&client| {
+        spawn(async move {
+            let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+            for _ in 0..iters {
+                send(client, &buf).await.unwrap();
+            }
+        })
+    }).collect();
+    for h in sender_handles { h.await; }
+    let elapsed = t0.elapsed();
+
+    for &client in &clients {
+        let _ = shutdown(client, Shutdown::Write).await;
+    }
+    for h in drain_handles { h.await; }
+    for &client in &clients {
+        let _ = close(client).await;
+    }
+    for &listener in &listeners {
+        let _ = close(listener).await;
+    }
+
+    bench_result_with_throughput(
+        &format!("{prefix}_conc_send_1k"),
+        "sqpoll_net_conc",
+        total,
+        elapsed,
+        MSG_SIZE,
+    )
+}
+
+// ── Timer workloads ──────────────────────────────────────────────────────────
+
+/// Serial sleep: one task doing repeated short sleeps.
+/// Measures io_uring timeout overhead per operation.
+async fn bench_timer_serial(prefix: &str) -> BenchResult {
+    let dur = Duration::from_micros(TIMER_SLEEP_US);
+    let warmup = TIMER_SERIAL_ITERS / WARMUP_FRACTION;
+
+    for _ in 0..warmup {
+        sleep(dur).await;
+    }
+
+    let t0 = Instant::now();
+    for _ in 0..TIMER_SERIAL_ITERS {
+        sleep(dur).await;
+    }
+
+    bench_result(
+        &format!("{prefix}_timer"),
+        "sqpoll_timer",
+        TIMER_SERIAL_ITERS,
+        t0.elapsed(),
+    )
+}
+
+/// 64 concurrent tasks, each doing repeated short sleeps.
+/// Tests timer submission throughput under concurrency — SQPOLL can submit
+/// timeout SQEs without io_uring_enter() while the user thread runs other tasks.
+async fn bench_concurrent_timer(prefix: &str) -> BenchResult {
+    let total = TIMER_CONC * TIMER_CONC_ITERS_PER_TASK;
+    let dur = Duration::from_micros(TIMER_SLEEP_US);
+
+    // Warmup: one batch.
+    {
+        let handles: Vec<_> = (0..TIMER_CONC).map(|_| {
+            spawn(async move {
+                sleep(dur).await;
+            })
+        }).collect();
+        for h in handles { h.await; }
+    }
+
+    let t0 = Instant::now();
+    let handles: Vec<_> = (0..TIMER_CONC).map(|_| {
+        spawn(async move {
+            for _ in 0..TIMER_CONC_ITERS_PER_TASK {
+                sleep(dur).await;
+            }
+        })
+    }).collect();
+    for h in handles { h.await; }
+    let elapsed = t0.elapsed();
+
+    bench_result(
+        &format!("{prefix}_timer_conc"),
+        "sqpoll_timer_conc",
+        total,
+        elapsed,
     )
 }
 
@@ -642,6 +867,14 @@ async fn run_all_workloads(prefix: &str, bench_dir: &Path) -> Vec<BenchResult> {
     for &(size, iters) in NET_THROUGHPUT_SIZES {
         results.push(bench_throughput(prefix, size, iters).await);
     }
+
+    // Network workloads (concurrent).
+    results.push(bench_concurrent_echo(prefix).await);
+    results.push(bench_concurrent_send(prefix).await);
+
+    // Timer workloads.
+    results.push(bench_timer_serial(prefix).await);
+    results.push(bench_concurrent_timer(prefix).await);
 
     // Disk workloads (serial).
     results.push(bench_disk_read(prefix, bench_dir).await);

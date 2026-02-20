@@ -51,6 +51,9 @@ COLORS = {
     "sqpoll_disk_conc":   "#4A90D9",
     "sqpoll_task_spawn":  "#4A90D9",
     "sqpoll_task_io":     "#50C878",
+    "sqpoll_net_conc":    "#E8963E",
+    "sqpoll_timer":       "#9B59B6",
+    "sqpoll_timer_conc":  "#50C878",
 }
 
 DEFAULT_COLOR = "#888888"
@@ -111,7 +114,8 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
                      "sqpoll_net_echo", "sqpoll_net_send", "sqpoll_net_thru",
                      "sqpoll_disk_read", "sqpoll_disk_write", "sqpoll_disk_fsync",
                      "sqpoll_disk_conc",
-                     "sqpoll_task_spawn", "sqpoll_task_io"):
+                     "sqpoll_task_spawn", "sqpoll_task_io",
+                     "sqpoll_net_conc", "sqpoll_timer", "sqpoll_timer_conc"):
         max_ns = max(b["ns_per_op"] for b in benchmarks)
 
     total_height = top_margin + len(benchmarks) * (bar_height + padding) + padding
@@ -141,6 +145,9 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
         "sqpoll_disk_conc": "sqpoll_disk_conc: default (red) vs SQPOLL (blue) — 64 concurrent 4 KiB",
         "sqpoll_task_spawn": "sqpoll_task_spawn: default (red) vs SQPOLL (blue) — spawn throughput",
         "sqpoll_task_io": "sqpoll_task_io: default (red) vs SQPOLL (blue) — I/O task throughput",
+        "sqpoll_net_conc": "sqpoll_net_conc: default (red) vs SQPOLL (blue) — 32 concurrent TCP connections",
+        "sqpoll_timer": "sqpoll_timer: default (red) vs SQPOLL (blue) — serial sleep(50µs)",
+        "sqpoll_timer_conc": "sqpoll_timer_conc: default (red) vs SQPOLL (blue) — 64 concurrent sleep(50µs)",
     }
     title = TITLES.get(category, category)
     lines.append(
