@@ -318,6 +318,15 @@ impl Reactor {
         Ok(())
     }
 
+    /// Unregister fixed buffers from both rings.
+    pub fn unregister_buffers(&self) -> io::Result<()> {
+        self.ring.submitter().unregister_buffers()?;
+        if let Some(ref iopoll) = self.iopoll_ring {
+            iopoll.submitter().unregister_buffers()?;
+        }
+        Ok(())
+    }
+
     // ── Provided buffer ring registration ─────────────────────────────────────
 
     /// Register a provided buffer ring with the main ring.

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use monterey::{
     Runtime, RuntimeConfig,
-    NvmeDevice, NvmeError,
+    NvmeDevice, NvmeError, nvme_read,
 };
 
 fn main() {
@@ -76,7 +76,7 @@ async fn bench_sequential_read(dev: &NvmeDevice, blocks_per_io: u16, iterations:
 
     for lba in 0..iterations {
         let t0 = Instant::now();
-        match dev.read(lba, blocks_per_io).await {
+        match nvme_read(&dev, lba, blocks_per_io).await {
             Ok(_) => latencies_us.push(t0.elapsed().as_micros() as u64),
             Err(NvmeError::LbaOutOfRange { .. }) => break,
             Err(e) => eprintln!("  Read error: {e:?}"),
@@ -101,7 +101,7 @@ async fn bench_sequential_read(dev: &NvmeDevice, blocks_per_io: u16, iterations:
 /// Measure throughput at a given queue depth using pipelined I/O.
 ///
 /// Submits `qd` concurrent reads and tracks completions.
-async fn bench_queue_depth(dev: &NvmeDevice, qd: usize, blocks: u16, total_ios: u64) {
+async fn bench_queue_depth(_dev: &NvmeDevice, qd: usize, blocks: u16, total_ios: u64) {
     use monterey::spawn;
 
     let t0 = Instant::now();

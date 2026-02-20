@@ -206,13 +206,15 @@ pub fn core_main(
     let buf_pool_tl = monterey_buffers::CURRENT_BUF_POOL.with(|p| p.borrow_mut().take());
     let mut reactor = CURRENT_REACTOR.with(|r| r.borrow_mut().take());
 
-    // 3. Unregister provided buffer ring while the reactor is still alive.
-    if let (Some(ref ring), Some(ref mut r)) = (&provided_ring, &mut reactor) {
-        let _ = r.unregister_buf_ring(ring.group_id());
+    // 3. Unregister buffers while the reactor is still alive.
+    if let Some(ref mut r) = reactor {
+        let _ = r.unregister_buffers();
+        if let Some(ref ring) = provided_ring {
+            let _ = r.unregister_buf_ring(ring.group_id());
+        }
     }
 
-    // 4. Drop reactor — closes ring fd, kernel releases fixed buffer
-    //    registrations and any remaining provided buffer ring state.
+    // 4. Drop reactor — closes ring fd.
     drop(reactor);
 
     // 5. Now safe to free buffer memory.
