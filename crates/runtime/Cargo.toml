@@ -21,6 +21,10 @@ monterey-sync.workspace = true
 monterey-fs.workspace = true
 monterey-timer.workspace = true
 
+[dev-dependencies]
+flume = { version = "0.11", features = ["async"] }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
 [[example]]
 name = "hello_nvme"
 path = "../../examples/hello_nvme.rs"
@@ -40,6 +44,10 @@ path = "../../examples/priority_tasks.rs"
 [[example]]
 name = "multi_core_nvme"
 path = "../../examples/multi_core_nvme.rs"
+
+[[example]]
+name = "cross_core_channels"
+path = "../../examples/cross_core_channels.rs"
 
 [[bench]]
 name = "nvme_iops"

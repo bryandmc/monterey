@@ -128,15 +128,7 @@ where
                 .expect("spawn_on: reactor not initialized");
 
             // MsgType::SpawnRemote = 2
-            let sqe = io_uring::opcode::MsgRingData::new(
-                io_uring::types::Fd(target_fd),
-                2_i32,
-                payload as u64,
-                None,
-            )
-            .build();
-
-            reactor.push_sqe(sqe);
+            reactor.send_msg(target_fd, 2, payload as u64);
         });
     });
 
