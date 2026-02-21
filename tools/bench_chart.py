@@ -93,12 +93,10 @@ def _bar_color(category: str, name: str) -> str:
     return COLORS.get(category, DEFAULT_COLOR)
 
 
-def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
-                   global_max_ns: float | None = None) -> str:
+def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> str:
     """Generate an SVG horizontal bar chart for a single category.
 
-    If global_max_ns is provided, all charts share the same x-axis scale
-    so bars are directly comparable across categories.
+    Each chart uses its own scale so bars are readable within that category.
     """
     bar_height = 36
     label_width = 200
@@ -107,19 +105,9 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600,
     padding = 8
     top_margin = 40
 
-    max_ns = global_max_ns if global_max_ns else max(b["ns_per_op"] for b in benchmarks)
+    max_ns = max(b["ns_per_op"] for b in benchmarks)
     if max_ns == 0:
         max_ns = 1
-
-    # Comparison charts use a local scale so the differences are readable.
-    if category in ("tcp_send", "recv_buf", "read_buf", "accept", "proxy",
-                     "sqpoll_net_echo", "sqpoll_net_send", "sqpoll_net_thru",
-                     "sqpoll_disk_read", "sqpoll_disk_write", "sqpoll_disk_fsync",
-                     "sqpoll_disk_conc",
-                     "sqpoll_disk_rand", "sqpoll_disk_rand_conc",
-                     "sqpoll_task_spawn", "sqpoll_task_io",
-                     "sqpoll_net_conc", "sqpoll_timer", "sqpoll_timer_conc"):
-        max_ns = max(b["ns_per_op"] for b in benchmarks)
 
     total_height = top_margin + len(benchmarks) * (bar_height + padding) + padding
     lines = []
@@ -213,12 +201,9 @@ def generate_html(benchmarks: list[dict], timestamp: str = "unknown") -> str:
         cat = b["category"]
         categories.setdefault(cat, []).append(b)
 
-    # Use a single scale across all charts so bars are directly comparable.
-    global_max_ns = max(b["ns_per_op"] for b in benchmarks) if benchmarks else 1
-
     charts_html = []
     for cat, benches in categories.items():
-        svg = make_bar_chart(cat, benches, global_max_ns=global_max_ns)
+        svg = make_bar_chart(cat, benches)
         charts_html.append(f'<div class="chart">{svg}</div>')
 
     # Summary table.
