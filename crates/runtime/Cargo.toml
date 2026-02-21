@@ -96,6 +96,11 @@ name = "sqpoll"
 path = "../../benches/sqpoll.rs"
 harness = false
 
+[[bench]]
+name = "nvme_latency"
+path = "../../benches/nvme_latency.rs"
+harness = false
+
 [[bin]]
 name = "nvme_bench"
 path = "../../tools/nvme_bench.rs"
