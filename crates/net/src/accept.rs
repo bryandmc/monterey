@@ -1,5 +1,7 @@
 //! Multishot accept stream.
 
+use std::cell::Cell;
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -10,6 +12,65 @@ use monterey_reactor::{FixedFd, MultiShotSlot, CURRENT_REACTOR};
 use monterey_reactor::submit::check_io_result;
 
 use crate::msg_pool::MSG_POOL;
+
+/// A lazily-resolved peer socket address.
+///
+/// For single-shot accept ([`accept_once`]), the address is available
+/// immediately — the kernel fills it via the Accept SQE at zero extra cost.
+/// For multishot accept ([`AcceptStream`]), the address is resolved on demand
+/// via `getpeername(2)`, saving a syscall per connection when the caller
+/// doesn't need the peer address.
+pub struct LazySocketAddr {
+    addr: Cell<Option<SocketAddr>>,
+    raw_fd: i32,
+}
+
+impl LazySocketAddr {
+    /// Create a pre-resolved address (kernel provided it for free).
+    fn resolved(addr: SocketAddr, raw_fd: i32) -> Self {
+        Self { addr: Cell::new(Some(addr)), raw_fd }
+    }
+
+    /// Create a deferred address (will call `getpeername` on first access).
+    fn deferred(raw_fd: i32) -> Self {
+        Self { addr: Cell::new(None), raw_fd }
+    }
+
+    /// Resolve the peer address, calling `getpeername(2)` if not already known.
+    ///
+    /// The result is cached — subsequent calls return the cached value.
+    pub fn resolve(&self) -> io::Result<SocketAddr> {
+        if let Some(addr) = self.addr.get() {
+            return Ok(addr);
+        }
+        let addr = getpeername(self.raw_fd)?;
+        self.addr.set(Some(addr));
+        Ok(addr)
+    }
+
+    /// Returns the address if already resolved, without making a syscall.
+    pub fn get(&self) -> Option<SocketAddr> {
+        self.addr.get()
+    }
+}
+
+impl fmt::Display for LazySocketAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.addr.get() {
+            Some(addr) => write!(f, "{addr}"),
+            None => write!(f, "<unresolved>"),
+        }
+    }
+}
+
+impl fmt::Debug for LazySocketAddr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.addr.get() {
+            Some(addr) => write!(f, "LazySocketAddr({addr})"),
+            None => write!(f, "LazySocketAddr(<unresolved>, fd={})", self.raw_fd),
+        }
+    }
+}
 
 /// Start a multishot accept on a listening socket.
 ///
@@ -46,7 +107,7 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
 ///
 /// Uses a pre-allocated `MsgPool` entry for the `sockaddr_storage` so
 /// the kernel can write the peer address with zero heap allocation.
-pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, SocketAddr)> {
+pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAddr)> {
     let (msg_idx, addr_ptr, len_ptr) =
         MSG_POOL.with(|p| p.borrow_mut().alloc_accept());
 
@@ -79,13 +140,14 @@ pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, SocketAddr)>
             .register_files(&[raw_fd])
     })?[0];
 
+    // The kernel filled the sockaddr via the Accept SQE — zero extra cost.
     let peer_sockaddr = MSG_POOL.with(|p| {
         let pool = p.borrow();
         parse_sockaddr(pool.addr(msg_idx), pool.addrlen(msg_idx))
     })?;
 
     MSG_POOL.with(|p| p.borrow_mut().release(msg_idx));
-    Ok((fixed, peer_sockaddr))
+    Ok((fixed, LazySocketAddr::resolved(peer_sockaddr, raw_fd)))
 }
 
 /// Parse a `sockaddr_storage` into a `SocketAddr`.
@@ -148,10 +210,14 @@ pub struct AcceptStream {
 
 impl AcceptStream {
     /// Poll for the next accepted connection.
+    ///
+    /// Returns a [`LazySocketAddr`] that defers the `getpeername(2)` syscall
+    /// until [`LazySocketAddr::resolve`] is called. If the caller never needs
+    /// the peer address, no syscall is made.
     pub fn poll_next(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<io::Result<(FixedFd, SocketAddr)>>> {
+    ) -> Poll<Option<io::Result<(FixedFd, LazySocketAddr)>>> {
         match self.slot.poll_next(cx) {
             Poll::Ready(Some(raw)) => {
                 if raw.result < 0 {
@@ -173,15 +239,9 @@ impl AcceptStream {
                     Err(e) => return Poll::Ready(Some(Err(e))),
                 };
 
-                // AcceptMulti CQEs don't carry the peer address, so we
-                // retrieve it via getpeername(2) (synchronous, no io_uring
-                // opcode exists for this).
-                let peer = match getpeername(raw_fd) {
-                    Ok(addr) => addr,
-                    Err(e) => return Poll::Ready(Some(Err(e))),
-                };
-
-                Poll::Ready(Some(Ok((fixed, peer))))
+                // AcceptMulti CQEs don't carry the peer address.
+                // Defer getpeername(2) until the caller actually needs it.
+                Poll::Ready(Some(Ok((fixed, LazySocketAddr::deferred(raw_fd)))))
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,

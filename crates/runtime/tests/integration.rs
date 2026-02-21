@@ -520,7 +520,7 @@ fn tcp_connect_send_recv() {
 
         // Accept one connection and read the data.
         let (conn, peer) = accept_once(listener).await.expect("accept_once failed");
-        assert_eq!(peer.ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert_eq!(peer.resolve().unwrap().ip(), std::net::Ipv4Addr::LOCALHOST);
 
         let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
         let data = read(conn, 0, buf).await.expect("read from conn failed");

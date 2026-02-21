@@ -80,7 +80,7 @@ pub use monterey_nvme::{
 pub use monterey_net::{
     tcp_listen, tcp_connect,
     udp_bind, udp_connect, send_to, recv_from,
-    accept, accept_once, AcceptStream,
+    accept, accept_once, AcceptStream, LazySocketAddr,
     recv, recv_once, RecvStream,
     send, send_zc, send_zc_report, ZcSendResult,
     shutdown, close, Shutdown,

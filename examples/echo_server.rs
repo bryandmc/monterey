@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use monterey::{
     Runtime, RuntimeConfig,
-    FixedFd,
+    FixedFd, LazySocketAddr,
     tcp_listen, accept_once,
     recv, send, close,
     OwnedBuf,
@@ -73,7 +73,7 @@ async fn run_server(addr: SocketAddr) {
 }
 
 /// Per-connection echo loop.
-async fn echo_connection(fd: FixedFd, peer: SocketAddr, buf_group: u16) {
+async fn echo_connection(fd: FixedFd, peer: LazySocketAddr, buf_group: u16) {
     println!("Connection from {peer}");
     let mut stream = recv(fd, buf_group);
 
