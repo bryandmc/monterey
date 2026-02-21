@@ -65,13 +65,11 @@ pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
     let raw_flags = flags.to_libc_flags();
 
     // Open via io_uring IORING_OP_OPENAT.
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("fs::open: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::OpenAt::new(
             io_uring::types::Fd(libc::AT_FDCWD),
@@ -83,10 +81,10 @@ pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _flags) = YieldOnCompletion::new(slot).await;
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     let raw_fd = check_io_result(result)?;
 
     let fixed = CURRENT_REACTOR.with(|r| {
@@ -108,13 +106,11 @@ pub async fn read_direct(
     offset: u64,
     buf: OwnedBuf,
 ) -> io::Result<BufferRef> {
-    let (_user_data, slot) = CURRENT_REACTOR.with(|r| {
+    let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("read_direct: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::ReadFixed::new(
             io_uring::types::Fixed(fd.index()),
@@ -133,10 +129,10 @@ pub async fn read_direct(
             reactor.push_sqe(sqe);
         }
 
-        (ud, slot)
+        (ud, slot_id)
     });
 
-    let (result, _flags) = YieldOnCompletion::new(slot).await;
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     let bytes_read = check_io_result(result)? as usize;
     Ok(buf.into_ref(bytes_read))
 }
@@ -147,13 +143,11 @@ pub async fn write_direct(
     offset: u64,
     buf: &OwnedBuf,
 ) -> io::Result<usize> {
-    let (_user_data, slot) = CURRENT_REACTOR.with(|r| {
+    let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("write_direct: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::WriteFixed::new(
             io_uring::types::Fixed(fd.index()),
@@ -171,56 +165,63 @@ pub async fn write_direct(
             reactor.push_sqe(sqe);
         }
 
-        (ud, slot)
+        (ud, slot_id)
     });
 
-    let (result, _flags) = YieldOnCompletion::new(slot).await;
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     Ok(check_io_result(result)? as usize)
 }
 
-/// Buffered read (uses the provided buffer ring on the main ring).
-pub async fn read(fd: FixedFd, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; len];
-
-    let (_user_data, slot) = CURRENT_REACTOR.with(|r| {
+/// Buffered read using a pre-registered buffer (zero heap allocation).
+///
+/// Reads up to `buf.capacity()` bytes from the file at the given offset
+/// into the provided `OwnedBuf`. Uses `IORING_OP_READ_FIXED` with the
+/// kernel-registered buffer for optimal throughput. The buffer is
+/// submitted on the main ring (suitable for page-cache-backed reads).
+///
+/// Returns a `BufferRef` with the valid bytes read.
+pub async fn read(
+    fd: FixedFd,
+    offset: u64,
+    buf: OwnedBuf,
+) -> io::Result<BufferRef> {
+    let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("fs::read: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::Read::new(
+        let sqe = io_uring::opcode::ReadFixed::new(
             io_uring::types::Fixed(fd.index()),
-            buf.as_mut_ptr(),
-            len as u32,
+            buf.as_ptr(),
+            buf.capacity() as u32,
+            buf.index(),
         )
         .offset(offset)
         .build()
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        (ud, slot)
+        (ud, slot_id)
     });
 
-    let (result, _flags) = YieldOnCompletion::new(slot).await;
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     let bytes_read = check_io_result(result)? as usize;
-    buf.truncate(bytes_read);
-    Ok(buf)
+    Ok(buf.into_ref(bytes_read))
 }
 
 /// fsync via io_uring.
 pub async fn fsync(fd: FixedFd) -> io::Result<()> {
-    let slot = submit_fsync(fd, false)?;
-    let (result, _flags) = YieldOnCompletion::new(slot).await;
+    let slot_id = submit_fsync(fd, false)?;
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(())
 }
 
 /// fdatasync via io_uring.
 pub async fn fdatasync(fd: FixedFd) -> io::Result<()> {
-    let slot = submit_fsync(fd, true)?;
-    let (result, _flags) = YieldOnCompletion::new(slot).await;
+    let slot_id = submit_fsync(fd, true)?;
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(())
 }
@@ -228,14 +229,12 @@ pub async fn fdatasync(fd: FixedFd) -> io::Result<()> {
 fn submit_fsync(
     fd: FixedFd,
     datasync: bool,
-) -> io::Result<std::rc::Rc<monterey_reactor::CompletionSlot>> {
+) -> io::Result<monterey_reactor::SlotId> {
     CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("fsync: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let flags = if datasync {
             io_uring::types::FsyncFlags::DATASYNC
@@ -249,7 +248,7 @@ fn submit_fsync(
             .user_data(ud);
 
         reactor.push_sqe(sqe);
-        Ok(slot)
+        Ok(slot_id)
     })
 }
 

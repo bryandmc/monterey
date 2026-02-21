@@ -102,6 +102,9 @@ pub fn core_main(
         r.borrow().as_ref().unwrap().is_sqpoll()
     });
 
+    // Pre-allocate scratch buffer for MSG_RING events — reused each turn.
+    let mut msg_events: Vec<(i32, u64)> = Vec::new();
+
     // 8. Event loop.
     loop {
         // a. Poll completions from both rings → wake tasks.
@@ -112,19 +115,15 @@ pub fn core_main(
             let mut reactor_ref = r.borrow_mut();
             let reactor = reactor_ref.as_mut().unwrap();
 
-            let mut msg_events: Vec<(i32, u64)> = Vec::new();
             let _ = reactor.poll_completions(
-                |task_id| {
-                    executor.wake(crate::task::TaskId(task_id));
-                },
                 |result, payload| {
                     msg_events.push((result, payload));
                 },
             );
-            for (result, payload) in msg_events.drain(..) {
-                executor.handle_msg_ring_cqe(result, payload);
-            }
         });
+        for (result, payload) in msg_events.drain(..) {
+            executor.handle_msg_ring_cqe(result, payload);
+        }
 
         // b. Drain spawn queue (picks up tasks spawned between turns).
         executor.drain_spawn_queue();
@@ -158,7 +157,13 @@ pub fn core_main(
              reactor.has_iopoll_inflight())
         });
 
-        // f. If idle, wait for a CQE to arrive (timer, I/O, or MSG_RING).
+        // f. Check shutdown before blocking — the shutdown MSG_RING CQE
+        //    was already consumed above, so no further CQEs will arrive.
+        if executor.is_shutdown() {
+            break;
+        }
+
+        // g. If idle, wait for a CQE to arrive (timer, I/O, or MSG_RING).
         if idle {
             CURRENT_REACTOR.with(|r| {
                 let mut reactor_ref = r.borrow_mut();
@@ -170,10 +175,6 @@ pub fn core_main(
                     let _ = reactor.submit_and_wait(1);
                 }
             });
-        }
-
-        if executor.is_shutdown() {
-            break;
         }
     }
 

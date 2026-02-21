@@ -8,7 +8,7 @@ use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use monterey_reactor::{CURRENT_REACTOR, CompletionSlot, OpType};
+use monterey_reactor::{CURRENT_REACTOR, OpType};
 use monterey_reactor::submit::YieldOnCompletion;
 
 /// Kernel futex-backed async mutex.
@@ -97,13 +97,11 @@ impl<T> FutexMutex<T> {
 /// wakes the SQE (via FUTEX_WAKE) when the futex word changes from `expected`.
 /// A spurious wake-up (result = -EAGAIN) is normal — callers must re-check.
 async fn futex_wait_io_uring(addr: *const u32, expected: u32) {
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("futex_wait: not on a monterey core");
 
-        let ud = reactor.next_user_data(OpType::FutexWait);
-        let slot = CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(OpType::FutexWait);
 
         let sqe = io_uring::opcode::FutexWait::new(
             addr,
@@ -115,11 +113,11 @@ async fn futex_wait_io_uring(addr: *const u32, expected: u32) {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
     // Suspend until the kernel completes the FUTEX_WAIT.
-    YieldOnCompletion::new(slot).await;
+    YieldOnCompletion::new(slot_id).await;
 }
 
 /// RAII guard for `FutexMutex`.

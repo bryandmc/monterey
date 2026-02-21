@@ -20,13 +20,11 @@ const IORING_SEND_ZC_REPORT_USAGE: u16 = 1;
 
 /// Send data from a fixed buffer.
 pub async fn send(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("send: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Send::new(
             io_uring::types::Fixed(fd.index()),
@@ -37,10 +35,10 @@ pub async fn send(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _flags) = YieldOnCompletion::new(slot).await;
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     Ok(check_io_result(result)? as usize)
 }
 
@@ -57,7 +55,7 @@ pub async fn send_zc(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("send_zc: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
+        let ud = reactor.next_multi_user_data(monterey_reactor::OpType::Io);
         let slot = monterey_reactor::MultiShotSlot::new();
         reactor.multishot_insert(ud, slot.clone());
 
@@ -111,7 +109,7 @@ pub async fn send_zc_report(fd: FixedFd, data: &OwnedBuf) -> io::Result<ZcSendRe
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("send_zc_report: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
+        let ud = reactor.next_multi_user_data(monterey_reactor::OpType::Io);
         let slot = monterey_reactor::MultiShotSlot::new();
         reactor.multishot_insert(ud, slot.clone());
 

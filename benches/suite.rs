@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use monterey::{
     LinkedChain, OpenFlags, Runtime, RuntimeConfig, CURRENT_REACTOR,
-    bounded, oneshot, open, read, sleep, spawn, unbounded, unlink,
+    acquire_buf, bounded, current_buf_pool, oneshot, open, read, sleep, spawn, unbounded, unlink,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -39,20 +39,29 @@ async fn run_suite() {
     let mut results = Vec::new();
 
     // Executor benchmarks.
+    eprintln!("[suite] spawn_sequential...");
     results.push(bench_spawn_sequential().await);
+    eprintln!("[suite] spawn_batch...");
     results.push(bench_spawn_batch().await);
+    eprintln!("[suite] yield_once...");
     results.push(bench_yield_once().await);
 
     // Channel benchmarks.
+    eprintln!("[suite] bounded_channel_64...");
     results.push(bench_bounded_channel_64().await);
+    eprintln!("[suite] unbounded_channel...");
     results.push(bench_unbounded_channel().await);
+    eprintln!("[suite] oneshot_channel...");
     results.push(bench_oneshot_channel().await);
 
     // Timer benchmark.
+    eprintln!("[suite] timer_sleep_100us...");
     results.push(bench_timer_sleep_100us().await);
 
     // I/O benchmarks.
+    eprintln!("[suite] nop_sqe...");
     results.push(bench_nop_sqe().await);
+    eprintln!("[suite] file_roundtrip...");
     results.push(bench_file_roundtrip().await);
 
     print_table("monterey benchmark suite", &results);
@@ -227,7 +236,7 @@ async fn bench_nop_sqe() -> BenchResult {
     const ITERS: u64 = 100_000;
 
     // Warmup.
-    for _ in 0..1_000 {
+    for _ in 0..1_000u64 {
         let chain = LinkedChain::new().push(io_uring::opcode::Nop::new().build());
         let future = CURRENT_REACTOR.with(|r| {
             chain.submit(r.borrow_mut().as_mut().unwrap())
@@ -281,13 +290,15 @@ async fn bench_file_roundtrip() -> BenchResult {
     // Warmup.
     for _ in 0..100 {
         do_write(&write_data).await.expect("warmup write");
-        let _ = read(fd, 0, 4096).await.expect("warmup read");
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(fd, 0, buf).await.expect("warmup read");
     }
 
     let t0 = Instant::now();
     for _ in 0..ITERS {
         do_write(&write_data).await.expect("write");
-        let _ = read(fd, 0, 4096).await.expect("read");
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(fd, 0, buf).await.expect("read");
     }
     let elapsed = t0.elapsed();
 

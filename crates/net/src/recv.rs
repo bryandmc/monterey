@@ -18,7 +18,7 @@ pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("recv: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
+        let ud = reactor.next_multi_user_data(monterey_reactor::OpType::Io);
         let slot = MultiShotSlot::new();
         reactor.multishot_insert(ud, slot.clone());
 
@@ -43,13 +43,11 @@ pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
 
 /// Receive exactly one message (not multishot).
 pub async fn recv_once(fd: FixedFd, buf_group: u16) -> io::Result<ProvidedBufRef> {
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("recv_once: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Recv::new(
             io_uring::types::Fixed(fd.index()),
@@ -62,10 +60,10 @@ pub async fn recv_once(fd: FixedFd, buf_group: u16) -> io::Result<ProvidedBufRef
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, flags) = YieldOnCompletion::new(slot).await;
+    let (result, flags) = YieldOnCompletion::new(slot_id).await;
     let len = check_io_result(result)? as usize;
 
     // Extract the buffer ID from the CQE flags.

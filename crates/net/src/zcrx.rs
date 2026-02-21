@@ -330,7 +330,7 @@ pub fn recv_zc(fd: FixedFd, ifq: &ZcRxIfq) -> ZcRxStream {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("recv_zc: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
+        let ud = reactor.next_multi_user_data(monterey_reactor::OpType::Io);
         let slot = MultiShotSlot::new();
         reactor.multishot_insert(ud, slot.clone());
 

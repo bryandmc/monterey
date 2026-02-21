@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use monterey::{
     BufferConfig, LinkedChain, OwnedBuf, RingConfig, Runtime, RuntimeConfig, CURRENT_REACTOR,
-    acquire_buf, current_buf_pool, fdatasync, fsync, open, pipe, read, read_direct, splice, spawn,
-    statx, unlink, write_direct, OpenFlags, SpliceFlags, StatxMask,
+    acquire_buf, close, current_buf_pool, fdatasync, fsync, open, pipe, read, read_direct, splice,
+    spawn, statx, unlink, write_direct, OpenFlags, SpliceFlags, StatxMask,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -56,7 +56,7 @@ fn main() {
 // ── Setup & orchestration ────────────────────────────────────────────────────
 
 async fn run_fs_bench() {
-    let target = workspace_target_dir();
+    let _target = workspace_target_dir();
     let workspace_root = workspace_root_dir();
     let bench_dir = workspace_root.join("test").join("bench-tmp");
     std::fs::create_dir_all(&bench_dir).expect("create test/bench-tmp dir");
@@ -185,6 +185,16 @@ async fn run_fs_bench() {
     results.push(bench_splice_to_pipe(splice_src_fd, pipe_r, pipe_w).await);
     results.push(bench_splice_from_pipe(splice_src_fd, pipe_r, pipe_w, splice_dst_fd).await);
 
+    // ── Cleanup fds ─────────────────────────────────────────────────────
+    let _ = close(buffered_fd).await;
+    if let Some(dfd) = direct_fd {
+        let _ = close(dfd).await;
+    }
+    let _ = close(splice_src_fd).await;
+    let _ = close(splice_dst_fd).await;
+    let _ = close(pipe_r).await;
+    let _ = close(pipe_w).await;
+
     // ── Output ───────────────────────────────────────────────────────────
     print_table("monterey filesystem benchmark suite", &results);
     write_json("bench-fs-results.json", &results);
@@ -258,12 +268,14 @@ async fn bench_buffered_write_4k(fd: FixedFd, data: &[u8]) -> BenchResult {
 async fn bench_buffered_read_4k(fd: FixedFd) -> BenchResult {
     let warmup = BUFFERED_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        let _ = read(fd, 0, 4096).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(fd, 0, buf).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..BUFFERED_ITERS {
-        let _ = read(fd, 0, 4096).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(fd, 0, buf).await.unwrap();
     }
     bench_result("buffered_read_4k", "buffered", BUFFERED_ITERS, t0.elapsed())
 }
@@ -349,7 +361,7 @@ async fn bench_create_unlink(dir: &Path) -> BenchResult {
     let warmup = CREATE_UNLINK_ITERS / WARMUP_FRACTION;
     for i in 0..warmup {
         let p = dir.join(format!("cu_w_{i}"));
-        let _fd = open(
+        let fd = open(
             &p,
             OpenFlags {
                 write: true,
@@ -359,13 +371,14 @@ async fn bench_create_unlink(dir: &Path) -> BenchResult {
         )
         .await
         .unwrap();
+        let _ = close(fd).await;
         unlink(&p).await.unwrap();
     }
 
     let t0 = Instant::now();
     for i in 0..CREATE_UNLINK_ITERS {
         let p = dir.join(format!("cu_{i}"));
-        let _fd = open(
+        let fd = open(
             &p,
             OpenFlags {
                 write: true,
@@ -375,6 +388,7 @@ async fn bench_create_unlink(dir: &Path) -> BenchResult {
         )
         .await
         .unwrap();
+        let _ = close(fd).await;
         unlink(&p).await.unwrap();
     }
     bench_result(
@@ -422,12 +436,16 @@ async fn bench_fdatasync(fd: FixedFd, data: &[u8]) -> BenchResult {
 async fn bench_pipe_create() -> BenchResult {
     let warmup = PIPE_CREATE_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        let (_r, _w) = pipe().await.unwrap();
+        let (r, w) = pipe().await.unwrap();
+        let _ = close(r).await;
+        let _ = close(w).await;
     }
 
     let t0 = Instant::now();
     for _ in 0..PIPE_CREATE_ITERS {
-        let (_r, _w) = pipe().await.unwrap();
+        let (r, w) = pipe().await.unwrap();
+        let _ = close(r).await;
+        let _ = close(w).await;
     }
     bench_result("pipe_create", "splice", PIPE_CREATE_ITERS, t0.elapsed())
 }

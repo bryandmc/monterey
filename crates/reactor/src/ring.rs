@@ -18,8 +18,8 @@ type IoPollRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry>;
 use monterey_buffers::BufferPool;
 
 use crate::cqe::{
-    CompletionSlot, MultiShotSlot, OpType, RawCqe, Slot, decode_user_data,
-    encode_user_data,
+    CompletionSlab, MultiShotSlot, OpType, RawCqe, SlotId, TimespecIdx, TimespecPool,
+    MULTI_SENTINEL, decode_user_data, encode_user_data,
 };
 use crate::registered::{FixedFd, FixedFileTable};
 
@@ -133,7 +133,7 @@ impl RingFdTable {
 /// Per-core io_uring reactor.
 ///
 /// Owns the main ring (and optionally the IOPOLL ring), the fixed file table,
-/// the completion map, and submission batching state.
+/// the completion slab, and submission batching state.
 ///
 /// `Reactor` is `!Send` — it lives entirely on one core thread.
 pub struct Reactor {
@@ -155,11 +155,14 @@ pub struct Reactor {
     /// Mid-turn flush trigger threshold.
     submit_threshold: usize,
 
-    /// Unified slot map — maps user_data to single-shot or multi-shot slots.
-    slots: HashMap<u64, Slot>,
+    /// Pre-allocated slab for single-shot completion slots (hot path).
+    slab: CompletionSlab,
 
-    /// Monotonically increasing counter for generating unique user_data tokens.
-    next_token: u64,
+    /// HashMap for completion slots
+    multi_slots: HashMap<u64, Rc<MultiShotSlot>>,
+
+    /// Monotonically increasing counter for multishot user_data uniqueness.
+    next_multi_token: u16,
 
     /// Current core ID.
     core_id: usize,
@@ -169,6 +172,9 @@ pub struct Reactor {
 
     /// Whether SQPOLL mode is active (kernel thread polls SQ ring).
     sqpoll: bool,
+
+    /// Pre-allocated pool of `Timespec` values for timer SQEs.
+    timespec_pool: TimespecPool,
 }
 
 impl Reactor {
@@ -199,6 +205,10 @@ impl Reactor {
                 .register_files_sparse(config.max_fixed_files as u32)?;
         }
 
+        // Slab capacity: main ring + IOPOLL ring sizes, with headroom.
+        let iopoll_size = config.iopoll.as_ref().map_or(0, |c| c.ring_size as usize);
+        let slab_capacity = (config.ring_size as usize + iopoll_size) * 2;
+
         Ok(Self {
             ring: main_ring,
             iopoll_ring,
@@ -206,11 +216,13 @@ impl Reactor {
             pending_sqes: 0,
             pending_iopoll_sqes: 0,
             submit_threshold: config.submit_threshold,
-            slots: HashMap::with_capacity(256),
-            next_token: 1,
+            slab: CompletionSlab::new(slab_capacity),
+            multi_slots: HashMap::with_capacity(16),
+            next_multi_token: 0,
             core_id,
             iopoll_inflight: 0,
             sqpoll: config.sqpoll.is_some(),
+            timespec_pool: TimespecPool::new(256),
         })
     }
 
@@ -356,24 +368,32 @@ impl Reactor {
 
     // ── Completion slot management ────────────────────────────────────────────
 
-    /// Allocate a new user_data token and register a CompletionSlot.
-    /// Returns `(user_data, slot)`.
-    pub fn register_completion(
-        &mut self,
-        task_id: usize,
-    ) -> (u64, Rc<CompletionSlot>) {
-        let ud = encode_user_data(OpType::Io, 0, task_id);
-        let slot = CompletionSlot::new();
-        self.slots.insert(ud, Slot::Single(slot.clone()));
-        (ud, slot)
+    /// Allocate a slab slot and return `(user_data, SlotId)`.
+    ///
+    /// The `user_data` encodes the slot index and generation for dispatch.
+    pub fn alloc_completion(&self, op: OpType) -> (u64, SlotId) {
+        let slot_id = self.slab.alloc();
+        let ud = encode_user_data(op, 0, slot_id);
+        (ud, slot_id)
     }
 
-    /// Allocate the next unique user_data token for the given op type.
-    pub fn next_user_data(&mut self, op: OpType) -> u64 {
-        let token = self.next_token;
-        self.next_token = self.next_token.wrapping_add(1);
-        // Encode token in the task_id field; op type in high bits.
-        encode_user_data(op, 0, token as usize)
+    /// Allocate a slab slot with a buffer index and return `(user_data, SlotId)`.
+    pub fn alloc_completion_buf(&self, op: OpType, buf_idx: u16) -> (u64, SlotId) {
+        let slot_id = self.slab.alloc();
+        let ud = encode_user_data(op, buf_idx, slot_id);
+        (ud, slot_id)
+    }
+
+    /// Shared reference to the completion slab (for polling from futures).
+    pub fn slab(&self) -> &CompletionSlab {
+        &self.slab
+    }
+
+    /// Allocate a unique user_data for a multishot operation (HashMap-backed).
+    pub fn next_multi_user_data(&mut self, op: OpType) -> u64 {
+        let token = self.next_multi_token;
+        self.next_multi_token = self.next_multi_token.wrapping_add(1);
+        encode_user_data(op, 0, SlotId { index: MULTI_SENTINEL, generation: token })
     }
 
     // ── SQE submission ────────────────────────────────────────────────────────
@@ -494,7 +514,7 @@ impl Reactor {
         // The kernel reads the Timespec value synchronously at submission.
         let timeout_sqe = io_uring::opcode::Timeout::new(&ts as *const types::Timespec)
             .build()
-            .user_data(0); // Not tracked in the completion_map.
+            .user_data(0); // Not tracked in the completion slab.
 
         self.push_sqe(timeout_sqe);
         self.ring.submit_and_wait(min)
@@ -544,13 +564,11 @@ impl Reactor {
     /// Returns the total number of completions processed.
     ///
     /// Uses a staged-drain strategy to avoid borrow conflicts:
-    /// collect raw CQE integers → drop ring borrow → dispatch via completion_map.
+    /// collect raw CQE integers → drop ring borrow → dispatch via slab/map.
     ///
-    /// `wake_fn(task_id)` is called to wake a local task.
     /// `msg_fn(result, payload)` is called for each MSG_RING CQE (cross-core message).
-    pub fn poll_completions<F, G>(&mut self, mut wake_fn: F, mut msg_fn: G) -> usize
+    pub fn poll_completions<G>(&mut self, mut msg_fn: G) -> usize
     where
-        F: FnMut(usize),
         G: FnMut(i32, u64),
     {
         let mut total = 0;
@@ -562,19 +580,18 @@ impl Reactor {
                 let _ = iopoll.submit(); // 0 min_complete → non-blocking
                 iopoll.completion().sync();
             }
-            total += self.collect_and_dispatch_iopoll(&mut wake_fn, &mut msg_fn);
+            total += self.collect_and_dispatch_iopoll(&mut msg_fn);
         }
 
         // ── Phase 2: Main ring ──────────────────────────────────────────────
         self.ring.completion().sync();
-        total += self.collect_and_dispatch_main(&mut wake_fn, &mut msg_fn);
+        total += self.collect_and_dispatch_main(&mut msg_fn);
 
         total
     }
 
-    fn collect_and_dispatch_main<F, G>(&mut self, wake_fn: &mut F, msg_fn: &mut G) -> usize
+    fn collect_and_dispatch_main<G>(&mut self, msg_fn: &mut G) -> usize
     where
-        F: FnMut(usize),
         G: FnMut(i32, u64),
     {
         let mut batch = [RawCqe::default(); CQE_BATCH];
@@ -601,7 +618,7 @@ impl Reactor {
             }
 
             for raw in &batch[..n] {
-                self.dispatch_cqe(raw, wake_fn, msg_fn);
+                self.dispatch_cqe(raw, msg_fn);
             }
 
             total += n;
@@ -614,9 +631,8 @@ impl Reactor {
         total
     }
 
-    fn collect_and_dispatch_iopoll<F, G>(&mut self, wake_fn: &mut F, msg_fn: &mut G) -> usize
+    fn collect_and_dispatch_iopoll<G>(&mut self, msg_fn: &mut G) -> usize
     where
-        F: FnMut(usize),
         G: FnMut(i32, u64),
     {
         let mut batch = [RawCqe::default(); CQE_BATCH];
@@ -646,7 +662,7 @@ impl Reactor {
             }
 
             for raw in &batch[..n] {
-                self.dispatch_cqe(raw, wake_fn, msg_fn);
+                self.dispatch_cqe(raw, msg_fn);
                 if self.iopoll_inflight > 0 {
                     self.iopoll_inflight -= 1;
                 }
@@ -662,9 +678,8 @@ impl Reactor {
         total
     }
 
-    fn dispatch_cqe<F, G>(&mut self, raw: &RawCqe, wake_fn: &mut F, msg_fn: &mut G)
+    fn dispatch_cqe<G>(&mut self, raw: &RawCqe, msg_fn: &mut G)
     where
-        F: FnMut(usize),
         G: FnMut(i32, u64),
     {
         // MSG_RING CQEs are identified by IORING_CQE_F_MSG_RING (bit 24) in
@@ -677,73 +692,81 @@ impl Reactor {
             return;
         }
 
-        let (op, _buf_idx, task_id) = decode_user_data(raw.user_data);
+        // Fire-and-forget SQEs use user_data=0 — discard silently.
+        if raw.user_data == 0 {
+            return;
+        }
+
+        let (op, _buf_idx, slot_id) = decode_user_data(raw.user_data);
 
         match op {
             OpType::MsgRing => {
                 // Sender-side CQE confirming the MSG_RING SQE was processed.
-                // user_data = encode_user_data(OpType::MsgRing, 0, 0) — no task to wake.
+                // No task to wake.
             }
             OpType::Timeout | OpType::Io | OpType::FutexWait => {
-                if let Some(slot) = self.slots.remove(&raw.user_data) {
-                    match slot {
-                        Slot::Single(s) => {
-                            s.store(raw.result, raw.flags);
-                            wake_fn(task_id);
-                        }
-                        Slot::Multi(s) => {
-                            s.push(*raw);
-                            if cqueue::more(raw.flags) {
-                                // More CQEs coming — re-insert.
-                                self.slots.insert(raw.user_data, Slot::Multi(s));
-                            } else {
-                                s.mark_done();
-                            }
+                // Multi-shot path: check HashMap first (cold, usually empty).
+                if slot_id.index == MULTI_SENTINEL {
+                    if let Some(multi) = self.multi_slots.get(&raw.user_data) {
+                        let multi = multi.clone(); // clone Rc to avoid borrow issue
+                        multi.push(*raw);
+                        if !cqueue::more(raw.flags) {
+                            self.multi_slots.remove(&raw.user_data);
+                            multi.mark_done();
                         }
                     }
+                    return;
                 }
-                // No slot → stale, cancelled, or internal CQE → discard.
+
+                // Single-shot path: look up in slab (hot path, O(1)).
+                // The generation check inside store() rejects stale CQEs.
+                self.slab.store(slot_id, raw.result, raw.flags);
             }
         }
     }
 
     // ── Timer operations ──────────────────────────────────────────────────────
 
-    /// Submit an `IORING_OP_TIMEOUT` SQE for `deadline`.
-    /// Returns the `(user_data, CompletionSlot)` pair.
-    /// Submit an `IORING_OP_TIMEOUT` SQE.
+    /// Submit an `IORING_OP_TIMEOUT` SQE with a pooled timespec.
     ///
-    /// # Safety
-    ///
-    /// `ts` must remain valid until the SQE is consumed by the kernel (i.e.,
-    /// until `submit()` or `submit_and_wait()` is called). The caller is
-    /// responsible for keeping the timespec alive — typically by storing it
-    /// in the future's state.
+    /// Allocates a `Timespec` from the internal pool (no heap allocation).
+    /// Returns `(user_data, slot_id, timespec_idx)` — the caller must hold
+    /// `timespec_idx` and release it via `release_timespec()` when the timer
+    /// completes or is cancelled.
     pub fn submit_timeout(
         &mut self,
-        ts: *const types::Timespec,
+        ts: io_uring::types::Timespec,
         waker: &std::task::Waker,
-    ) -> (u64, Rc<CompletionSlot>) {
-        let slot = CompletionSlot::new();
-        slot.poll_register_waker(waker);
+    ) -> (u64, SlotId, TimespecIdx) {
+        let (user_data, slot_id) = self.alloc_completion(OpType::Timeout);
+        self.slab.register_waker(slot_id, waker);
 
-        let user_data = self.next_user_data(OpType::Timeout);
-        self.slots.insert(user_data, Slot::Single(slot.clone()));
+        let (ts_idx, ts_ptr) = self.timespec_pool.alloc(ts);
 
-        let sqe = io_uring::opcode::Timeout::new(ts)
+        let sqe = io_uring::opcode::Timeout::new(ts_ptr)
             .flags(io_uring::types::TimeoutFlags::ABS)
             .build()
             .user_data(user_data);
 
         self.push_sqe(sqe);
-        (user_data, slot)
+        (user_data, slot_id, ts_idx)
+    }
+
+    /// Return a timespec slot to the pool.
+    pub fn release_timespec(&mut self, idx: TimespecIdx) {
+        self.timespec_pool.release(idx);
     }
 
     /// Submit `IORING_OP_ASYNC_CANCEL` targeting `user_data`.
     pub fn cancel_op(&mut self, user_data: u64) {
-        // Remove from the slot map so dispatch_cqe() discards the
-        // eventual -ECANCELED CQE without trying to wake a dead task.
-        self.slots.remove(&user_data);
+        let (_, _, slot_id) = decode_user_data(user_data);
+        if slot_id.index == MULTI_SENTINEL {
+            self.multi_slots.remove(&user_data);
+        } else {
+            // Release the slab entry so dispatch_cqe() discards the
+            // eventual -ECANCELED CQE (generation mismatch).
+            self.slab.release(slot_id);
+        }
 
         let sqe = io_uring::opcode::AsyncCancel::new(user_data)
             .build()
@@ -793,11 +816,6 @@ impl Reactor {
         self.fixed_files.remove(fd);
     }
 
-    /// Insert a completion slot into the map (used by `LinkedChain`).
-    pub fn completion_map_insert(&mut self, user_data: u64, slot: Rc<CompletionSlot>) {
-        self.slots.insert(user_data, Slot::Single(slot));
-    }
-
     /// Send a cross-core message to another core via `IORING_OP_MSG_RING`.
     ///
     /// `msg_type` is encoded as the target CQE `res` field.
@@ -807,7 +825,7 @@ impl Reactor {
         // completions from I/O completions on the target core.
         const CQE_FLAG_MSG_RING: u32 = 1 << 24;
         let sqe = crate::sqe::msg_ring(target_ring_fd, msg_type as i32, payload, CQE_FLAG_MSG_RING)
-            .user_data(encode_user_data(OpType::MsgRing, 0, 0));
+            .user_data(encode_user_data(OpType::MsgRing, 0, SlotId { index: 0, generation: 0 }));
         self.push_sqe(sqe);
     }
 
@@ -815,7 +833,7 @@ impl Reactor {
 
     /// Register a multishot completion slot (e.g., for ZC RX RecvZc).
     pub fn multishot_insert(&mut self, ud: u64, slot: Rc<MultiShotSlot>) {
-        self.slots.insert(ud, Slot::Multi(slot));
+        self.multi_slots.insert(ud, slot);
     }
 
     // ── IFQ registration ────────────────────────────────────────────────────

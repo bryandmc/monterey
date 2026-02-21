@@ -31,13 +31,11 @@ pub async fn rename(old_path: &Path, new_path: &Path) -> io::Result<()> {
     let old = CString::new(old_path.to_str().unwrap())?;
     let new = CString::new(new_path.to_str().unwrap())?;
 
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("rename: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::RenameAt::new(
             io_uring::types::Fd(libc::AT_FDCWD),
@@ -49,10 +47,10 @@ pub async fn rename(old_path: &Path, new_path: &Path) -> io::Result<()> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(())
 }
@@ -61,13 +59,11 @@ pub async fn rename(old_path: &Path, new_path: &Path) -> io::Result<()> {
 pub async fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
     let p = CString::new(path.to_str().unwrap())?;
 
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("mkdir: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::MkDirAt::new(
             io_uring::types::Fd(libc::AT_FDCWD),
@@ -78,10 +74,10 @@ pub async fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(())
 }
@@ -99,13 +95,11 @@ pub async fn rmdir(path: &Path) -> io::Result<()> {
 }
 
 async fn submit_unlinkat(path: &CString, flags: i32) -> io::Result<()> {
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("unlinkat: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::UnlinkAt::new(
             io_uring::types::Fd(libc::AT_FDCWD),
@@ -116,10 +110,10 @@ async fn submit_unlinkat(path: &CString, flags: i32) -> io::Result<()> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(())
 }
@@ -129,13 +123,11 @@ pub async fn statx(path: &Path, mask: StatxMask) -> io::Result<libc::statx> {
     let p = CString::new(path.to_str().unwrap())?;
     let mut stat: libc::statx = unsafe { std::mem::zeroed() };
 
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("statx: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Statx::new(
             io_uring::types::Fd(libc::AT_FDCWD),
@@ -148,10 +140,10 @@ pub async fn statx(path: &Path, mask: StatxMask) -> io::Result<libc::statx> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(stat)
 }

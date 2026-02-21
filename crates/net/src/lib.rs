@@ -6,6 +6,7 @@
 
 pub mod tcp;
 pub mod udp;
+pub(crate) mod msg_pool;
 pub mod accept;
 pub mod recv;
 pub mod send;

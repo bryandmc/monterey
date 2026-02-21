@@ -9,6 +9,8 @@ use std::task::{Context, Poll};
 use monterey_reactor::{FixedFd, MultiShotSlot, CURRENT_REACTOR};
 use monterey_reactor::submit::check_io_result;
 
+use crate::msg_pool::MSG_POOL;
+
 /// Start a multishot accept on a listening socket.
 ///
 /// Returns a stream that yields new connections as they arrive.
@@ -19,7 +21,7 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("accept: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
+        let ud = reactor.next_multi_user_data(monterey_reactor::OpType::Io);
         let slot = MultiShotSlot::new();
         reactor.multishot_insert(ud, slot.clone());
 
@@ -42,37 +44,31 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
 
 /// Accept exactly one connection (not multishot).
 ///
-/// Pre-allocates a `sockaddr_storage` on the heap so the kernel can write
-/// the peer address; parses it after the CQE arrives.
+/// Uses a pre-allocated `MsgPool` entry for the `sockaddr_storage` so
+/// the kernel can write the peer address with zero heap allocation.
 pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, SocketAddr)> {
-    // Heap-allocate the address buffers so their addresses are stable across
-    // the await point regardless of any future-state moves before pinning.
-    let mut peer_addr = Box::new(unsafe { std::mem::zeroed::<libc::sockaddr_storage>() });
-    let mut peer_addrlen = Box::new(
-        std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
-    );
+    let (msg_idx, addr_ptr, len_ptr) =
+        MSG_POOL.with(|p| p.borrow_mut().alloc_accept());
 
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("accept_once: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Accept::new(
             io_uring::types::Fixed(listener.index()),
-            peer_addr.as_mut() as *mut libc::sockaddr_storage as *mut libc::sockaddr,
-            peer_addrlen.as_mut() as *mut libc::socklen_t,
+            addr_ptr,
+            len_ptr,
         )
         .build()
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _flags) = monterey_reactor::submit::YieldOnCompletion::new(slot).await;
+    let (result, _flags) = monterey_reactor::submit::YieldOnCompletion::new(slot_id).await;
     let raw_fd = check_io_result(result)?;
 
     // Register the new fd as a fixed fd.
@@ -83,7 +79,12 @@ pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, SocketAddr)>
             .register_files(&[raw_fd])
     })?[0];
 
-    let peer_sockaddr = parse_sockaddr(&peer_addr, *peer_addrlen)?;
+    let peer_sockaddr = MSG_POOL.with(|p| {
+        let pool = p.borrow();
+        parse_sockaddr(pool.addr(msg_idx), pool.addrlen(msg_idx))
+    })?;
+
+    MSG_POOL.with(|p| p.borrow_mut().release(msg_idx));
     Ok((fixed, peer_sockaddr))
 }
 

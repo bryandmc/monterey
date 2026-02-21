@@ -2,11 +2,10 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use monterey_reactor::{CompletionSlot, Timespec, instant_to_timespec, CURRENT_REACTOR};
+use monterey_reactor::{SlotId, TimespecIdx, instant_to_timespec, CURRENT_REACTOR};
 
 /// State machine for a sleep future.
 enum SleepState {
@@ -16,11 +15,10 @@ enum SleepState {
     Waiting {
         /// The `user_data` token identifying this timer's CQE.
         user_data: u64,
-        /// Shared completion slot — written by the reactor on CQE arrival.
-        slot: Rc<CompletionSlot>,
-        /// The timespec must remain valid until the kernel consumes the SQE.
-        /// Stored here so it outlives the SQE submission.
-        _ts: Box<Timespec>,
+        /// Slab slot identifier — the reactor writes the CQE result here.
+        slot_id: SlotId,
+        /// Pool index for the timespec — released on completion or cancel.
+        ts_idx: TimespecIdx,
     },
     /// CQE received — timer has fired or been cancelled.
     Done,
@@ -44,25 +42,33 @@ impl Future for SleepFuture {
             match &self.state {
                 SleepState::NotStarted => {
                     let deadline = self.deadline;
-                    let ts = Box::new(instant_to_timespec(deadline));
-                    let ts_ptr = &*ts as *const Timespec;
-                    let (user_data, slot) = CURRENT_REACTOR.with(|r| {
+                    let ts = instant_to_timespec(deadline);
+                    let (user_data, slot_id, ts_idx) = CURRENT_REACTOR.with(|r| {
                         r.borrow_mut()
                             .as_mut()
                             .expect("sleep called outside of a monterey runtime")
-                            .submit_timeout(ts_ptr, cx.waker())
+                            .submit_timeout(ts, cx.waker())
                     });
-                    self.state = SleepState::Waiting { user_data, slot, _ts: ts };
+                    self.state = SleepState::Waiting { user_data, slot_id, ts_idx };
                     return Poll::Pending;
                 }
 
-                SleepState::Waiting { slot, .. } => {
-                    let slot = slot.clone(); // borrow-checker workaround
-                    match slot.poll(cx) {
+                SleepState::Waiting { slot_id, ts_idx, .. } => {
+                    let result = CURRENT_REACTOR.with(|r| {
+                        let guard = r.borrow();
+                        let reactor = guard.as_ref().unwrap();
+                        reactor.slab().poll(*slot_id, cx)
+                    });
+                    match result {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(_) => {
-                            // -ETIME (normal fire) or -ECANCELED (dropped).
-                            // Both cases mean we are done.
+                            let ts_idx = *ts_idx;
+                            CURRENT_REACTOR.with(|r| {
+                                let mut guard = r.borrow_mut();
+                                let reactor = guard.as_mut().unwrap();
+                                reactor.slab().release(*slot_id);
+                                reactor.release_timespec(ts_idx);
+                            });
                             self.state = SleepState::Done;
                             return Poll::Ready(());
                         }
@@ -79,11 +85,12 @@ impl Drop for SleepFuture {
     fn drop(&mut self) {
         // If a timer SQE is in flight, cancel it so the kernel doesn't post
         // a spurious CQE for a slot that no longer exists.
-        if let SleepState::Waiting { user_data, .. } = self.state {
+        if let SleepState::Waiting { user_data, ts_idx, .. } = self.state {
             CURRENT_REACTOR.with(|r| {
                 if let Ok(mut guard) = r.try_borrow_mut() {
                     if let Some(reactor) = guard.as_mut() {
                         reactor.cancel_op(user_data);
+                        reactor.release_timespec(ts_idx);
                     }
                 }
             });

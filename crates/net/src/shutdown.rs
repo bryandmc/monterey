@@ -25,13 +25,11 @@ impl Shutdown {
 
 /// Gracefully shut down a socket via `IORING_OP_SHUTDOWN`.
 pub async fn shutdown(fd: FixedFd, how: Shutdown) -> io::Result<()> {
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("shutdown: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Shutdown::new(
             io_uring::types::Fixed(fd.index()),
@@ -41,33 +39,31 @@ pub async fn shutdown(fd: FixedFd, how: Shutdown) -> io::Result<()> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(())
 }
 
 /// Close a fixed fd and deregister it from the reactor.
 pub async fn close(fd: FixedFd) -> io::Result<()> {
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("close: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fd.index()))
             .build()
             .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
 
     // Release the slot from our local tracking table. The kernel has already

@@ -229,8 +229,9 @@ fn fs_open_read_write() {
                 monterey::write_direct(fd, 0, &buf).await.expect("write failed");
 
                 // Read it back.
-                let result = monterey::read(fd, 0, data.len()).await.expect("read failed");
-                assert_eq!(&result, data);
+                let buf = OwnedBuf::from_slice(&vec![0u8; data.len()]);
+                let result = monterey::read(fd, 0, buf).await.expect("read failed");
+                assert_eq!(result.as_slice(), &data[..]);
 
                 std::fs::remove_file(&dir).ok();
                 done.store(true, Ordering::SeqCst);
@@ -263,8 +264,9 @@ fn fs_read_buffered() {
         let path = path.clone();
         async move {
             let fd = open(&path, OpenFlags::read_only()).await.expect("open failed");
-            let result = read(fd, 0, data.len()).await.expect("read failed");
-            assert_eq!(&result, data);
+            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+            let result = read(fd, 0, buf).await.expect("read failed");
+            assert_eq!(result.as_slice(), &data[..]);
             close(fd).await.expect("close failed");
             std::fs::remove_file(&path).ok();
         }
@@ -304,8 +306,11 @@ fn fs_write_read_roundtrip() {
             let written = write_direct(fd, 0, &buf).await.expect("write failed");
             assert!(written >= data.len());
 
-            let result = read(fd, 0, data.len()).await.expect("read failed");
-            assert_eq!(&result[..], &data[..]);
+            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+            let result = read(fd, 0, buf).await.expect("read failed");
+            // write_direct writes the full buffer capacity; verify our data is at the start.
+            assert!(result.as_slice().len() >= data.len());
+            assert_eq!(&result.as_slice()[..data.len()], &data[..]);
 
             close(fd).await.expect("close failed");
             std::fs::remove_file(&path).ok();
@@ -517,8 +522,9 @@ fn tcp_connect_send_recv() {
         let (conn, peer) = accept_once(listener).await.expect("accept_once failed");
         assert_eq!(peer.ip(), std::net::Ipv4Addr::LOCALHOST);
 
-        let data = read(conn, 0, 1024).await.expect("read from conn failed");
-        assert_eq!(&data, b"hello from client");
+        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+        let data = read(conn, 0, buf).await.expect("read from conn failed");
+        assert_eq!(data.as_slice(), b"hello from client");
 
         close(conn).await.ok();
         close(listener).await.ok();
@@ -541,17 +547,19 @@ fn tcp_echo() {
             send(client, &buf).await.expect("send failed");
 
             // Read echo response.
-            let response = read(client, 0, 1024).await.expect("read response failed");
-            tx.send(response).await.ok();
+            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+            let response = read(client, 0, buf).await.expect("read response failed");
+            tx.send(response.as_slice().to_vec()).await.ok();
             close(client).await.ok();
         });
 
         // Server: accept, read, echo back.
         let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
-        let data = read(conn, 0, 1024).await.expect("server read failed");
-        assert_eq!(&data, b"ping");
+        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+        let data = read(conn, 0, buf).await.expect("server read failed");
+        assert_eq!(data.as_slice(), b"ping");
 
-        let echo_buf = OwnedBuf::from_slice(&data);
+        let echo_buf = OwnedBuf::from_slice(data.as_slice());
         send(conn, &echo_buf).await.expect("echo send failed");
         close(conn).await.ok();
         close(listener).await.ok();
@@ -584,12 +592,14 @@ fn tcp_shutdown_eof() {
         // Server: accept, read data, then read again to see EOF (0 bytes).
         let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
 
-        let data = read(conn, 0, 1024).await.expect("server read failed");
-        assert_eq!(&data, b"before shutdown");
+        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+        let data = read(conn, 0, buf).await.expect("server read failed");
+        assert_eq!(data.as_slice(), b"before shutdown");
 
         // After client shutdown(Write), server should see EOF (empty read).
-        let eof = read(conn, 0, 1024).await.expect("server read eof failed");
-        assert!(eof.is_empty(), "expected EOF (empty read), got {} bytes", eof.len());
+        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+        let eof = read(conn, 0, buf).await.expect("server read eof failed");
+        assert!(eof.as_slice().is_empty(), "expected EOF (empty read), got {} bytes", eof.as_slice().len());
 
         close(conn).await.ok();
         close(listener).await.ok();
@@ -678,16 +688,18 @@ fn sqpoll_tcp_echo() {
             let buf = OwnedBuf::from_slice(b"sqpoll ping");
             send(client, &buf).await.expect("send failed");
 
-            let response = read(client, 0, 1024).await.expect("read response failed");
-            tx.send(response).await.ok();
+            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+            let response = read(client, 0, buf).await.expect("read response failed");
+            tx.send(response.as_slice().to_vec()).await.ok();
             close(client).await.ok();
         });
 
         let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
-        let data = read(conn, 0, 1024).await.expect("server read failed");
-        assert_eq!(&data, b"sqpoll ping");
+        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+        let data = read(conn, 0, buf).await.expect("server read failed");
+        assert_eq!(data.as_slice(), b"sqpoll ping");
 
-        let echo_buf = OwnedBuf::from_slice(&data);
+        let echo_buf = OwnedBuf::from_slice(data.as_slice());
         send(conn, &echo_buf).await.expect("echo send failed");
         close(conn).await.ok();
         close(listener).await.ok();

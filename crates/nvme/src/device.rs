@@ -43,13 +43,11 @@ impl NvmeDevice {
         let path_cstr = std::ffi::CString::new(path.to_str().unwrap())
             .map_err(|e| NvmeError::KernelError(std::io::Error::other(e)))?;
 
-        let slot = CURRENT_REACTOR.with(|r| {
+        let slot_id = CURRENT_REACTOR.with(|r| {
             let mut guard = r.borrow_mut();
             let reactor = guard.as_mut().expect("NvmeDevice::open: reactor not initialized");
 
-            let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-            let slot = monterey_reactor::CompletionSlot::new();
-            reactor.completion_map_insert(ud, slot.clone());
+            let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
             let sqe = io_uring::opcode::OpenAt::new(
                 io_uring::types::Fd(libc::AT_FDCWD),
@@ -60,10 +58,10 @@ impl NvmeDevice {
             .user_data(ud);
 
             reactor.push_sqe(sqe);
-            slot
+            slot_id
         });
 
-        let (result, _) = YieldOnCompletion::new(slot).await;
+        let (result, _) = YieldOnCompletion::new(slot_id).await;
         let raw_fd = check_io_result(result)
             .map_err(NvmeError::KernelError)?;
 

@@ -134,7 +134,11 @@ impl OwnedBuf {
     pub fn into_ref(self, len: usize) -> BufferRef {
         let buf = ManuallyDrop::new(self);
         BufferRef {
-            pool: buf.pool.clone(),
+            // SAFETY: Move the Rc out of ManuallyDrop instead of cloning.
+            // The ManuallyDrop prevents OwnedBuf::drop (which would release
+            // the buffer back to the pool). ptr::read moves ownership of
+            // the Rc without incrementing the strong count.
+            pool: unsafe { std::ptr::read(&buf.pool) },
             index: buf.index,
             ptr: buf.ptr as *const u8,
             len,

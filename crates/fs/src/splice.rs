@@ -57,13 +57,11 @@ pub async fn pipe() -> io::Result<(FixedFd, FixedFd)> {
     let mut fds = [0i32; 2];
 
     // Create pipe via io_uring IORING_OP_PIPE.
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("pipe: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Pipe::new(fds.as_mut_ptr())
             .flags(libc::O_CLOEXEC as u32)
@@ -71,10 +69,10 @@ pub async fn pipe() -> io::Result<(FixedFd, FixedFd)> {
             .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
 
     let [read_fd, write_fd] = CURRENT_REACTOR.with(|r| {
@@ -101,13 +99,11 @@ pub async fn splice(
     let off_in_val = off_in.map(|v| v as i64).unwrap_or(-1);
     let off_out_val = off_out.map(|v| v as i64).unwrap_or(-1);
 
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("splice: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Splice::new(
             io_uring::types::Fixed(fd_in.index()),
@@ -121,10 +117,10 @@ pub async fn splice(
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     Ok(check_io_result(result)? as usize)
 }
 
@@ -137,13 +133,11 @@ pub async fn tee(
     len: usize,
     flags: SpliceFlags,
 ) -> io::Result<usize> {
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("tee: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Tee::new(
             io_uring::types::Fixed(fd_in.index()),
@@ -155,9 +149,9 @@ pub async fn tee(
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     Ok(check_io_result(result)? as usize)
 }

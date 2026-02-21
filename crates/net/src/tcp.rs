@@ -6,6 +6,8 @@ use std::net::SocketAddr;
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
+use crate::msg_pool::write_sockaddr;
+
 /// Create a TCP listener bound to the given address.
 ///
 /// Internally performs: `socket()` → `setsockopt()` → `bind()` → `listen()`,
@@ -27,8 +29,9 @@ pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
     };
 
     // Bind via io_uring IORING_OP_BIND.
-    let (sockaddr, addrlen) = sockaddr_from_std(addr);
-    if let Err(e) = submit_bind(raw_fd, &sockaddr, addrlen).await {
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let addrlen = write_sockaddr(&mut storage, addr);
+    if let Err(e) = submit_bind(raw_fd, &storage as *const _ as *const libc::sockaddr, addrlen).await {
         close_fd_background(raw_fd);
         return Err(e);
     }
@@ -49,30 +52,41 @@ pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
     let raw_fd = create_tcp_socket(addr.is_ipv6()).await?;
     let fixed = register_fd(raw_fd)?;
 
-    let (sockaddr, addrlen) = sockaddr_from_std(addr);
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let addrlen = write_sockaddr(&mut storage, addr);
 
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("tcp_connect: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Connect::new(
             io_uring::types::Fixed(fixed.index()),
-            sockaddr.as_ptr() as *const libc::sockaddr,
+            &storage as *const _ as *const libc::sockaddr,
             addrlen,
         )
         .build()
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
-    check_io_result(result)?;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
+    if let Err(e) = check_io_result(result) {
+        // Connect failed — close the socket and release the fixed fd slot.
+        CURRENT_REACTOR.with(|r| {
+            let mut guard = r.borrow_mut();
+            let reactor = guard.as_mut().unwrap();
+            let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fixed.index()))
+                .build()
+                .user_data(0);
+            reactor.push_sqe(sqe);
+            reactor.deregister_fixed_fd(fixed);
+        });
+        return Err(e);
+    }
     Ok(fixed)
 }
 
@@ -80,13 +94,11 @@ pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
 async fn create_tcp_socket(ipv6: bool) -> io::Result<i32> {
     let domain = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
 
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("create_tcp_socket: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Socket::new(
             domain,
@@ -97,49 +109,45 @@ async fn create_tcp_socket(ipv6: bool) -> io::Result<i32> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     Ok(check_io_result(result)?)
 }
 
 /// Bind a socket via io_uring IORING_OP_BIND.
-async fn submit_bind(raw_fd: i32, sockaddr: &[u8], addrlen: libc::socklen_t) -> io::Result<()> {
-    let slot = CURRENT_REACTOR.with(|r| {
+async fn submit_bind(raw_fd: i32, sockaddr: *const libc::sockaddr, addrlen: libc::socklen_t) -> io::Result<()> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("submit_bind: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Bind::new(
             io_uring::types::Fd(raw_fd),
-            sockaddr.as_ptr() as *const libc::sockaddr,
+            sockaddr,
             addrlen,
         )
         .build()
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(())
 }
 
 /// Listen on a socket via io_uring IORING_OP_LISTEN.
 async fn submit_listen(raw_fd: i32, backlog: u32) -> io::Result<()> {
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("submit_listen: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Listen::new(
             io_uring::types::Fd(raw_fd),
@@ -149,10 +157,10 @@ async fn submit_listen(raw_fd: i32, backlog: u32) -> io::Result<()> {
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot
+        slot_id
     });
 
-    let (result, _) = YieldOnCompletion::new(slot).await;
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
     Ok(())
 }
@@ -185,34 +193,3 @@ fn register_fd(raw_fd: i32) -> io::Result<FixedFd> {
     .map(|v| v[0])
 }
 
-/// Convert a `std::net::SocketAddr` to a raw sockaddr buffer.
-fn sockaddr_from_std(addr: SocketAddr) -> (Vec<u8>, libc::socklen_t) {
-    match addr {
-        SocketAddr::V4(v4) => {
-            let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            sa.sin_family = libc::AF_INET as libc::sa_family_t;
-            sa.sin_port = v4.port().to_be();
-            sa.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    &sa as *const _ as *const u8,
-                    std::mem::size_of_val(&sa),
-                )
-            };
-            (bytes.to_vec(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
-        }
-        SocketAddr::V6(v6) => {
-            let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            sa.sin6_port = v6.port().to_be();
-            sa.sin6_addr.s6_addr = v6.ip().octets();
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    &sa as *const _ as *const u8,
-                    std::mem::size_of_val(&sa),
-                )
-            };
-            (bytes.to_vec(), std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t)
-        }
-    }
-}

@@ -29,13 +29,11 @@ async fn nvme_passthru_inner(
         cmd.data_len = b.capacity() as u32;
     }
 
-    let slot = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("nvme_passthru: reactor not initialized");
 
-        let ud = reactor.next_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::CompletionSlot::new();
-        reactor.completion_map_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         // Copy the NvmeCommand into a fixed 80-byte array for UringCmd80.
         let mut cmd_bytes = [0u8; 80];
@@ -61,10 +59,10 @@ async fn nvme_passthru_inner(
         } else {
             reactor.push_sqe128(sqe);
         }
-        slot
+        slot_id
     });
 
-    let (result, _flags) = YieldOnCompletion::new(slot).await;
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
 
     if result < 0 {
         Err(NvmeError::from_kernel_result(result))

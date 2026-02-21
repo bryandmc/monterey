@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::future::Future;
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::cell::RefCell;
@@ -48,8 +49,13 @@ impl<T> OneshotSender<T> {
         if let Some(w) = self.inner.waker.borrow_mut().take() {
             w.wake();
         }
-        // Mark that we sent successfully by not setting sender_dropped.
-        std::mem::forget(self); // Don't run Drop.
+        // Skip our Drop impl (which would set sender_dropped) but still
+        // drop the Rc<Inner> to properly decrement the refcount.
+        let this = ManuallyDrop::new(self);
+        // SAFETY: We read the Rc out of the ManuallyDrop'd sender. The
+        // ManuallyDrop prevents OneshotSender::drop from running, and
+        // the read Rc is dropped normally, decrementing the strong count.
+        unsafe { std::ptr::read(&this.inner) };
         Ok(())
     }
 }

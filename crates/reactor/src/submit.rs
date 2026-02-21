@@ -2,24 +2,28 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use crate::cqe::CompletionSlot;
+use crate::cqe::SlotId;
+use crate::CURRENT_REACTOR;
 
 /// A future that yields once and resolves when the associated CQE arrives.
 ///
-/// Used internally by all I/O futures: they register a completion slot,
-/// submit the SQE, then `.await` a `YieldOnCompletion` to suspend until
-/// the reactor delivers the result.
+/// Used internally by all I/O futures: they allocate a slab slot, submit the
+/// SQE, then `.await` a `YieldOnCompletion` to suspend until the reactor
+/// delivers the result.
+///
+/// On drop (whether after completion or due to cancellation), the slab slot
+/// is released via a generation-checked release — safe against double-release.
 pub struct YieldOnCompletion {
-    slot: Rc<CompletionSlot>,
+    slot_id: SlotId,
 }
 
 impl YieldOnCompletion {
-    /// Create a new `YieldOnCompletion` that will resolve when `slot` is filled.
-    pub fn new(slot: Rc<CompletionSlot>) -> Self {
-        Self { slot }
+    /// Create a new `YieldOnCompletion` that will resolve when the slab slot
+    /// identified by `slot_id` is filled.
+    pub fn new(slot_id: SlotId) -> Self {
+        Self { slot_id }
     }
 }
 
@@ -27,7 +31,34 @@ impl Future for YieldOnCompletion {
     type Output = (i32, u32); // (cqe.result, cqe.flags)
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.slot.poll(cx)
+        CURRENT_REACTOR.with(|r| {
+            let guard = r.borrow();
+            let reactor = guard.as_ref().expect("YieldOnCompletion polled outside monterey runtime");
+            let result = reactor.slab().poll(self.slot_id, cx);
+            if result.is_ready() {
+                reactor.slab().release(self.slot_id);
+            }
+            result
+        })
+    }
+}
+
+impl Drop for YieldOnCompletion {
+    fn drop(&mut self) {
+        // Release the slab slot if it hasn't been released yet (e.g., the
+        // future was dropped before completion). The generation check inside
+        // `release()` makes this a no-op if already released (by poll or
+        // cancel_op).
+        CURRENT_REACTOR.with(|r| {
+            if let Ok(guard) = r.try_borrow() {
+                if let Some(reactor) = guard.as_ref() {
+                    reactor.slab().release(self.slot_id);
+                }
+            }
+            // If try_borrow fails (reactor mutably borrowed during shutdown),
+            // the slot will be orphaned — acceptable since the runtime is
+            // shutting down and the slab is about to be dropped.
+        });
     }
 }
 
@@ -59,33 +90,5 @@ mod tests {
     fn check_io_result_negative() {
         let err = check_io_result(-libc::ENOENT).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
-    }
-
-    #[test]
-    fn yield_on_completion_resolves() {
-        use std::task::{Context, RawWaker, RawWakerVTable, Waker};
-
-        const VTABLE: RawWakerVTable =
-            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
-        let waker = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
-        let mut cx = Context::from_waker(&waker);
-
-        let slot = CompletionSlot::new();
-        let mut fut = YieldOnCompletion::new(slot.clone());
-
-        // Before store: pending.
-        assert!(matches!(
-            Pin::new(&mut fut).poll(&mut cx),
-            Poll::Pending
-        ));
-
-        // Store result.
-        slot.store(100, 0x20);
-
-        // After store: ready.
-        match Pin::new(&mut fut).poll(&mut cx) {
-            Poll::Ready((100, 0x20)) => {}
-            other => panic!("expected Ready((100, 0x20)), got {:?}", other),
-        }
     }
 }

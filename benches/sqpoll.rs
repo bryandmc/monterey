@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use monterey::{
     FixedFd, LinkedChain, OwnedBuf, Runtime, RuntimeConfig, RingConfig, SqPollConfig,
-    accept_once, close, fsync, open, pipe, read, send, shutdown, sleep, spawn, tcp_connect,
-    tcp_listen, oneshot, OpenFlags, Shutdown, CURRENT_REACTOR,
+    accept_once, acquire_buf, close, current_buf_pool, fsync, open, pipe, read, send, shutdown,
+    sleep, spawn, tcp_connect, tcp_listen, oneshot, OpenFlags, Shutdown, CURRENT_REACTOR,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -197,11 +197,12 @@ async fn bench_echo(prefix: &str) -> BenchResult {
     spawn(async move {
         let mut remaining = total_bytes;
         while remaining > 0 {
-            match read(server, 0, MSG_SIZE).await {
-                Ok(data) if data.is_empty() => break,
+            let buf = acquire_buf(&current_buf_pool()).expect("buf");
+            match read(server, 0, buf).await {
+                Ok(data) if data.as_slice().is_empty() => break,
                 Ok(data) => {
-                    remaining = remaining.saturating_sub(data.len());
-                    let reply = OwnedBuf::from_slice(&data);
+                    remaining = remaining.saturating_sub(data.as_slice().len());
+                    let reply = OwnedBuf::from_slice(data.as_slice());
                     if send(server, &reply).await.is_err() {
                         break;
                     }
@@ -215,13 +216,15 @@ async fn bench_echo(prefix: &str) -> BenchResult {
 
     for _ in 0..warmup {
         send(client, &client_buf).await.unwrap();
-        let _ = read(client, 0, MSG_SIZE).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(client, 0, buf).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..ECHO_ITERS {
         send(client, &client_buf).await.unwrap();
-        let _ = read(client, 0, MSG_SIZE).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(client, 0, buf).await.unwrap();
     }
     let elapsed = t0.elapsed();
 
@@ -247,8 +250,9 @@ async fn bench_send(prefix: &str) -> BenchResult {
 
     spawn(async move {
         loop {
-            match read(server, 0, 65536).await {
-                Ok(data) if data.is_empty() => break,
+            let buf = acquire_buf(&current_buf_pool()).expect("buf");
+            match read(server, 0, buf).await {
+                Ok(data) if data.as_slice().is_empty() => break,
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -305,8 +309,9 @@ async fn bench_throughput(prefix: &str, size: usize, iters: u64) -> BenchResult 
     let warmup_bytes = warmup as usize * size;
     let mut remaining = warmup_bytes;
     while remaining > 0 {
-        let data = read(server, 0, size).await.unwrap();
-        remaining = remaining.saturating_sub(data.len());
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let data = read(server, 0, buf).await.unwrap();
+        remaining = remaining.saturating_sub(data.as_slice().len());
     }
 
     // Measured receive.
@@ -314,11 +319,12 @@ async fn bench_throughput(prefix: &str, size: usize, iters: u64) -> BenchResult 
     let mut remaining = measured_bytes;
     let t0 = Instant::now();
     while remaining > 0 {
-        let data = read(server, 0, size).await.unwrap();
-        if data.is_empty() {
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let data = read(server, 0, buf).await.unwrap();
+        if data.as_slice().is_empty() {
             break;
         }
-        remaining = remaining.saturating_sub(data.len());
+        remaining = remaining.saturating_sub(data.as_slice().len());
     }
     let elapsed = t0.elapsed();
 
@@ -363,10 +369,11 @@ async fn bench_concurrent_echo(prefix: &str) -> BenchResult {
     let server_handles: Vec<_> = servers.into_iter().map(|server| {
         spawn(async move {
             loop {
-                match read(server, 0, MSG_SIZE).await {
-                    Ok(data) if data.is_empty() => break,
+                let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                match read(server, 0, buf).await {
+                    Ok(data) if data.as_slice().is_empty() => break,
                     Ok(data) => {
-                        let reply = OwnedBuf::from_slice(&data);
+                        let reply = OwnedBuf::from_slice(data.as_slice());
                         if send(server, &reply).await.is_err() {
                             break;
                         }
@@ -380,19 +387,21 @@ async fn bench_concurrent_echo(prefix: &str) -> BenchResult {
 
     // Warmup: one echo per connection.
     for &client in &clients {
-        let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
-        send(client, &buf).await.unwrap();
-        let _ = read(client, 0, MSG_SIZE).await.unwrap();
+        let sbuf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+        send(client, &sbuf).await.unwrap();
+        let rbuf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(client, 0, rbuf).await.unwrap();
     }
 
     // Measured: spawn N tasks, each doing M echo iterations.
     let t0 = Instant::now();
     let client_handles: Vec<_> = clients.iter().map(|&client| {
         spawn(async move {
-            let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+            let sbuf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
             for _ in 0..iters {
-                send(client, &buf).await.unwrap();
-                let _ = read(client, 0, MSG_SIZE).await.unwrap();
+                send(client, &sbuf).await.unwrap();
+                let rbuf = acquire_buf(&current_buf_pool()).expect("buf");
+                let _ = read(client, 0, rbuf).await.unwrap();
             }
         })
     }).collect();
@@ -440,8 +449,9 @@ async fn bench_concurrent_send(prefix: &str) -> BenchResult {
     let drain_handles: Vec<_> = servers.into_iter().map(|server| {
         spawn(async move {
             loop {
-                match read(server, 0, 65536).await {
-                    Ok(data) if data.is_empty() => break,
+                let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                match read(server, 0, buf).await {
+                    Ok(data) if data.as_slice().is_empty() => break,
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -569,12 +579,14 @@ async fn bench_disk_read(prefix: &str, bench_dir: &Path) -> BenchResult {
 
     let warmup = DISK_READ_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        let _ = read(fd, 0, DISK_BUF_SIZE).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(fd, 0, buf).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..DISK_READ_ITERS {
-        let _ = read(fd, 0, DISK_BUF_SIZE).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(fd, 0, buf).await.unwrap();
     }
     let elapsed = t0.elapsed();
 
@@ -695,7 +707,8 @@ async fn bench_concurrent_read(prefix: &str, bench_dir: &Path) -> BenchResult {
         let handles: Vec<_> = (0..DISK_CONC).map(|i| {
             let offset = (i as usize * DISK_BUF_SIZE) as u64;
             spawn(async move {
-                let _ = read(fd, offset, DISK_BUF_SIZE).await.unwrap();
+                let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                let _ = read(fd, offset, buf).await.unwrap();
             })
         }).collect();
         for h in handles { h.await; }
@@ -706,7 +719,8 @@ async fn bench_concurrent_read(prefix: &str, bench_dir: &Path) -> BenchResult {
         let offset = (i as usize * DISK_BUF_SIZE) as u64;
         spawn(async move {
             for _ in 0..DISK_CONC_ITERS_PER_TASK {
-                let _ = read(fd, offset, DISK_BUF_SIZE).await.unwrap();
+                let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                let _ = read(fd, offset, buf).await.unwrap();
             }
         })
     }).collect();
@@ -791,13 +805,15 @@ async fn bench_random_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
     for _ in 0..warmup {
         let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-        let _ = read(fd, off, DISK_BUF_SIZE).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(fd, off, buf).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..DISK_RANDOM_READ_ITERS {
         let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-        let _ = read(fd, off, DISK_BUF_SIZE).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(fd, off, buf).await.unwrap();
     }
     let elapsed = t0.elapsed();
 
@@ -873,7 +889,8 @@ async fn bench_concurrent_random_read(prefix: &str, bench_dir: &Path) -> BenchRe
             spawn(async move {
                 let mut rng = 0xDEAD_0000u64 + i;
                 let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-                let _ = read(fd, off, DISK_BUF_SIZE).await.unwrap();
+                let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                let _ = read(fd, off, buf).await.unwrap();
             })
         }).collect();
         for h in handles { h.await; }
@@ -885,7 +902,8 @@ async fn bench_concurrent_random_read(prefix: &str, bench_dir: &Path) -> BenchRe
             let mut rng = 0xCAFE_0000u64 + i;
             for _ in 0..DISK_RANDOM_CONC_ITERS_PER_TASK {
                 let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-                let _ = read(fd, off, DISK_BUF_SIZE).await.unwrap();
+                let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                let _ = read(fd, off, buf).await.unwrap();
             }
         })
     }).collect();
@@ -1008,13 +1026,15 @@ async fn bench_task_io(prefix: &str) -> BenchResult {
 
     for _ in 0..warmup {
         do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
-        let _ = read(pipe_r, 0, 64).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(pipe_r, 0, buf).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..TASK_IO_ITERS {
         do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
-        let _ = read(pipe_r, 0, 64).await.unwrap();
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let _ = read(pipe_r, 0, buf).await.unwrap();
     }
     let elapsed = t0.elapsed();
 
@@ -1045,7 +1065,8 @@ async fn bench_task_io_batch(prefix: &str) -> BenchResult {
         for h in handles { h.await; }
         // Drain reads.
         for _ in 0..TASK_IO_BATCH_SIZE {
-            let _ = read(pipe_r, 0, 64).await.unwrap();
+            let buf = acquire_buf(&current_buf_pool()).expect("buf");
+            let _ = read(pipe_r, 0, buf).await.unwrap();
         }
     }
 
@@ -1059,7 +1080,8 @@ async fn bench_task_io_batch(prefix: &str) -> BenchResult {
         for h in handles { h.await; }
         // Drain reads.
         for _ in 0..TASK_IO_BATCH_SIZE {
-            let _ = read(pipe_r, 0, 64).await.unwrap();
+            let buf = acquire_buf(&current_buf_pool()).expect("buf");
+            let _ = read(pipe_r, 0, buf).await.unwrap();
         }
     }
     let elapsed = t0.elapsed();

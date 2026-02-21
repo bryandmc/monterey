@@ -8,26 +8,24 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll};
 
 use io_uring::squeue;
 
-use crate::cqe::CompletionSlot;
+use crate::cqe::SlotId;
 use crate::ring::Reactor;
+use crate::CURRENT_REACTOR;
 
 /// Accumulated SQE data for a linked chain.
 /// Holds no reference to the Reactor — safe to build across any scope.
 pub struct LinkedChain {
     sqes: Vec<squeue::Entry>,
-    slots: Vec<Rc<CompletionSlot>>,
 }
 
 impl LinkedChain {
     pub fn new() -> Self {
         Self {
             sqes: Vec::new(),
-            slots: Vec::new(),
         }
     }
 
@@ -35,23 +33,23 @@ impl LinkedChain {
     /// Do not set `user_data` on the entry — the chain assigns it on submit.
     pub fn push(mut self, sqe: squeue::Entry) -> Self {
         self.sqes.push(sqe);
-        self.slots.push(CompletionSlot::new());
         self
     }
 
     /// Submit the chain to the reactor atomically.
     /// Sets `IOSQE_IO_LINK` on all but the last SQE, assigns `user_data` tokens,
-    /// registers completion slots, and pushes all SQEs.
+    /// allocates slab slots, and pushes all SQEs.
     ///
     /// Returns a `ChainFuture` that completes when all CQEs have arrived.
     pub fn submit(mut self, reactor: &mut Reactor) -> ChainFuture {
         let len = self.sqes.len();
         assert!(len > 0, "cannot submit an empty chain");
 
+        let mut slots = Vec::with_capacity(len);
         let mut user_datas = Vec::with_capacity(len);
 
         for (i, sqe) in self.sqes.iter_mut().enumerate() {
-            let ud = reactor.next_user_data(crate::cqe::OpType::Io);
+            let (ud, slot_id) = reactor.alloc_completion(crate::cqe::OpType::Io);
             *sqe = sqe.clone().user_data(ud);
 
             if i < len - 1 {
@@ -59,7 +57,7 @@ impl LinkedChain {
                 *sqe = sqe.clone().flags(squeue::Flags::IO_LINK);
             }
 
-            reactor.completion_map_insert(ud, self.slots[i].clone());
+            slots.push(slot_id);
             user_datas.push(ud);
         }
 
@@ -68,8 +66,9 @@ impl LinkedChain {
         }
 
         ChainFuture {
-            slots: self.slots,
+            slots,
             user_datas,
+            completed: false,
         }
     }
 }
@@ -84,46 +83,61 @@ impl Default for LinkedChain {
 ///
 /// If dropped before completion, cancels all outstanding operations.
 pub struct ChainFuture {
-    slots: Vec<Rc<CompletionSlot>>,
+    slots: Vec<SlotId>,
     user_datas: Vec<u64>,
+    completed: bool,
 }
 
 impl Future for ChainFuture {
     type Output = Result<Vec<(i32, u32)>, ChainError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut results = Vec::with_capacity(self.slots.len());
+        let this = self.get_mut();
+        CURRENT_REACTOR.with(|r| {
+            let guard = r.borrow();
+            let reactor = guard.as_ref().expect("ChainFuture polled outside monterey runtime");
+            let slab = reactor.slab();
 
-        for slot in &self.slots {
-            match slot.poll(cx) {
-                Poll::Ready((result, flags)) => {
-                    results.push((result, flags));
-                }
-                Poll::Pending => {
-                    return Poll::Pending;
+            let mut results = Vec::with_capacity(this.slots.len());
+
+            for slot_id in &this.slots {
+                match slab.poll(*slot_id, cx) {
+                    Poll::Ready((result, flags)) => {
+                        results.push((result, flags));
+                    }
+                    Poll::Pending => {
+                        return Poll::Pending;
+                    }
                 }
             }
-        }
 
-        // Check for errors.
-        for (i, (result, _)) in results.iter().enumerate() {
-            if *result < 0 {
-                return Poll::Ready(Err(ChainError {
-                    index: i,
-                    error: io::Error::from_raw_os_error(-result),
-                }));
+            // All completed — release all slab slots.
+            for slot_id in &this.slots {
+                slab.release(*slot_id);
             }
-        }
+            this.completed = true;
 
-        Poll::Ready(Ok(results))
+            // Check for errors.
+            for (i, (result, _)) in results.iter().enumerate() {
+                if *result < 0 {
+                    return Poll::Ready(Err(ChainError {
+                        index: i,
+                        error: io::Error::from_raw_os_error(-result),
+                    }));
+                }
+            }
+
+            Poll::Ready(Ok(results))
+        })
     }
 }
 
 impl Drop for ChainFuture {
     fn drop(&mut self) {
-        // Cancel any in-flight operations.
-        // This uses the thread-local reactor reference.
-        use crate::CURRENT_REACTOR;
+        if self.completed {
+            return;
+        }
+        // Cancel in-flight operations and release slab slots.
         CURRENT_REACTOR.with(|r| {
             if let Ok(mut guard) = r.try_borrow_mut() {
                 if let Some(ref mut reactor) = *guard {
