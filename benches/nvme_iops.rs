@@ -1,36 +1,66 @@
-//! nvme_iops — Raw NVMe passthrough IOPS benchmark.
+//! nvme_iops — Read-only NVMe passthrough IOPS benchmark.
 //!
-//! Measures sustained read IOPS through io_uring NVMe passthrough
+//! Measures sustained **read** IOPS through io_uring NVMe passthrough
 //! (`IORING_OP_URING_CMD`) on a single core.
+//!
+//! **READ ONLY** — every I/O operation is an NVM Read (opcode 0x02).
+//! No writes, flushes, trims, or any other mutating commands are issued.
 //!
 //! Usage:
 //!   cargo bench --bench nvme_iops -- /dev/ng0n1
 //!
 //! Reports:
-//!   - Sequential read IOPS (4 KiB, 128 KiB)
-//!   - Queue depth sweep (QD=1 to QD=128)
-//!   - Latency percentiles (p50, p99, p999) at QD=1
+//!   - QD=1 sequential read latency with percentile distribution
+//!   - Queue depth sweep (QD=1 to QD=128) throughput and IOPS
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
 
 use monterey::{
-    Runtime, RuntimeConfig,
+    BufferConfig, Runtime, RuntimeConfig,
     NvmeDevice, NvmeError, nvme_read,
+    spawn,
 };
 
-fn main() {
-    let dev_path = PathBuf::from(
-        std::env::args()
-            .nth(1)
-            .unwrap_or_else(|| "/dev/ng0n1".to_string()),
-    );
+include!("bench_util.rs");
 
-    println!("nvme_iops bench: {}", dev_path.display());
+// ── Constants ────────────────────────────────────────────────────────────────
+
+const WARMUP_ITERS: u64 = 1_000;
+const QD1_ITERS: u64 = 50_000;
+const QD_SWEEP_ITERS: u64 = 100_000;
+
+// ── Entry point ──────────────────────────────────────────────────────────────
+
+fn main() {
+    let dev_path = match std::env::args().nth(1) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            eprintln!("Usage: cargo bench --bench nvme_iops -- <device>");
+            eprintln!("  e.g.: cargo bench --bench nvme_iops -- /dev/ng0n1");
+            std::process::exit(1);
+        }
+    };
+
+    println!("nvme_iops — read-only NVMe passthrough benchmark");
+    println!("device: {}", dev_path.display());
     println!("{}", "─".repeat(72));
 
+    let path = dev_path.clone();
     let config = RuntimeConfig {
         core_count: 1,
+        buffers: BufferConfig {
+            fixed_count: 256,
+            fixed_buf_size: 4096,
+            alignment: 4096,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let p = path.clone();
+            spawn(run_benchmarks(p));
+        })),
         ..RuntimeConfig::default()
     };
 
@@ -38,110 +68,179 @@ fn main() {
     join.join().expect("runtime error");
 }
 
-/// Run the benchmark suite on the current core.
+// ── Benchmark orchestration ──────────────────────────────────────────────────
+
 async fn run_benchmarks(dev_path: PathBuf) {
     let dev = match NvmeDevice::open(&dev_path).await {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("Failed to open {}: {e:?}", dev_path.display());
-            return;
+            eprintln!("Failed to open {}: {e}", dev_path.display());
+            std::process::exit(1);
         }
     };
 
     let params = dev.params();
-    println!("Device params:");
+    println!("Device parameters:");
     println!("  LBA size:  {} B", params.lba_size);
-    println!("  Namespace: {} blocks ({:.1} GiB)",
+    println!(
+        "  Namespace: {} blocks ({:.1} GiB)",
         params.ns_size,
-        params.ns_size as f64 * params.lba_size as f64 / 1024.0 / 1024.0 / 1024.0);
+        params.ns_size as f64 * params.lba_size as f64 / (1024.0 * 1024.0 * 1024.0)
+    );
     println!("  MDTS:      {} B", params.mdts);
     println!();
 
-    // ── QD=1 sequential read latency ─────────────────────────────────────────
+    let blocks_per_4k = (4096 / params.lba_size).max(1) as u16;
+    let ns_size = params.ns_size;
 
-    println!("QD=1 sequential read (4 KiB / LBA):");
-    bench_sequential_read(&dev, 4096 / params.lba_size as u16, 10_000).await;
+    let dev = Rc::new(dev);
+    let mut results = Vec::new();
 
-    // ── Throughput at varying queue depths ────────────────────────────────────
+    // ── QD=1 latency distribution ───────────────────────────────────────
+    results.push(bench_qd1_latency(&dev, blocks_per_4k, ns_size).await);
 
-    for qd in [1, 4, 8, 16, 32, 64, 128] {
-        println!("QD={qd} throughput:");
-        bench_queue_depth(&dev, qd, params.lba_size as u16, 5_000).await;
+    // ── Queue depth sweep ───────────────────────────────────────────────
+    for qd in [1, 2, 4, 8, 16, 32, 64, 128] {
+        results.push(bench_queue_depth(dev.clone(), qd, blocks_per_4k, ns_size).await);
     }
+
+    // ── Output ──────────────────────────────────────────────────────────
+    print_table("nvme_iops — read-only NVMe passthrough", &results);
+    write_json("bench-nvme-iops-results.json", &results);
+
+    std::process::exit(0);
 }
 
-/// Measure latency distribution at QD=1 (sequential, no pipelining).
-async fn bench_sequential_read(dev: &NvmeDevice, blocks_per_io: u16, iterations: u64) {
-    let mut latencies_us = Vec::with_capacity(iterations as usize);
+// ── QD=1 latency ─────────────────────────────────────────────────────────────
 
-    for lba in 0..iterations {
-        let t0 = Instant::now();
-        match nvme_read(&dev, lba, blocks_per_io).await {
-            Ok(_) => latencies_us.push(t0.elapsed().as_micros() as u64),
+/// Measure per-I/O latency distribution at QD=1 (one read at a time).
+async fn bench_qd1_latency(
+    dev: &NvmeDevice,
+    blocks_per_io: u16,
+    ns_size: u64,
+) -> BenchResult {
+    // Warmup.
+    for i in 0..WARMUP_ITERS {
+        let lba = i % ns_size;
+        match nvme_read(dev, lba, blocks_per_io).await {
+            Ok(_) => {}
             Err(NvmeError::LbaOutOfRange { .. }) => break,
-            Err(e) => eprintln!("  Read error: {e:?}"),
+            Err(e) => {
+                eprintln!("  Warmup read error: {e}");
+                break;
+            }
         }
     }
 
-    if latencies_us.is_empty() {
-        println!("  No data.");
-        return;
+    // Timed run with per-op latency tracking.
+    let mut latencies_ns = Vec::with_capacity(QD1_ITERS as usize);
+
+    for i in 0..QD1_ITERS {
+        let lba = i % ns_size;
+        let t0 = Instant::now();
+        match nvme_read(dev, lba, blocks_per_io).await {
+            Ok(_buf) => {
+                latencies_ns.push(t0.elapsed().as_nanos() as u64);
+            }
+            Err(NvmeError::LbaOutOfRange { .. }) => break,
+            Err(e) => {
+                eprintln!("  Read error at LBA {lba}: {e}");
+                break;
+            }
+        }
     }
 
-    latencies_us.sort_unstable();
-    let n = latencies_us.len();
-    let p50 = latencies_us[n / 2];
-    let p99 = latencies_us[n * 99 / 100];
-    let p999 = latencies_us[n * 999 / 1000];
-    let iops = n as f64 / latencies_us.iter().sum::<u64>() as f64 * 1_000_000.0;
+    if latencies_ns.is_empty() {
+        eprintln!("  No successful reads — skipping QD=1 latency.");
+        return bench_result("qd1_read_4k", "nvme_read", 0, std::time::Duration::ZERO);
+    }
 
-    println!("  n={n}, p50={p50}µs, p99={p99}µs, p999={p999}µs, IOPS≈{iops:.0}");
+    latencies_ns.sort_unstable();
+    let n = latencies_ns.len();
+    let total_ns: u64 = latencies_ns.iter().sum();
+    let p50 = latencies_ns[n / 2];
+    let p99 = latencies_ns[n * 99 / 100];
+    let p999 = latencies_ns[n * 999 / 1000];
+    let avg = total_ns / n as u64;
+
+    println!("QD=1 sequential read latency (4 KiB):");
+    println!("  n={n}  avg={avg}ns  p50={p50}ns  p99={p99}ns  p999={p999}ns");
+    println!();
+
+    bench_result_with_throughput(
+        "qd1_read_4k",
+        "nvme_read",
+        n as u64,
+        std::time::Duration::from_nanos(total_ns),
+        4096,
+    )
 }
 
-/// Measure throughput at a given queue depth using pipelined I/O.
+// ── Queue depth sweep ────────────────────────────────────────────────────────
+
+/// Measure throughput at a given queue depth using pipelined reads.
 ///
-/// Submits `qd` concurrent reads and tracks completions.
-async fn bench_queue_depth(_dev: &NvmeDevice, qd: usize, blocks: u16, total_ios: u64) {
-    use monterey::spawn;
+/// Spawns `qd` concurrent tasks, each performing sequential reads across
+/// a distinct LBA range. All operations are NVM Read — no writes.
+async fn bench_queue_depth(
+    dev: Rc<NvmeDevice>,
+    qd: usize,
+    blocks_per_io: u16,
+    ns_size: u64,
+) -> BenchResult {
+    let ios_per_task = QD_SWEEP_ITERS / qd as u64;
+    let label = format!("qd{qd}_read_4k");
 
-    let t0 = Instant::now();
-    let mut completed: u64 = 0;
-    let mut inflight = Vec::with_capacity(qd);
-
-    // Warm up: fill pipeline to QD.
-    for lba in 0..qd as u64 {
-        let handle = spawn({
-            // NOTE: In real code, share the device via Rc or pass fd directly.
-            // For brevity, we simulate by sleeping.
-            let _ = lba;
-            async move { Duration::from_micros(50) }
-        });
-        inflight.push(handle);
+    if ios_per_task == 0 {
+        return bench_result(&label, "nvme_read", 0, std::time::Duration::ZERO);
     }
 
-    // Drain completions and refill.
-    for lba in qd as u64..total_ios {
-        if let Some(h) = inflight.pop() {
-            let _latency = h.await;
-            completed += 1;
+    // Warmup: sequential reads on the main task.
+    let warmup_count = (WARMUP_ITERS / qd as u64).max(16);
+    for i in 0..warmup_count {
+        let lba = i % ns_size;
+        match nvme_read(&dev, lba, blocks_per_io).await {
+            Ok(_) => {}
+            Err(NvmeError::LbaOutOfRange { .. }) => break,
+            Err(e) => {
+                eprintln!("  Warmup error: {e}");
+                break;
+            }
         }
+    }
+
+    // Timed run: spawn `qd` tasks, each doing `ios_per_task` sequential reads
+    // from a distinct region of the namespace.
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(qd);
+
+    for task_id in 0..qd {
+        let d = dev.clone();
+        let start_lba = (task_id as u64 * ns_size / qd as u64) % ns_size;
+
         let handle = spawn(async move {
-            let _ = lba;
-            Duration::from_micros(50)
+            let mut completed = 0u64;
+            for i in 0..ios_per_task {
+                let lba = (start_lba + i * blocks_per_io as u64) % ns_size;
+                match nvme_read(&d, lba, blocks_per_io).await {
+                    Ok(_) => completed += 1,
+                    Err(NvmeError::LbaOutOfRange { .. }) => {
+                        // Wrap around if we hit the end.
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+            completed
         });
-        inflight.push(handle);
+        handles.push(handle);
     }
 
-    // Drain remaining.
-    for h in inflight {
-        let _ = h.await;
-        completed += 1;
+    let mut total_completed: u64 = 0;
+    for h in handles {
+        total_completed += h.await;
     }
-
     let elapsed = t0.elapsed();
-    let iops = completed as f64 / elapsed.as_secs_f64();
-    let throughput_mb = iops * blocks as f64 * 512.0 / 1024.0 / 1024.0; // Approx.
 
-    println!("  QD={qd}: {completed} IOs in {:.1}ms → {iops:.0} IOPS, ~{throughput_mb:.1} MiB/s",
-        elapsed.as_secs_f64() * 1000.0);
+    bench_result_with_throughput(&label, "nvme_read", total_completed, elapsed, 4096)
 }
