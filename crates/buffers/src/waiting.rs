@@ -8,7 +8,37 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use crate::fixed::FixedBufferPool;
 use crate::pool::{BufferPool, OwnedBuf, SharedBufferPool, acquire_buf};
+
+/// Ref-counted handle to the per-core `WaitingBufferPool<FixedBufferPool>`.
+pub type SharedWaitingPool = Rc<RefCell<WaitingBufferPool<FixedBufferPool>>>;
+
+thread_local! {
+    /// The current core's buffer pool (single source of truth).
+    /// Set by `core_main` after initializing the pool.
+    /// `current_buf_pool()` coerces from this to `SharedBufferPool`.
+    pub static CURRENT_WAITING_POOL: RefCell<Option<SharedWaitingPool>> = RefCell::new(None);
+}
+
+/// Get the current core's `SharedWaitingPool`.
+///
+/// # Panics
+/// Panics if called outside a monterey core thread.
+pub fn current_waiting_pool() -> SharedWaitingPool {
+    CURRENT_WAITING_POOL.with(|p| {
+        p.borrow()
+            .clone()
+            .expect("current_waiting_pool: not on a monterey core thread")
+    })
+}
+
+/// Acquire a buffer from the current core's waiting pool, suspending if
+/// the pool is exhausted until another task releases a buffer.
+pub fn acquire_buf_async() -> AcquireFuture<FixedBufferPool> {
+    let pool = current_waiting_pool();
+    WaitingBufferPool::acquire_async(pool)
+}
 
 /// Wraps any `BufferPool` and adds an async wait queue.
 /// When the pool is exhausted, `acquire_async()` suspends the calling task

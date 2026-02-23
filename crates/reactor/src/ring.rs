@@ -12,8 +12,9 @@ use io_uring::{squeue, cqueue, types};
 /// The main ring type — uses 128-byte SQEs for URING_CMD (NVMe passthrough)
 /// and 32-byte CQEs so that multishot/ZC RX completions can carry `big_cqe`.
 type MainRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry32>;
-/// The IOPOLL ring type — 128-byte SQEs for potential NVMe admin commands.
-type IoPollRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry>;
+/// The IOPOLL ring type — 128-byte SQEs for URING_CMD (NVMe passthrough),
+/// 32-byte CQEs required by the NVMe driver to carry completion status.
+type IoPollRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry32>;
 
 use monterey_buffers::BufferPool;
 
@@ -272,7 +273,7 @@ impl Reactor {
             let fixed = self
                 .fixed_files
                 .insert(fd)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "fixed file table full"))?;
+                .ok_or_else(|| io::Error::other("fixed file table full"))?;
             self.ring
                 .submitter()
                 .register_files_update(fixed.index(), &[fd])?;
@@ -292,7 +293,7 @@ impl Reactor {
             let fixed = self
                 .fixed_files
                 .insert(fd)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "fixed file table full"))?;
+                .ok_or_else(|| io::Error::other("fixed file table full"))?;
             self.ring
                 .submitter()
                 .register_files_update(fixed.index(), &[fd])?;
@@ -520,6 +521,22 @@ impl Reactor {
         self.ring.submit_and_wait(min)
     }
 
+    /// Submit pending IOPOLL SQEs and block until at least `min` completions.
+    ///
+    /// Combines SQE submission and completion waiting into a single
+    /// `io_uring_enter` syscall. Uses the kernel's IOPOLL mechanism:
+    /// `IORING_ENTER_GETEVENTS` causes the kernel to spin-poll the device's
+    /// completion queue, returning as soon as completions are ready
+    /// (microseconds for NVMe, not milliseconds).
+    pub fn submit_and_wait_iopoll(&mut self, min: usize) -> io::Result<usize> {
+        if let Some(ref mut iopoll) = self.iopoll_ring {
+            self.pending_iopoll_sqes = 0;
+            iopoll.submit_and_wait(min)
+        } else {
+            Ok(0)
+        }
+    }
+
     /// True if there are SQEs queued but not yet submitted on the main ring.
     pub fn has_pending(&self) -> bool {
         self.pending_sqes > 0
@@ -650,7 +667,7 @@ impl Reactor {
                         user_data: cqe.user_data(),
                         result: cqe.result(),
                         flags: cqe.flags(),
-                        big_cqe: [0; 2],
+                        big_cqe: *cqe.big_cqe(),
                     };
                     i += 1;
                 }
@@ -720,6 +737,12 @@ impl Reactor {
 
                 // Single-shot path: look up in slab (hot path, O(1)).
                 // The generation check inside store() rejects stale CQEs.
+                if slot_id.index >= 2560 {
+                    eprintln!(
+                        "[BUG] slab OOB: slot_id.index={} gen={} op={:?} user_data=0x{:016x} result={} flags=0x{:08x}",
+                        slot_id.index, slot_id.generation, op, raw.user_data, raw.result, raw.flags
+                    );
+                }
                 self.slab.store(slot_id, raw.result, raw.flags);
             }
         }

@@ -1,6 +1,6 @@
 //! NVMe passthrough submission via `IORING_OP_URING_CMD`.
 
-use monterey_buffers::{OwnedBuf, BufferRef, SharedBufferPool, acquire_buf};
+use monterey_buffers::{OwnedBuf, BufferRef, acquire_buf_async};
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
 use monterey_reactor::submit::YieldOnCompletion;
 
@@ -46,13 +46,19 @@ async fn nvme_passthru_inner(
             );
         }
 
-        let sqe = io_uring::opcode::UringCmd80::new(
+        let mut builder = io_uring::opcode::UringCmd80::new(
             io_uring::types::Fixed(fd.index()),
             cmd_type,
         )
-        .cmd(cmd_bytes)
-        .build()
-        .user_data(ud);
+        .cmd(cmd_bytes);
+
+        // Use registered buffers when available — tells the kernel to use
+        // pre-pinned DMA mappings instead of per-I/O page pin/unpin.
+        if let Some(b) = buf {
+            builder = builder.buf_index(Some(b.index()));
+        }
+
+        let sqe = builder.build().user_data(ud);
 
         if cmd_type == NVME_URING_CMD_IO && reactor.has_iopoll() {
             reactor.push_sqe128_iopoll(sqe);
@@ -103,9 +109,7 @@ pub async fn nvme_read(
     lba: u64,
     num_blocks: u16,
 ) -> Result<BufferRef, NvmeError> {
-    let buf_pool: SharedBufferPool = dev.buf_pool().clone();
-    let buf = acquire_buf(&buf_pool)
-        .ok_or(NvmeError::NoBufferAvailable)?;
+    let buf = acquire_buf_async().await;
 
     let cmd = NvmeCommand::read(dev.nsid(), lba, num_blocks);
     nvme_passthru(dev.fixed_fd(), cmd, Some(&buf)).await?;

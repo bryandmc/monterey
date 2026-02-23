@@ -16,10 +16,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 pub use pool::{BufferPool, OwnedBuf, BufferRef, SharedBufferPool, FixedBufSlice, acquire_buf,
-               CURRENT_BUF_POOL, current_buf_pool};
+               current_buf_pool};
 pub use fixed::FixedBufferPool;
 pub use provided::{ProvidedBufRing, ProvidedBufRef, ProvidedRingConfig};
-pub use waiting::WaitingBufferPool;
+pub use waiting::{WaitingBufferPool, SharedWaitingPool, CURRENT_WAITING_POOL,
+                   current_waiting_pool, acquire_buf_async, AcquireFuture};
 pub use aligned::AlignedBuffer;
 
 thread_local! {

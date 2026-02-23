@@ -42,8 +42,9 @@ pub use monterey_buffers::{
     BufferConfig, BufferPool, BufferRef, FixedBufSlice, OwnedBuf,
     FixedBufferPool,
     ProvidedBufRef, ProvidedBufRing, ProvidedRingConfig,
-    SharedBufferPool, acquire_buf,
-    WaitingBufferPool,
+    SharedBufferPool, acquire_buf, acquire_buf_async,
+    WaitingBufferPool, SharedWaitingPool, AcquireFuture,
+    current_waiting_pool, CURRENT_WAITING_POOL,
 };
 
 // Reactor / io_uring layer (low-level; most apps don't need these directly).
@@ -232,11 +233,12 @@ impl Runtime {
     ///
     /// Each thread:
     /// 1. Pins itself to a logical CPU.
-    /// 2. Allocates NUMA-local buffers.
-    /// 3. Initializes its `io_uring` rings.
-    /// 4. Registers buffers with the kernel.
-    /// 5. Publishes its ring fd and waits for all cores to do the same.
-    /// 6. Enters the event loop.
+    /// 2. Binds memory policy to the local NUMA node.
+    /// 3. Allocates and pre-faults fixed buffers on local memory.
+    /// 4. Initializes its `io_uring` rings and registers buffers.
+    /// 5. Resets the NUMA memory policy.
+    /// 6. Publishes its ring fd and waits for all cores to do the same.
+    /// 7. Enters the event loop.
     ///
     /// Returns a `RuntimeHandle` for external task spawning and a
     /// `RuntimeJoinHandle` to wait for all cores to exit.

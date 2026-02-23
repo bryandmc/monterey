@@ -220,6 +220,7 @@ name = "monterey-executor"
 version = "0.1.0"
 dependencies = [
  "io-uring",
+ "libc",
  "monterey-buffers",
  "monterey-reactor",
  "nix",
