@@ -67,7 +67,7 @@ impl ProvidedBufRing {
                 std::ptr::null_mut(),
                 ring_mmap_len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE,
                 -1,
                 0,
             )
@@ -86,7 +86,7 @@ impl ProvidedBufRing {
                 std::ptr::null_mut(),
                 buf_mmap_len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE,
+                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE,
                 -1,
                 0,
             )
