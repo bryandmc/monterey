@@ -56,6 +56,9 @@ COLORS = {
     "sqpoll_net_conc":    "#E8963E",
     "sqpoll_timer":       "#9B59B6",
     "sqpoll_timer_conc":  "#50C878",
+    "sync_uncontended":   "#E8963E",
+    "sync_contended":     "#E05555",
+    "sync_signal":        "#9B59B6",
 }
 
 DEFAULT_COLOR = "#888888"
@@ -90,6 +93,10 @@ def _bar_color(category: str, name: str) -> str:
         if name.startswith("sqpoll_"):
             return "#4A90D9"  # blue for SQPOLL
         return "#E05555"      # red for default
+    if category.startswith("sync_"):
+        if "futex" in name or "condvar" in name:
+            return "#4A90D9"  # blue for futex-backed
+        return "#E05555"      # red for userspace
     return COLORS.get(category, DEFAULT_COLOR)
 
 
@@ -141,6 +148,9 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> s
         "sqpoll_net_conc": "sqpoll_net_conc: default (red) vs SQPOLL (blue) — 32 concurrent TCP connections",
         "sqpoll_timer": "sqpoll_timer: default (red) vs SQPOLL (blue) — serial sleep(50µs)",
         "sqpoll_timer_conc": "sqpoll_timer_conc: default (red) vs SQPOLL (blue) — 64 concurrent sleep(50µs)",
+        "sync_uncontended": "sync_uncontended: userspace (red) vs futex (blue) — uncontended lock/unlock",
+        "sync_contended": "sync_contended: userspace (red) vs futex (blue) — contended lock",
+        "sync_signal": "sync_signal: userspace Notify (red) vs futex Condvar (blue) — ping-pong",
     }
     title = TITLES.get(category, category)
     lines.append(

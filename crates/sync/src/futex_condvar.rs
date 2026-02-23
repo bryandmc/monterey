@@ -6,6 +6,7 @@ use monterey_reactor::{CURRENT_REACTOR, OpType};
 use monterey_reactor::submit::YieldOnCompletion;
 
 use crate::futex_mutex::FutexMutexGuard;
+use crate::futex_wake_io_uring;
 
 /// Kernel futex-backed condition variable.
 ///
@@ -65,33 +66,13 @@ impl FutexCondvar {
     /// Wake one waiting task.
     pub fn notify_one(&self) {
         self.futex_word.fetch_add(1, Ordering::SeqCst);
-        unsafe {
-            libc::syscall(
-                libc::SYS_futex,
-                self.futex_word.as_ptr(),
-                libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-                1i32,
-                0usize,
-                0usize,
-                0u32,
-            );
-        }
+        futex_wake_io_uring(self.futex_word.as_ptr(), 1);
     }
 
     /// Wake all waiting tasks.
     pub fn notify_all(&self) {
         self.futex_word.fetch_add(1, Ordering::SeqCst);
-        unsafe {
-            libc::syscall(
-                libc::SYS_futex,
-                self.futex_word.as_ptr(),
-                libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-                i32::MAX,
-                0usize,
-                0usize,
-                0u32,
-            );
-        }
+        futex_wake_io_uring(self.futex_word.as_ptr(), i32::MAX as u64);
     }
 }
 

@@ -1,6 +1,6 @@
 //! Kernel futex-backed async mutex.
 //!
-//! Uses `IORING_OP_FUTEX_WAIT` to sleep and `FUTEX_WAKE` to wake.
+//! Uses `IORING_OP_FUTEX_WAIT` to sleep and `IORING_OP_FUTEX_WAKE` to wake.
 //! `Send + Sync` — can be used across cores (unlike the userspace `Mutex`).
 //! For same-core-only use, prefer `Mutex` which is faster.
 
@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use monterey_reactor::{CURRENT_REACTOR, OpType};
 use monterey_reactor::submit::YieldOnCompletion;
+
+use crate::futex_wake_io_uring;
 
 /// Kernel futex-backed async mutex.
 ///
@@ -74,19 +76,7 @@ impl<T> FutexMutex<T> {
         // Swap to 0; if old value was 2 (waiters), wake one.
         let old = self.futex_word.swap(0, Ordering::Release);
         if old == 2 {
-            // Wake one waiter via FUTEX_WAKE (cheap raw syscall; no io_uring
-            // overhead needed for the wake path).
-            unsafe {
-                libc::syscall(
-                    libc::SYS_futex,
-                    self.futex_word.as_ptr(),
-                    libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-                    1i32, // wake one
-                    0usize,
-                    0usize,
-                    0u32,
-                );
-            }
+            futex_wake_io_uring(self.futex_word.as_ptr(), 1);
         }
     }
 }
