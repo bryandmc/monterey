@@ -2,14 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use monterey_buffers::{SharedBufferPool, current_buf_pool, acquire_buf};
+use monterey_buffers::{SharedBufferPool, current_buf_pool};
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
-use crate::command::NvmeCommand;
+use crate::command::{NvmeCommand, NVME_IOCTL_ADMIN_CMD};
 use crate::error::NvmeError;
 use crate::params::NvmeDeviceParams;
-use crate::passthru::nvme_admin_passthru;
 
 /// An opened NVMe device ready for passthrough I/O.
 ///
@@ -74,23 +73,27 @@ impl NvmeDevice {
         })
         .map_err(NvmeError::KernelError)?[0];
 
-        // ── Identify Namespace ────────────────────────────────────────────────
+        // ── Identify Namespace via ioctl ────────────────────────────────────
         //
-        // Get the core's buffer pool and borrow a buffer to receive the
-        // 4096-byte identify data.
+        // The namespace generic device (/dev/ngXnY) does not support admin
+        // commands via IORING_OP_URING_CMD — only I/O commands are accepted
+        // through uring_cmd. Use a synchronous ioctl for this one-time setup.
         let buf_pool = current_buf_pool();
         let nsid = 1u32;
-        let id_buf = acquire_buf(&buf_pool)
-            .ok_or(NvmeError::NoBufferAvailable)?;
+        let mut identify_buf = vec![0u8; 4096];
+        let mut cmd = NvmeCommand::admin_identify_ns(nsid);
+        cmd.addr = identify_buf.as_mut_ptr() as u64;
+        cmd.data_len = 4096;
 
-        let id_cmd = NvmeCommand::admin_identify_ns(nsid);
-        nvme_admin_passthru(fixed_fd, id_cmd, Some(&id_buf)).await?;
-
-        // Parse the returned 4096-byte Identify Namespace data structure.
-        let identify_data: &[u8] = unsafe {
-            std::slice::from_raw_parts(id_buf.as_ptr() as *const u8, id_buf.capacity())
+        let ret = unsafe {
+            libc::ioctl(raw_fd, NVME_IOCTL_ADMIN_CMD, &cmd)
         };
-        let params = NvmeDeviceParams::from_identify_namespace(identify_data);
+        if ret != 0 {
+            unsafe { libc::close(raw_fd) };
+            return Err(NvmeError::KernelError(std::io::Error::last_os_error()));
+        }
+
+        let params = NvmeDeviceParams::from_identify_namespace(&identify_buf);
 
         Ok(Self {
             path: path.to_path_buf(),

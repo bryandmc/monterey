@@ -118,9 +118,21 @@ impl NvmeCommand {
 }
 
 /// io_uring `URING_CMD` subcommand codes for NVMe.
-pub const NVME_URING_CMD_IO: u32 = 0x44;
-pub const NVME_URING_CMD_IO_VEC: u32 = 0x45;
-pub const NVME_URING_CMD_ADMIN: u32 = 0x40;
+///
+/// These are `_IOWR('N', nr, struct nvme_uring_cmd)` ioctl numbers from
+/// `<linux/nvme_ioctl.h>`. The kernel's NVMe uring_cmd handler dispatches
+/// on these values directly.
+pub const NVME_URING_CMD_IO: u32 = 0xC048_4E80;
+pub const NVME_URING_CMD_IO_VEC: u32 = 0xC048_4E81;
+pub const NVME_URING_CMD_ADMIN: u32 = 0xC048_4E82;
+
+/// Synchronous ioctl for NVMe admin passthrough.
+///
+/// `_IOWR('N', 0x41, struct nvme_passthru_cmd)` — works on both controller
+/// (`/dev/nvmeX`) and namespace (`/dev/ngXnY`) character devices. Used for
+/// one-time setup commands (Identify) since namespace devices do not support
+/// admin commands via `IORING_OP_URING_CMD`.
+pub const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xC048_4E41;
 
 #[cfg(test)]
 mod tests {
