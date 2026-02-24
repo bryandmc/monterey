@@ -206,6 +206,14 @@ impl FixedBufSlice {
         Self { ptr: buf.ptr, len, index: buf.index }
     }
 
+    /// Create a slice from a `DetachedBuf` (provided-ring buffer).
+    ///
+    /// The returned slice borrows the `DetachedBuf` — the caller must ensure
+    /// the `DetachedBuf` outlives any SQE that references this slice.
+    pub fn from_detached(buf: &crate::provided::DetachedBuf) -> Self {
+        Self { ptr: buf.as_ptr(), len: buf.len(), index: buf.fixed_index() }
+    }
+
     /// View the data.
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }

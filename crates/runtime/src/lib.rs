@@ -41,7 +41,7 @@ pub use monterey_buffers::{
     AlignedBuffer,
     BufferConfig, BufferPool, BufferRef, FixedBufSlice, OwnedBuf,
     FixedBufferPool,
-    ProvidedBufRef, ProvidedBufRing, ProvidedRingConfig,
+    ProvidedBufRef, ProvidedBufRing, DetachedBuf,
     SharedBufferPool, acquire_buf, acquire_buf_async,
     WaitingBufferPool, SharedWaitingPool, AcquireFuture,
     current_waiting_pool, CURRENT_WAITING_POOL,
@@ -107,8 +107,8 @@ pub use monterey_sync::{
 
 // Filesystem.
 pub use monterey_fs::{
-    open, read, read_direct, readv, readv_direct, write_direct, writev, writev_direct,
-    fsync, fdatasync, OpenFlags,
+    open, read, read_direct, readv, readv_direct, write_direct, write_provided,
+    writev, writev_direct, fsync, fdatasync, OpenFlags,
     rename, mkdir, unlink, rmdir, statx, StatxMask,
     pipe, splice, tee, SpliceFlags,
 };

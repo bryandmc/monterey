@@ -4,31 +4,11 @@
 //! at completion time (multishot recv, variable-length reads).
 
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use io_uring::types::BufRingEntry;
-
-/// Configuration for a provided buffer ring.
-#[derive(Clone, Debug)]
-pub struct ProvidedRingConfig {
-    /// Ring size (must be a power of 2). Default: 256.
-    pub entries: u16,
-    /// Size per buffer in bytes. Default: 4096.
-    pub buf_size: usize,
-    /// Buffer group identifier used in SQEs. Default: 0.
-    pub group_id: u16,
-}
-
-impl Default for ProvidedRingConfig {
-    fn default() -> Self {
-        Self {
-            entries: 256,
-            buf_size: 4096,
-            group_id: 0,
-        }
-    }
-}
 
 /// A registered provided buffer ring.
 ///
@@ -36,7 +16,9 @@ impl Default for ProvidedRingConfig {
 /// eliminating the need to pre-assign buffers before submitting SQEs.
 /// Primarily used for multishot recv operations.
 pub struct ProvidedBufRing {
-    config: ProvidedRingConfig,
+    entries: u16,
+    buf_size: usize,
+    group_id: u16,
     /// mmap'd ring entries (array of `BufRingEntry`).
     ring_ptr: *mut BufRingEntry,
     ring_mmap_len: usize,
@@ -54,12 +36,12 @@ impl ProvidedBufRing {
     ///
     /// This does NOT register with the kernel — call `Reactor::register_buf_ring()`
     /// after construction, then `fill_initial()`.
-    pub fn new(config: ProvidedRingConfig) -> std::io::Result<Self> {
-        let entries = config.entries as usize;
+    pub fn new(entries: u16, buf_size: usize, group_id: u16) -> std::io::Result<Self> {
+        let entry_count = entries as usize;
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
 
         // Ring entries: entries * size_of::<BufRingEntry>(), page-aligned.
-        let ring_size = entries * std::mem::size_of::<BufRingEntry>();
+        let ring_size = entry_count * std::mem::size_of::<BufRingEntry>();
         let ring_mmap_len = (ring_size + page_size - 1) & !(page_size - 1);
 
         let ring_ptr = unsafe {
@@ -78,7 +60,7 @@ impl ProvidedBufRing {
         let ring_ptr = ring_ptr as *mut BufRingEntry;
 
         // Buffer data: entries * buf_size, page-aligned.
-        let buf_mmap_len_raw = entries * config.buf_size;
+        let buf_mmap_len_raw = entry_count * buf_size;
         let buf_mmap_len = (buf_mmap_len_raw + page_size - 1) & !(page_size - 1);
 
         let buf_base = unsafe {
@@ -102,7 +84,9 @@ impl ProvidedBufRing {
         let tail = unsafe { BufRingEntry::tail(ring_ptr) } as *const AtomicU16;
 
         Ok(Self {
-            config,
+            entries,
+            buf_size,
+            group_id,
             ring_ptr,
             ring_mmap_len,
             buf_base,
@@ -116,16 +100,16 @@ impl ProvidedBufRing {
     ///
     /// Must be called after kernel registration (`register_buf_ring`).
     pub fn fill_initial(&self) {
-        let entries = self.config.entries as usize;
-        for i in 0..entries {
+        let count = self.entries as usize;
+        for i in 0..count {
             let entry = unsafe { &mut *self.ring_ptr.add(i) };
-            entry.set_addr(self.buf_base as u64 + (i * self.config.buf_size) as u64);
-            entry.set_len(self.config.buf_size as u32);
+            entry.set_addr(self.buf_base as u64 + (i * self.buf_size) as u64);
+            entry.set_len(self.buf_size as u32);
             entry.set_bid(i as u16);
         }
         // Make all entries visible to the kernel.
         let tail = unsafe { &*self.tail };
-        tail.store(entries as u16, Ordering::Release);
+        tail.store(count as u16, Ordering::Release);
     }
 
     /// The base address of the ring for kernel registration.
@@ -135,34 +119,34 @@ impl ProvidedBufRing {
 
     /// The number of entries in the ring.
     pub fn entries(&self) -> u16 {
-        self.config.entries
+        self.entries
     }
 
     /// The group ID for use in SQEs.
     pub fn group_id(&self) -> u16 {
-        self.config.group_id
+        self.group_id
     }
 
     /// The configured buffer size.
     pub fn buf_size(&self) -> usize {
-        self.config.buf_size
+        self.buf_size
     }
 
     /// Get the pointer to a specific buffer by its buffer ID.
     pub fn buf_ptr(&self, buf_id: u16) -> *const u8 {
         debug_assert!(
-            buf_id < self.config.entries,
+            buf_id < self.entries,
             "buf_id {buf_id} out of range (entries: {})",
-            self.config.entries,
+            self.entries,
         );
         // SAFETY: buf_id is validated by the debug_assert above; in release
         // builds the kernel guarantees buf_id < entries for provided-buffer CQEs.
-        unsafe { self.buf_base.add(buf_id as usize * self.config.buf_size) }
+        unsafe { self.buf_base.add(buf_id as usize * self.buf_size) }
     }
 
     /// Return a buffer to the ring for reuse by the kernel.
     pub fn recycle(&self, buf_id: u16) {
-        let entries = self.config.entries as u16;
+        let entries = self.entries;
         let tail = unsafe { &*self.tail };
 
         // Load current tail.
@@ -171,12 +155,25 @@ impl ProvidedBufRing {
 
         // Write the entry at tail % entries.
         let entry = unsafe { &mut *self.ring_ptr.add(ring_idx) };
-        entry.set_addr(self.buf_base as u64 + (buf_id as usize * self.config.buf_size) as u64);
-        entry.set_len(self.config.buf_size as u32);
+        entry.set_addr(self.buf_base as u64 + (buf_id as usize * self.buf_size) as u64);
+        entry.set_len(self.buf_size as u32);
         entry.set_bid(buf_id);
 
         // Advance tail.
         tail.store(cur_tail.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Build iovec entries for this ring's buffers (for combined `IORING_REGISTER_BUFFERS`).
+    ///
+    /// Returns one iovec per buffer, suitable for inclusion in the combined
+    /// fixed-buffer registration alongside the large-tier iovecs.
+    pub fn as_iovecs(&self) -> Vec<libc::iovec> {
+        (0..self.entries as usize)
+            .map(|i| libc::iovec {
+                iov_base: unsafe { self.buf_base.add(i * self.buf_size) } as *mut _,
+                iov_len: self.buf_size,
+            })
+            .collect()
     }
 }
 
@@ -226,6 +223,35 @@ impl ProvidedBufRef {
     pub fn buf_id(&self) -> u16 {
         self.buf_id
     }
+
+    /// Fixed buffer index for `WriteFixed`/`ReadFixed`.
+    ///
+    /// Equals `buf_id` because the provided ring's buffers occupy indexes
+    /// `0..ring_count` in the combined `IORING_REGISTER_BUFFERS` table.
+    pub fn fixed_index(&self) -> u16 {
+        self.buf_id
+    }
+
+    /// Raw pointer to the buffer data (for constructing SQEs).
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    /// Detach from the provided ring without recycling.
+    ///
+    /// The caller is responsible for using the buffer (e.g., in `WriteFixed`)
+    /// and then dropping the `DetachedBuf` to recycle it back to the ring.
+    pub fn detach(self) -> DetachedBuf {
+        let buf = ManuallyDrop::new(self);
+        DetachedBuf {
+            // SAFETY: We move ownership out of ManuallyDrop, which prevents
+            // ProvidedBufRef::drop from running (which would recycle the buffer).
+            ring: unsafe { std::ptr::read(&buf.ring) },
+            ptr: buf.ptr,
+            len: buf.len,
+            buf_id: buf.buf_id,
+        }
+    }
 }
 
 impl Drop for ProvidedBufRef {
@@ -240,26 +266,72 @@ impl AsRef<[u8]> for ProvidedBufRef {
     }
 }
 
+/// A provided-ring buffer detached from automatic recycling.
+///
+/// Created by [`ProvidedBufRef::detach()`]. Holds a buffer that was received
+/// from the kernel (e.g., via multishot recv) without recycling it on drop of
+/// the original `ProvidedBufRef`. Instead, the buffer is recycled when this
+/// `DetachedBuf` is dropped — typically after a `WriteFixed` SQE completes.
+///
+/// This enables zero-copy recv→write: receive into a provided ring buffer,
+/// detach it, write it to a file via `WriteFixed` using `fixed_index()`,
+/// then drop to recycle.
+pub struct DetachedBuf {
+    ring: Rc<ProvidedBufRing>,
+    ptr: *const u8,
+    len: usize,
+    buf_id: u16,
+}
+
+impl DetachedBuf {
+    /// Fixed buffer index for `WriteFixed`/`ReadFixed`.
+    ///
+    /// Equals `buf_id` because the provided ring's buffers occupy indexes
+    /// `0..ring_count` in the combined `IORING_REGISTER_BUFFERS` table.
+    pub fn fixed_index(&self) -> u16 {
+        self.buf_id
+    }
+
+    /// Raw pointer to the buffer data (for constructing SQEs).
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
+
+    /// View the buffer data.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr and len come from the kernel's CQE completion,
+        // and the buffer memory is valid for the lifetime of the ring.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Drop for DetachedBuf {
+    fn drop(&mut self) {
+        self.ring.recycle(self.buf_id);
+    }
+}
+
+impl AsRef<[u8]> for DetachedBuf {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn provided_ring_config_default() {
-        let config = ProvidedRingConfig::default();
-        assert_eq!(config.entries, 256);
-        assert_eq!(config.buf_size, 4096);
-        assert_eq!(config.group_id, 0);
-    }
-
-    #[test]
     fn provided_buf_ring_new_and_fill() {
-        let config = ProvidedRingConfig {
-            entries: 16,
-            buf_size: 4096,
-            group_id: 3,
-        };
-        let ring = ProvidedBufRing::new(config).unwrap();
+        let ring = ProvidedBufRing::new(16, 4096, 3).unwrap();
         assert_eq!(ring.group_id(), 3);
         assert_eq!(ring.buf_size(), 4096);
         assert_eq!(ring.entries(), 16);
@@ -276,12 +348,7 @@ mod tests {
 
     #[test]
     fn provided_buf_ref_from_cqe_and_drop_recycles() {
-        let config = ProvidedRingConfig {
-            entries: 4,
-            buf_size: 128,
-            group_id: 0,
-        };
-        let ring = Rc::new(ProvidedBufRing::new(config).unwrap());
+        let ring = Rc::new(ProvidedBufRing::new(4, 128, 0).unwrap());
         ring.fill_initial();
 
         // Read current tail before creating a ref.
@@ -292,11 +359,50 @@ mod tests {
             let bref = ProvidedBufRef::from_cqe(ring.clone(), 64, 2);
             assert_eq!(bref.len(), 64);
             assert_eq!(bref.buf_id(), 2);
+            assert_eq!(bref.fixed_index(), 2);
             assert!(!bref.is_empty());
             // Drop will recycle.
         }
 
         let tail_after = tail.load(Ordering::Acquire);
         assert_eq!(tail_after, tail_before.wrapping_add(1));
+    }
+
+    #[test]
+    fn provided_buf_ring_as_iovecs() {
+        let ring = ProvidedBufRing::new(4, 128, 0).unwrap();
+        let iovecs = ring.as_iovecs();
+        assert_eq!(iovecs.len(), 4);
+        for (i, iov) in iovecs.iter().enumerate() {
+            let expected = unsafe { ring.buf_base.add(i * 128) };
+            assert_eq!(iov.iov_base as *const u8, expected);
+            assert_eq!(iov.iov_len, 128);
+        }
+    }
+
+    #[test]
+    fn detach_prevents_recycle_until_drop() {
+        let ring = Rc::new(ProvidedBufRing::new(4, 128, 0).unwrap());
+        ring.fill_initial();
+
+        let tail = unsafe { &*(ring.tail) };
+        let tail_before = tail.load(Ordering::Acquire);
+
+        let bref = ProvidedBufRef::from_cqe(ring.clone(), 64, 1);
+        let detached = bref.detach();
+
+        // ProvidedBufRef was consumed without recycling.
+        let tail_after_detach = tail.load(Ordering::Acquire);
+        assert_eq!(tail_after_detach, tail_before, "detach should not recycle");
+
+        assert_eq!(detached.len(), 64);
+        assert_eq!(detached.fixed_index(), 1);
+        assert_eq!(detached.as_slice().len(), 64);
+        assert!(!detached.is_empty());
+
+        // Drop the DetachedBuf — now it should recycle.
+        drop(detached);
+        let tail_after_drop = tail.load(Ordering::Acquire);
+        assert_eq!(tail_after_drop, tail_before.wrapping_add(1));
     }
 }

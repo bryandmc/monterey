@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn waiting_pool_acquire_immediate() {
-        let inner = FixedBufferPool::new_shared(&small_config());
+        let inner = FixedBufferPool::new_shared(&small_config(), 0);
         let pool = WaitingBufferPool::new(inner);
         let mut fut = WaitingBufferPool::acquire_async(pool);
         match poll_once(&mut fut) {
@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn waiting_pool_acquire_pending_then_ready() {
-        let inner = FixedBufferPool::new_shared(&small_config());
+        let inner = FixedBufferPool::new_shared(&small_config(), 0);
         let pool = WaitingBufferPool::new(inner);
         // Acquire both buffers.
         let shared: SharedBufferPool = pool.clone();

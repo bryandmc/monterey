@@ -311,22 +311,29 @@ impl Reactor {
     /// After this call, buffers in the pool can be referenced by index in SQEs.
     pub fn register_buffers(&mut self, pool: &dyn BufferPool) -> io::Result<()> {
         let iovecs = pool.as_iovecs();
-        let iov_vec: Vec<_> = iovecs
-            .iter()
-            .map(|v| libc::iovec {
-                iov_base: v.iov_base,
-                iov_len: v.iov_len,
-            })
-            .collect();
-        // SAFETY: iovecs are valid for the lifetime of the pool.
+        self.register_buffers_raw(&iovecs)
+    }
+
+    /// Register a pre-built iovec array with both rings.
+    ///
+    /// Used by the tiered buffer system to register a combined array
+    /// containing both provided-ring (small) and fixed-pool (large) buffers
+    /// in a single `IORING_REGISTER_BUFFERS` call.
+    ///
+    /// # Safety (caller contract)
+    ///
+    /// The memory backing each iovec must remain valid until
+    /// `unregister_buffers()` is called or the ring is destroyed.
+    pub fn register_buffers_raw(&mut self, iovecs: &[libc::iovec]) -> io::Result<()> {
+        // SAFETY: iovecs are valid for the lifetime of the pools (caller contract).
         unsafe {
-            self.ring.submitter().register_buffers(&iov_vec)?;
+            self.ring.submitter().register_buffers(iovecs)?;
         }
         // Mirror to IOPOLL ring so ReadFixed/WriteFixed work on both rings.
         if let Some(ref iopoll) = self.iopoll_ring {
-            // SAFETY: same iovecs as above — valid for the lifetime of the pool.
+            // SAFETY: same iovecs — valid for the lifetime of the pools.
             unsafe {
-                iopoll.submitter().register_buffers(&iov_vec)?;
+                iopoll.submitter().register_buffers(iovecs)?;
             }
         }
         Ok(())

@@ -41,21 +41,30 @@ pub fn core_main(
     let numa_node = numa_node_for_cpu(config.physical_core);
     let _numa = NumaLocalPolicy::bind(numa_node);
 
-    // 3. Allocate fixed buffers and pre-fault pages on local NUMA node.
-    let fixed_pool = FixedBufferPool::new_shared(&config.buffers);
+    // 3. Allocate pools (NUMA-local: MAP_POPULATE + MPOL_BIND active).
+    let fixed_pool = FixedBufferPool::new_shared(&config.buffers, config.buffers.ring_count);
     prefault_pool(&fixed_pool);
 
-    // 4. Initialize io_uring reactor.
+    let provided_ring = ProvidedBufRing::new(
+        config.buffers.ring_count,
+        config.buffers.ring_buf_size,
+        config.buffers.ring_group_id,
+    )
+    .expect("provided buffer ring allocation failed");
+
+    // 4. Build combined iovec array and register with both rings.
+    //    Indexes 0..ring_count          → provided ring (small, network recv)
+    //    Indexes ring_count..total      → fixed pool (large, file/NVMe I/O)
+    let mut combined_iovecs = provided_ring.as_iovecs();
+    combined_iovecs.extend(fixed_pool.borrow().as_iovecs());
+
     let mut reactor = Reactor::new(config.core_id, &config.ring)
         .expect("io_uring init failed");
     reactor
-        .register_buffers(&*fixed_pool.borrow())
-        .expect("buffer registration failed");
+        .register_buffers_raw(&combined_iovecs)
+        .expect("combined buffer registration failed");
 
-    // 4b. Initialize provided buffer ring (MAP_POPULATE in mmap forces
-    //     immediate page allocation under the active NUMA policy).
-    let provided_ring = ProvidedBufRing::new(config.buffers.provided_ring.clone())
-        .expect("provided buffer ring allocation failed");
+    // 4b. Register the provided buffer ring structure (separate from REGISTER_BUFFERS).
     reactor
         .register_buf_ring(
             provided_ring.ring_addr(),

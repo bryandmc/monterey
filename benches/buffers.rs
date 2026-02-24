@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    BufferConfig, FixedFd, LinkedChain, OwnedBuf, ProvidedRingConfig, RingConfig, Runtime,
+    BufferConfig, FixedFd, LinkedChain, OwnedBuf, RingConfig, Runtime,
     RuntimeConfig, CURRENT_REACTOR,
     accept_once, acquire_buf, close, current_buf_pool, open, recv_once, send, shutdown,
     spawn, tcp_connect, tcp_listen,
@@ -46,11 +46,7 @@ fn main() {
         buffers: BufferConfig {
             fixed_buf_size: BUF_SIZE,
             alignment: 4096,
-            provided_ring: ProvidedRingConfig {
-                entries: 256,
-                buf_size: BUF_SIZE,
-                group_id: 0,
-            },
+            ring_buf_size: BUF_SIZE,
             ..BufferConfig::default()
         },
         ring: RingConfig {

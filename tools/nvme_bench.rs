@@ -178,7 +178,7 @@ async fn bench_core(cfg: std::sync::Arc<BenchConfig>) {
 
     // Create a per-core buffer pool.
     let buf_config = BufferConfig::default();
-    let buf_pool_rc = FixedBufferPool::new_shared(&buf_config);
+    let buf_pool_rc = FixedBufferPool::new_shared(&buf_config, buf_config.ring_count);
     let buf_pool: SharedBufferPool = buf_pool_rc.clone();
 
     let dev = match NvmeDevice::open(&cfg.device).await {

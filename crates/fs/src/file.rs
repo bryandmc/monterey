@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use monterey_buffers::{OwnedBuf, BufferRef};
+use monterey_buffers::{OwnedBuf, BufferRef, DetachedBuf};
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
@@ -394,6 +394,49 @@ pub async fn writev_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> 
 
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     Ok(check_io_result(result)? as usize)
+}
+
+/// Zero-copy write from a provided-ring buffer.
+///
+/// Writes the contents of a [`DetachedBuf`] (obtained via
+/// [`ProvidedBufRef::detach()`]) to the file using `IORING_OP_WRITE_FIXED`.
+/// The buffer's `fixed_index()` maps directly to its position in the combined
+/// `IORING_REGISTER_BUFFERS` table, enabling zero-copy recv→write.
+///
+/// The `DetachedBuf` is recycled back to the provided ring when dropped
+/// (after the write completes).
+///
+/// Submitted on the main ring (suitable for page-cache-backed writes).
+pub async fn write_provided(
+    fd: FixedFd,
+    offset: u64,
+    buf: DetachedBuf,
+) -> io::Result<usize> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("write_provided: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::WriteFixed::new(
+            io_uring::types::Fixed(fd.index()),
+            buf.as_ptr(),
+            buf.len() as u32,
+            buf.fixed_index(),
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    let written = check_io_result(result)? as usize;
+    // buf drops here → DetachedBuf::drop → buffer recycled to provided ring
+    drop(buf);
+    Ok(written)
 }
 
 /// fsync via io_uring.

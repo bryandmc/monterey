@@ -1,10 +1,10 @@
 //! Buffer management for the monterey runtime.
 //!
-//! Provides two buffer systems:
-//! - **Fixed registered buffers** (`FixedBufferPool`): pre-allocated, kernel-pinned
-//!   buffers used for NVMe passthrough and O_DIRECT I/O.
-//! - **Provided buffer rings** (`ProvidedBufRing`): kernel-selected buffers for
-//!   network recv and multishot operations.
+//! Provides two buffer tiers registered in a single `IORING_REGISTER_BUFFERS` call:
+//! - **Small tier** (`ProvidedBufRing`): kernel-selected buffers for network recv
+//!   and multishot operations. Indexes `0..ring_count`.
+//! - **Large tier** (`FixedBufferPool`): pre-allocated, kernel-pinned buffers
+//!   for NVMe passthrough and O_DIRECT I/O. Indexes `ring_count..total`.
 
 pub mod aligned;
 pub mod fixed;
@@ -18,7 +18,7 @@ use std::rc::Rc;
 pub use pool::{BufferPool, OwnedBuf, BufferRef, SharedBufferPool, FixedBufSlice, acquire_buf,
                current_buf_pool};
 pub use fixed::FixedBufferPool;
-pub use provided::{ProvidedBufRing, ProvidedBufRef, ProvidedRingConfig};
+pub use provided::{ProvidedBufRing, ProvidedBufRef, DetachedBuf};
 pub use waiting::{WaitingBufferPool, SharedWaitingPool, CURRENT_WAITING_POOL,
                    current_waiting_pool, acquire_buf_async, AcquireFuture};
 pub use aligned::AlignedBuffer;
@@ -41,32 +41,38 @@ pub fn current_provided_ring() -> Rc<ProvidedBufRing> {
     })
 }
 
-/// Configuration for the per-core buffer system.
+/// Configuration for the per-core tiered buffer system.
+///
+/// Two tiers share a single `IORING_REGISTER_BUFFERS` registration:
+/// - **Large tier** (fixed pool): indexes `ring_count..ring_count+fixed_count`
+/// - **Small tier** (provided ring): indexes `0..ring_count`
 #[derive(Clone, Debug)]
 pub struct BufferConfig {
-    /// Number of fixed buffers per core. Default: 256.
+    /// Number of large fixed buffers per core. Default: 64.
     pub fixed_count: usize,
-    /// Size of each fixed buffer in bytes. Should be aligned to LBA size.
+    /// Size of each large fixed buffer in bytes. Should be aligned to LBA size.
     /// Cannot exceed MDTS. Default: 128 KiB.
     pub fixed_buf_size: usize,
     /// Alignment for fixed buffers. Must match device LBA size.
     /// Default: 4096 (covers both 512-byte and 4K LBA devices).
     pub alignment: usize,
-    /// Provided buffer ring configuration.
-    pub provided_ring: ProvidedRingConfig,
+    /// Number of provided ring buffers (must be a power of 2). Default: 256.
+    pub ring_count: u16,
+    /// Size of each provided ring buffer in bytes. Default: 4096.
+    pub ring_buf_size: usize,
+    /// Buffer group identifier used in SQEs. Default: 0.
+    pub ring_group_id: u16,
 }
 
 impl Default for BufferConfig {
     fn default() -> Self {
         Self {
-            fixed_count: 256,
+            fixed_count: 64,
             fixed_buf_size: 128 * 1024,
             alignment: 4096,
-            provided_ring: ProvidedRingConfig {
-                entries: 256,
-                buf_size: 4096,
-                group_id: 0,
-            },
+            ring_count: 256,
+            ring_buf_size: 4096,
+            ring_group_id: 0,
         }
     }
 }
