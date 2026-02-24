@@ -5,6 +5,7 @@ use std::task::Context;
 
 use crate::task::{Task, TaskId, TaskState};
 use crate::scheduler::Scheduler;
+use crate::typed_msg::TypedEnvelope;
 use crate::waker::{create_waker, PENDING_WAKES, CURRENT_TASK_ID};
 
 /// Per-core async task executor.
@@ -18,6 +19,8 @@ pub struct Executor {
     pub(crate) task_count: usize,
     /// Handler for application-level cross-core messages (64-bit payloads).
     pub(crate) app_message_handler: Option<Box<dyn Fn(u64)>>,
+    /// Handler for typed cross-core messages ([`TypedEnvelope`] payloads).
+    pub(crate) typed_message_handler: Option<Box<dyn Fn(TypedEnvelope)>>,
     /// Flag set when shutdown has been requested.
     pub(crate) shutdown: bool,
 }
@@ -30,6 +33,7 @@ impl Executor {
             scheduler,
             task_count: 0,
             app_message_handler: None,
+            typed_message_handler: None,
             shutdown: false,
         }
     }
@@ -90,6 +94,19 @@ impl Executor {
                 // Shutdown
                 self.initiate_shutdown();
             }
+            5 => {
+                // TypedMessage — payload is a pointer to a heap-allocated TypedEnvelope.
+                // SAFETY: the sender Box::into_raw'd this envelope.
+                let envelope: Box<TypedEnvelope> = unsafe {
+                    Box::from_raw(payload as *mut TypedEnvelope)
+                };
+                if let Some(ref handler) = self.typed_message_handler {
+                    handler(*envelope);
+                } else {
+                    // No handler registered — drop the contained message to avoid leaks.
+                    unsafe { envelope.drop_data(); }
+                }
+            }
             _ => {
                 // Unknown message type — ignore.
             }
@@ -102,6 +119,10 @@ impl Executor {
 
     pub fn set_app_message_handler(&mut self, handler: Box<dyn Fn(u64)>) {
         self.app_message_handler = Some(handler);
+    }
+
+    pub fn set_typed_message_handler(&mut self, handler: Box<dyn Fn(TypedEnvelope)>) {
+        self.typed_message_handler = Some(handler);
     }
 
     pub fn deliver_app_message(&self, payload: u64) {

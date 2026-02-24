@@ -18,6 +18,7 @@ use monterey::{
     recv, recv_once,
     send, shutdown, close, Shutdown,
     OwnedBuf, acquire_buf, current_buf_pool,
+    send_typed, on_typed_message,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -1116,4 +1117,59 @@ fn zero_copy_recv_write_provided() {
             std::fs::remove_file(&path).ok();
         }
     });
+}
+
+// ── Typed cross-core messaging tests ─────────────────────────────────────────
+
+#[test]
+fn typed_message_cross_core() {
+    // Start a 2-core runtime.
+    // Core 0 registers a typed message handler for String.
+    // Core 1 sends a typed String message to core 0.
+    // Verify the message arrives intact.
+
+    let received = Arc::new(std::sync::Mutex::new(None::<String>));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let received2 = received.clone();
+    let done2 = done.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 0 {
+                let received = received2.clone();
+                let done = done2.clone();
+                on_typed_message::<String>(move |msg| {
+                    *received.lock().unwrap() = Some(msg);
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+
+            if core_id == 1 {
+                // Give core 0 a moment to register its handler, then send.
+                monterey::spawn(async {
+                    sleep(Duration::from_millis(50)).await;
+                    send_typed::<String>(0, "hello typed".into());
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("failed to start runtime");
+
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("typed_message_cross_core timed out after 10 seconds");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let msg = received.lock().unwrap().take().expect("message not received");
+    assert_eq!(msg, "hello typed");
 }

@@ -11,6 +11,7 @@ pub mod executor;
 pub mod waker;
 pub mod spawn;
 pub mod spawn_on;
+pub mod typed_msg;
 pub mod core_thread;
 
 pub use task::{Task, TaskId, TaskState};
