@@ -60,11 +60,78 @@ impl OpenFlags {
 ///
 /// Files opened with `O_DIRECT` will have their I/O automatically routed
 /// to the IOPOLL ring (if available).
+///
+/// **Non-O_DIRECT**: Uses direct fd installation — no process fd allocated,
+/// no `register_files()` syscall needed.
+///
+/// **O_DIRECT**: Opens normally (process fd), registers on both main and
+/// IOPOLL rings, then closes the process fd to free the slot.
 pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
     let path_cstr = std::ffi::CString::new(path.to_str().unwrap())?;
     let raw_flags = flags.to_libc_flags();
 
-    // Open via io_uring IORING_OP_OPENAT.
+    if flags.direct {
+        // O_DIRECT: needs both rings. Open normally, register on both,
+        // then close the raw fd to free the process fd slot.
+        open_direct_io(path_cstr, raw_flags).await
+    } else {
+        // Non-O_DIRECT: direct fd installation on main ring only.
+        open_direct_fd(path_cstr, raw_flags).await
+    }
+}
+
+/// Open with direct fd installation (non-O_DIRECT files).
+///
+/// The fd is installed directly into the main ring's fixed file table
+/// by the kernel — no process fd, no `register_files()` syscall.
+async fn open_direct_fd(
+    path_cstr: std::ffi::CString,
+    raw_flags: i32,
+) -> io::Result<FixedFd> {
+    let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::open: reactor not initialized");
+
+        let (fixed, dest) = reactor.alloc_fixed_slot()?;
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::OpenAt::new(
+            io_uring::types::Fd(libc::AT_FDCWD),
+            path_cstr.as_ptr(),
+        )
+        .flags(raw_flags)
+        .mode(0o644)
+        .file_index(Some(dest))
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        Ok((fixed, slot_id))
+    })?;
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    if let Err(e) = check_io_result(result) {
+        // Open failed — release the pre-allocated slot.
+        CURRENT_REACTOR.with(|r| {
+            r.borrow_mut().as_mut().unwrap().deregister_fixed_fd(fixed);
+        });
+        return Err(e);
+    }
+
+    Ok(fixed)
+}
+
+/// Open with normal fd + register on both rings (O_DIRECT files).
+///
+/// O_DIRECT reads/writes route to the IOPOLL ring, which has its own
+/// fixed file table. Direct fd installation only installs on the ring
+/// that submitted the SQE, so we fall back to the register approach
+/// for both rings. The raw fd is closed afterward to free the process
+/// fd slot.
+async fn open_direct_io(
+    path_cstr: std::ffi::CString,
+    raw_flags: i32,
+) -> io::Result<FixedFd> {
     let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("fs::open: reactor not initialized");
@@ -87,12 +154,21 @@ pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     let raw_fd = check_io_result(result)?;
 
-    let fixed = CURRENT_REACTOR.with(|r| {
-        r.borrow_mut()
-            .as_mut()
-            .expect("fs::open: reactor not initialized")
-            .register_files_all(&[raw_fd])
-    })?[0];
+    let fixed = CURRENT_REACTOR.with(|r| -> io::Result<_> {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::open: reactor not initialized");
+
+        let fixed = reactor.register_files_all(&[raw_fd])?[0];
+
+        // Close the raw fd to free the process fd slot.
+        // The fixed file table entries keep the kernel file alive.
+        let sqe = io_uring::opcode::Close::new(io_uring::types::Fd(raw_fd))
+            .build()
+            .user_data(0);
+        reactor.push_sqe(sqe);
+
+        Ok(fixed)
+    })?;
 
     Ok(fixed)
 }

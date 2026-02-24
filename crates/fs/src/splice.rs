@@ -51,20 +51,26 @@ mod tests {
     }
 }
 
-/// Create a pipe and register both ends as fixed fds.
+/// Create a pipe with both ends as direct fixed fds.
+///
+/// Uses `DestinationSlot::auto_target()` so the kernel auto-allocates
+/// fixed file table slots for both pipe ends — no process fds are
+/// allocated, no `register_files()` syscall is needed.
 /// Returns `(read_end, write_end)`.
 pub async fn pipe() -> io::Result<(FixedFd, FixedFd)> {
     let mut fds = [0i32; 2];
 
-    // Create pipe via io_uring IORING_OP_PIPE.
+    // Create pipe via io_uring IORING_OP_PIPE with direct fd installation.
     let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("pipe: reactor not initialized");
 
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
+        // O_CLOEXEC is omitted: direct fds bypass the process fd table,
+        // so close-on-exec is not applicable.
         let sqe = io_uring::opcode::Pipe::new(fds.as_mut_ptr())
-            .flags(libc::O_CLOEXEC as u32)
+            .file_index(Some(io_uring::types::DestinationSlot::auto_target()))
             .build()
             .user_data(ud);
 
@@ -75,14 +81,16 @@ pub async fn pipe() -> io::Result<(FixedFd, FixedFd)> {
     let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
 
-    let [read_fd, write_fd] = CURRENT_REACTOR.with(|r| {
+    // With auto_target(), the kernel wrote the fixed file table indices
+    // into the fds array. Sync our local tracking.
+    CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("pipe: reactor not initialized");
-        let fixed = reactor.register_files(&fds)?;
-        io::Result::Ok([fixed[0], fixed[1]])
-    })?;
+        reactor.mark_slot_occupied(fds[0] as u32);
+        reactor.mark_slot_occupied(fds[1] as u32);
+    });
 
-    Ok((read_fd, write_fd))
+    Ok((FixedFd(fds[0] as u32), FixedFd(fds[1] as u32)))
 }
 
 /// Zero-copy move data from `fd_in` to `fd_out` through the kernel's pipe buffer.

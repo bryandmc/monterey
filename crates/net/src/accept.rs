@@ -17,38 +17,29 @@ use crate::msg_pool::MSG_POOL;
 ///
 /// For single-shot accept ([`accept_once`]), the address is available
 /// immediately — the kernel fills it via the Accept SQE at zero extra cost.
-/// For multishot accept ([`AcceptStream`]), the address is resolved on demand
-/// via `getpeername(2)`, saving a syscall per connection when the caller
-/// doesn't need the peer address.
+/// For multishot accept ([`AcceptStream`]), the address is not available —
+/// direct fd installation bypasses the process fd table, so `getpeername(2)`
+/// cannot be used. If the peer address is needed, use [`accept_once`] instead.
 pub struct LazySocketAddr {
     addr: Cell<Option<SocketAddr>>,
-    raw_fd: i32,
 }
 
 impl LazySocketAddr {
     /// Create a pre-resolved address (kernel provided it for free).
-    fn resolved(addr: SocketAddr, raw_fd: i32) -> Self {
-        Self { addr: Cell::new(Some(addr)), raw_fd }
+    fn resolved(addr: SocketAddr) -> Self {
+        Self { addr: Cell::new(Some(addr)) }
     }
 
-    /// Create a deferred address (will call `getpeername` on first access).
-    fn deferred(raw_fd: i32) -> Self {
-        Self { addr: Cell::new(None), raw_fd }
+    /// Create a deferred address (multishot accept — no address available).
+    fn deferred() -> Self {
+        Self { addr: Cell::new(None) }
     }
 
-    /// Resolve the peer address, calling `getpeername(2)` if not already known.
+    /// Returns the address if already resolved.
     ///
-    /// The result is cached — subsequent calls return the cached value.
-    pub fn resolve(&self) -> io::Result<SocketAddr> {
-        if let Some(addr) = self.addr.get() {
-            return Ok(addr);
-        }
-        let addr = getpeername(self.raw_fd)?;
-        self.addr.set(Some(addr));
-        Ok(addr)
-    }
-
-    /// Returns the address if already resolved, without making a syscall.
+    /// For single-shot accept, this always returns `Some`.
+    /// For multishot accept with direct fd installation, this returns `None`
+    /// because no raw fd exists for `getpeername(2)`.
     pub fn get(&self) -> Option<SocketAddr> {
         self.addr.get()
     }
@@ -67,7 +58,7 @@ impl fmt::Debug for LazySocketAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.addr.get() {
             Some(addr) => write!(f, "LazySocketAddr({addr})"),
-            None => write!(f, "LazySocketAddr(<unresolved>, fd={})", self.raw_fd),
+            None => write!(f, "LazySocketAddr(<unresolved>)"),
         }
     }
 }
@@ -76,6 +67,8 @@ impl fmt::Debug for LazySocketAddr {
 ///
 /// Returns a stream that yields new connections as they arrive.
 /// A single SQE is submitted; the kernel generates a CQE per connection.
+/// Uses `allocate_file_index(true)` so accepted fds are installed directly
+/// into the fixed file table — no `register_files()` syscall per connection.
 /// Cancelled automatically when the `AcceptStream` is dropped.
 pub fn accept(listener: FixedFd) -> AcceptStream {
     let (user_data, slot) = CURRENT_REACTOR.with(|r| {
@@ -89,6 +82,7 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
         let sqe = io_uring::opcode::AcceptMulti::new(
             io_uring::types::Fixed(listener.index()),
         )
+        .allocate_file_index(true)
         .build()
         .user_data(ud);
 
@@ -105,16 +99,18 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
 
 /// Accept exactly one connection (not multishot).
 ///
-/// Uses a pre-allocated `MsgPool` entry for the `sockaddr_storage` so
-/// the kernel can write the peer address with zero heap allocation.
+/// Uses direct fd installation — the accepted socket is installed directly
+/// into the fixed file table. The peer address is filled by the kernel via
+/// the Accept SQE's addr/addrlen parameters at zero extra cost.
 pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAddr)> {
     let (msg_idx, addr_ptr, len_ptr) =
         MSG_POOL.with(|p| p.borrow_mut().alloc_accept());
 
-    let slot_id = CURRENT_REACTOR.with(|r| {
+    let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("accept_once: reactor not initialized");
 
+        let (fixed, dest) = reactor.alloc_fixed_slot()?;
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Accept::new(
@@ -122,23 +118,23 @@ pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAd
             addr_ptr,
             len_ptr,
         )
+        .file_index(Some(dest))
         .build()
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot_id
-    });
+        Ok((fixed, slot_id))
+    })?;
 
     let (result, _flags) = monterey_reactor::submit::YieldOnCompletion::new(slot_id).await;
-    let raw_fd = check_io_result(result)?;
-
-    // Register the new fd as a fixed fd.
-    let fixed = CURRENT_REACTOR.with(|r| {
-        r.borrow_mut()
-            .as_mut()
-            .unwrap()
-            .register_files(&[raw_fd])
-    })?[0];
+    if let Err(e) = check_io_result(result) {
+        // Accept failed — release the pre-allocated slot.
+        CURRENT_REACTOR.with(|r| {
+            r.borrow_mut().as_mut().unwrap().deregister_fixed_fd(fixed);
+        });
+        MSG_POOL.with(|p| p.borrow_mut().release(msg_idx));
+        return Err(e);
+    }
 
     // The kernel filled the sockaddr via the Accept SQE — zero extra cost.
     let peer_sockaddr = MSG_POOL.with(|p| {
@@ -147,7 +143,7 @@ pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAd
     })?;
 
     MSG_POOL.with(|p| p.borrow_mut().release(msg_idx));
-    Ok((fixed, LazySocketAddr::resolved(peer_sockaddr, raw_fd)))
+    Ok((fixed, LazySocketAddr::resolved(peer_sockaddr)))
 }
 
 /// Parse a `sockaddr_storage` into a `SocketAddr`.
@@ -179,28 +175,10 @@ pub(crate) fn parse_sockaddr(
     }
 }
 
-/// Retrieve the peer address of a connected socket via `getpeername(2)`.
-///
-/// No io_uring opcode exists for this, so it uses a synchronous libc call
-/// (same exception category as `setsockopt`).
-fn getpeername(raw_fd: i32) -> io::Result<SocketAddr> {
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let rc = unsafe {
-        libc::getpeername(
-            raw_fd,
-            &mut storage as *mut _ as *mut libc::sockaddr,
-            &mut len,
-        )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    parse_sockaddr(&storage, len)
-}
-
 /// A stream of incoming TCP connections from a multishot accept.
 ///
+/// Uses `allocate_file_index(true)` so the kernel auto-allocates fixed file
+/// table slots — no `register_files()` syscall per connection.
 /// Cancelled via `IORING_OP_ASYNC_CANCEL` on drop.
 pub struct AcceptStream {
     _listener: FixedFd,
@@ -211,9 +189,9 @@ pub struct AcceptStream {
 impl AcceptStream {
     /// Poll for the next accepted connection.
     ///
-    /// Returns a [`LazySocketAddr`] that defers the `getpeername(2)` syscall
-    /// until [`LazySocketAddr::resolve`] is called. If the caller never needs
-    /// the peer address, no syscall is made.
+    /// Returns a [`LazySocketAddr`] without a resolved peer address.
+    /// AcceptMulti with direct fd installation doesn't provide the peer
+    /// address — use [`accept_once`] if you need it.
     pub fn poll_next(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -226,22 +204,22 @@ impl AcceptStream {
                     )));
                 }
 
-                let raw_fd = raw.result;
+                // With allocate_file_index(true), CQE result is the
+                // kernel-allocated fixed file table slot index.
+                let slot_index = raw.result as u32;
 
-                // Register the new fd as a fixed fd.
-                let fixed = match CURRENT_REACTOR.with(|r| {
+                // Sync our local tracking with the kernel's allocation.
+                CURRENT_REACTOR.with(|r| {
                     r.borrow_mut()
                         .as_mut()
                         .unwrap()
-                        .register_files(&[raw_fd])
-                }) {
-                    Ok(fds) => fds[0],
-                    Err(e) => return Poll::Ready(Some(Err(e))),
-                };
+                        .mark_slot_occupied(slot_index);
+                });
 
-                // AcceptMulti CQEs don't carry the peer address.
-                // Defer getpeername(2) until the caller actually needs it.
-                Poll::Ready(Some(Ok((fixed, LazySocketAddr::deferred(raw_fd)))))
+                let fixed = FixedFd(slot_index);
+
+                // AcceptMulti doesn't carry the peer address.
+                Poll::Ready(Some(Ok((fixed, LazySocketAddr::deferred()))))
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,

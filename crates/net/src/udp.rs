@@ -10,32 +10,46 @@ use crate::accept::parse_sockaddr;
 use crate::msg_pool::{MSG_POOL, write_sockaddr};
 
 /// Create a UDP socket bound to the given address.
+///
+/// Uses direct fd installation — no process fd is allocated, no
+/// `register_files()` syscall is needed.
 pub async fn udp_bind(addr: SocketAddr) -> io::Result<FixedFd> {
     let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
 
-    // Create socket via io_uring IORING_OP_SOCKET.
-    let slot_id = CURRENT_REACTOR.with(|r| {
+    // Create socket via io_uring with direct fd installation.
+    let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("udp_bind: reactor not initialized");
 
+        let (fixed, dest) = reactor.alloc_fixed_slot()?;
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
+        // SOCK_CLOEXEC is omitted: direct fds bypass the process fd table,
+        // so close-on-exec is not applicable. SOCK_NONBLOCK is kept as it
+        // affects the socket's I/O behavior.
         let sqe = io_uring::opcode::Socket::new(
             domain,
-            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
             0,
         )
+        .file_index(Some(dest))
         .build()
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        slot_id
-    });
+        Ok((fixed, slot_id))
+    })?;
 
     let (result, _) = YieldOnCompletion::new(slot_id).await;
-    let raw_fd = check_io_result(result)?;
+    if let Err(e) = check_io_result(result) {
+        // Socket creation failed — release the pre-allocated slot.
+        CURRENT_REACTOR.with(|r| {
+            r.borrow_mut().as_mut().unwrap().deregister_fixed_fd(fixed);
+        });
+        return Err(e);
+    }
 
-    // Bind via io_uring IORING_OP_BIND (before registering as FixedFd).
+    // Bind via io_uring IORING_OP_BIND using the direct fd.
     // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
@@ -46,7 +60,7 @@ pub async fn udp_bind(addr: SocketAddr) -> io::Result<FixedFd> {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Bind::new(
-            io_uring::types::Fd(raw_fd),
+            io_uring::types::Fixed(fixed.index()),
             &storage as *const _ as *const libc::sockaddr,
             addrlen,
         )
@@ -59,24 +73,18 @@ pub async fn udp_bind(addr: SocketAddr) -> io::Result<FixedFd> {
 
     let (bind_result, _) = YieldOnCompletion::new(bind_slot_id).await;
     if let Err(e) = check_io_result(bind_result) {
-        // Fire-and-forget close on bind failure.
+        // Bind failed — close the direct fd and release the slot.
         CURRENT_REACTOR.with(|r| {
             let mut guard = r.borrow_mut();
             let reactor = guard.as_mut().unwrap();
-            let sqe = io_uring::opcode::Close::new(io_uring::types::Fd(raw_fd))
+            let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fixed.index()))
                 .build()
                 .user_data(0);
             reactor.push_sqe(sqe);
+            reactor.deregister_fixed_fd(fixed);
         });
         return Err(e);
     }
-
-    let fixed = CURRENT_REACTOR.with(|r| {
-        r.borrow_mut()
-            .as_mut()
-            .expect("udp_bind: reactor not initialized")
-            .register_files(&[raw_fd])
-    })?[0];
 
     Ok(fixed)
 }

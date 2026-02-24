@@ -46,6 +46,33 @@ impl FixedFileTable {
         Some(FixedFd(slot))
     }
 
+    /// Reserve a slot for a direct fd (kernel will install the fd).
+    ///
+    /// Stores a placeholder (`-1`) in our tracking — no raw fd exists yet.
+    /// The caller must pass the returned `FixedFd` index to the SQE's
+    /// `file_index()` so the kernel installs the fd at this slot.
+    pub fn alloc_slot(&mut self) -> Option<FixedFd> {
+        let slot = self.free_slots.pop()?;
+        self.fds[slot as usize] = Some(-1);
+        self.registered_count += 1;
+        Some(FixedFd(slot))
+    }
+
+    /// Mark a kernel-allocated slot as occupied (for auto-allocated direct fds).
+    ///
+    /// Used when the kernel picks a slot via `IORING_FILE_INDEX_ALLOC`
+    /// (e.g., multishot accept, pipe). We need to sync our tracking with
+    /// the kernel's choice.
+    pub fn mark_occupied(&mut self, index: u32) {
+        debug_assert!(
+            self.fds[index as usize].is_none(),
+            "mark_occupied: slot {index} already occupied"
+        );
+        self.fds[index as usize] = Some(-1);
+        self.free_slots.retain(|&s| s != index);
+        self.registered_count += 1;
+    }
+
     /// Remove a fixed fd, freeing its slot.
     pub fn remove(&mut self, fixed: FixedFd) -> Option<RawFd> {
         let fd = self.fds[fixed.0 as usize].take()?;
@@ -142,5 +169,39 @@ mod tests {
         // One of them should be 10, rest -1.
         assert_eq!(fds.iter().filter(|&&fd| fd == 10).count(), 1);
         assert_eq!(fds.iter().filter(|&&fd| fd == -1).count(), 2);
+    }
+
+    #[test]
+    fn fixed_file_table_alloc_slot() {
+        let mut table = FixedFileTable::new(4);
+        let slot = table.alloc_slot().unwrap();
+        assert_eq!(table.registered_count(), 1);
+        // Placeholder fd is -1.
+        assert_eq!(table.get(slot), Some(-1));
+        // Removing the placeholder frees the slot.
+        table.remove(slot);
+        assert_eq!(table.registered_count(), 0);
+    }
+
+    #[test]
+    fn fixed_file_table_alloc_slot_exhaust() {
+        let mut table = FixedFileTable::new(1);
+        assert!(table.alloc_slot().is_some());
+        assert!(table.alloc_slot().is_none());
+    }
+
+    #[test]
+    fn fixed_file_table_mark_occupied() {
+        let mut table = FixedFileTable::new(4);
+        // Slot 2 is free initially.
+        assert_eq!(table.get(FixedFd(2)), None);
+        table.mark_occupied(2);
+        assert_eq!(table.registered_count(), 1);
+        assert_eq!(table.get(FixedFd(2)), Some(-1));
+        // Slot 2 should no longer be in the free list.
+        assert!(table.alloc_slot().is_some()); // 3 remaining
+        assert!(table.alloc_slot().is_some()); // 2 remaining
+        assert!(table.alloc_slot().is_some()); // 1 remaining
+        assert!(table.alloc_slot().is_none()); // full (3 alloc + 1 mark = 4)
     }
 }

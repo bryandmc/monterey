@@ -830,6 +830,30 @@ impl Reactor {
         self.core_id
     }
 
+    /// Allocate a fixed slot for direct fd installation (main ring only).
+    ///
+    /// Returns `(FixedFd, DestinationSlot)` — the `FixedFd` for later use,
+    /// and the `DestinationSlot` to pass to the SQE's `file_index()`.
+    /// The kernel will install the resulting fd directly into this slot,
+    /// bypassing the process fd table entirely.
+    pub fn alloc_fixed_slot(&mut self) -> io::Result<(FixedFd, types::DestinationSlot)> {
+        let fixed = self
+            .fixed_files
+            .alloc_slot()
+            .ok_or_else(|| io::Error::other("fixed file table full"))?;
+        let dest = types::DestinationSlot::try_from_slot_target(fixed.index())
+            .map_err(|_| io::Error::other("slot index too large for DestinationSlot"))?;
+        Ok((fixed, dest))
+    }
+
+    /// Mark a kernel-allocated fixed slot as occupied (for auto-allocated direct fds).
+    ///
+    /// Used when the kernel picks a slot via `IORING_FILE_INDEX_ALLOC`
+    /// (multishot accept, pipe). Syncs our local tracking with the kernel's choice.
+    pub fn mark_slot_occupied(&mut self, index: u32) {
+        self.fixed_files.mark_occupied(index);
+    }
+
     /// Look up the raw fd for a registered `FixedFd`.
     pub fn fixed_fd_raw(&self, fd: FixedFd) -> Option<RawFd> {
         self.fixed_files.get(fd)
