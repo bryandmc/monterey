@@ -10,7 +10,7 @@ use monterey::{
     Runtime, RuntimeConfig, RingConfig, SqPollConfig,
     bounded, sleep, timeout,
     open, OpenFlags,
-    read, write_direct, readv, readv_direct, writev, writev_direct,
+    read, write_direct, write_provided, readv, readv_direct, writev, writev_direct,
     fsync, fdatasync,
     rename, mkdir, unlink, rmdir, statx, StatxMask,
     pipe, splice, SpliceFlags,
@@ -1038,5 +1038,82 @@ fn recv_multishot_buffer_select() {
         drop(stream);
         close(conn).await.ok();
         close(listener).await.ok();
+    });
+}
+
+// ── Zero-copy recv→write tests ───────────────────────────────────────────
+
+#[test]
+fn zero_copy_recv_write_provided() {
+    // Exercises the unified tiered buffer registration:
+    //   1. TCP recv into a provided-ring buffer (kernel-selected, index 0..ring_count)
+    //   2. Detach the buffer (prevents recycling)
+    //   3. WriteFixed to a file using the same buffer — zero copy, no memcpy
+    //   4. Read the file back and verify contents match
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let path = test_path("zero_copy_recv_write");
+    let _ = std::fs::remove_file(&path);
+
+    // Disable IOPOLL — write_provided submits on the main ring.
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            // Open a file for writing + reading back.
+            let fd = open(&path, OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }).await.expect("open failed");
+
+            // Set up TCP loopback.
+            let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+            // Client sends data.
+            monterey::spawn(async move {
+                let client = tcp_connect(addr).await.expect("tcp_connect failed");
+                let buf = OwnedBuf::from_slice(b"zero-copy recv to file!");
+                send(client, &buf).await.expect("send failed");
+                close(client).await.ok();
+            });
+
+            let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+
+            // 1. Receive into a provided-ring buffer (kernel selects the buffer).
+            let recv_buf = recv_once(conn, 0).await.expect("recv_once failed");
+            let expected = b"zero-copy recv to file!";
+            assert_eq!(recv_buf.as_slice(), &expected[..]);
+            let recv_len = recv_buf.len();
+
+            // 2. Detach from the provided ring — prevents recycling on ProvidedBufRef drop.
+            let detached = recv_buf.detach();
+
+            // 3. Write to file via WriteFixed using the same physical buffer.
+            //    detached.fixed_index() is valid because both tiers share one
+            //    IORING_REGISTER_BUFFERS registration.
+            let written = write_provided(fd, 0, detached).await.expect("write_provided failed");
+            assert_eq!(written, recv_len);
+            // DetachedBuf dropped here → buffer recycled back to provided ring.
+
+            // 4. Read the file back with a fixed-pool buffer and verify.
+            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+            let result = read(fd, 0, buf).await.expect("read failed");
+            assert_eq!(&result.as_slice()[..recv_len], &expected[..]);
+
+            close(conn).await.ok();
+            close(listener).await.ok();
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
     });
 }
