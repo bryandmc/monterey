@@ -297,9 +297,9 @@ fn main() {
     let dev_path = match std::env::args().nth(1) {
         Some(p) => PathBuf::from(p),
         None => {
-            eprintln!("Usage: cargo bench --bench nvme_latency -- <device>");
-            eprintln!("  e.g.: sudo cargo bench --bench nvme_latency -- /dev/ng0n1");
-            std::process::exit(1);
+            println!("Skipping nvme_latency: no device path provided.");
+            println!("  Usage: sudo cargo bench --bench nvme_latency -- /dev/ng0n1");
+            return;
         }
     };
 

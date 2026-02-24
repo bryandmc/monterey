@@ -1037,6 +1037,7 @@ async fn bench_task_io(prefix: &str) -> BenchResult {
 async fn bench_task_io_batch(prefix: &str) -> BenchResult {
     let (pipe_r, pipe_w) = pipe().await.expect("pipe");
     let batches = TASK_IO_BATCH_ITERS / TASK_IO_BATCH_SIZE;
+    let bytes_per_batch = TASK_IO_BATCH_SIZE as usize * 64;
 
     // Warmup: one batch.
     {
@@ -1046,11 +1047,7 @@ async fn bench_task_io_batch(prefix: &str) -> BenchResult {
             })
         }).collect();
         for h in handles { h.await; }
-        // Drain reads.
-        for _ in 0..TASK_IO_BATCH_SIZE {
-            let buf = acquire_buf(&current_buf_pool()).expect("buf");
-            let _ = read(pipe_r, 0, buf).await.unwrap();
-        }
+        drain_pipe(pipe_r, bytes_per_batch).await;
     }
 
     let t0 = Instant::now();
@@ -1061,11 +1058,7 @@ async fn bench_task_io_batch(prefix: &str) -> BenchResult {
             })
         }).collect();
         for h in handles { h.await; }
-        // Drain reads.
-        for _ in 0..TASK_IO_BATCH_SIZE {
-            let buf = acquire_buf(&current_buf_pool()).expect("buf");
-            let _ = read(pipe_r, 0, buf).await.unwrap();
-        }
+        drain_pipe(pipe_r, bytes_per_batch).await;
     }
     let elapsed = t0.elapsed();
     let total = batches * TASK_IO_BATCH_SIZE;
@@ -1079,6 +1072,17 @@ async fn bench_task_io_batch(prefix: &str) -> BenchResult {
         total,
         elapsed,
     )
+}
+
+/// Drain exactly `total_bytes` from a pipe. A single read may return all
+/// available data, so we loop on bytes rather than assuming one-read-per-write.
+async fn drain_pipe(fd: FixedFd, total_bytes: usize) {
+    let mut remaining = total_bytes;
+    while remaining > 0 {
+        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let data = read(fd, 0, buf).await.expect("drain_pipe read");
+        remaining -= data.as_slice().len();
+    }
 }
 
 /// Buffered write to a pipe fd (no file offset).
@@ -1248,8 +1252,8 @@ fn main() {
     let _ = std::fs::remove_dir_all(&bench_dir);
 
     if all_results.is_empty() {
-        eprintln!("[sqpoll bench] No results collected.");
-        std::process::exit(1);
+        println!("Skipping sqpoll: no results collected (SQPOLL may not be available).");
+        return;
     }
 
     // Output.

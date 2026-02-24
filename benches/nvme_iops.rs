@@ -38,9 +38,9 @@ fn main() {
     let dev_path = match std::env::args().nth(1) {
         Some(p) => PathBuf::from(p),
         None => {
-            eprintln!("Usage: cargo bench --bench nvme_iops -- <device>");
-            eprintln!("  e.g.: cargo bench --bench nvme_iops -- /dev/ng0n1");
-            std::process::exit(1);
+            println!("Skipping nvme_iops: no device path provided.");
+            println!("  Usage: cargo bench --bench nvme_iops -- /dev/ng0n1");
+            return;
         }
     };
 

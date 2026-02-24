@@ -41,10 +41,7 @@ fn main() {
             alignment: 4096,
             ..BufferConfig::default()
         },
-        ring: RingConfig {
-            max_fixed_files: 16384,
-            ..RingConfig::default() // IOPOLL enabled
-        },
+        ring: RingConfig::default(), // IOPOLL enabled, default 1024 fixed file slots
         init_fn: Some(Arc::new(|| {
             spawn(run_fs_bench());
         })),

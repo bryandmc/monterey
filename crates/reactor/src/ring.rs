@@ -749,12 +749,6 @@ impl Reactor {
 
                 // Single-shot path: look up in slab (hot path, O(1)).
                 // The generation check inside store() rejects stale CQEs.
-                if slot_id.index >= 2560 {
-                    eprintln!(
-                        "[BUG] slab OOB: slot_id.index={} gen={} op={:?} user_data=0x{:016x} result={} flags=0x{:08x}",
-                        slot_id.index, slot_id.generation, op, raw.user_data, raw.result, raw.flags
-                    );
-                }
                 self.slab.store(slot_id, raw.result, raw.flags);
             }
         }
