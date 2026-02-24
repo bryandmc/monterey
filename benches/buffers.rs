@@ -104,37 +104,20 @@ async fn run_buffer_bench() {
 // ── TCP loopback setup ───────────────────────────────────────────────────────
 
 async fn loopback_pair() -> (FixedFd, FixedFd, FixedFd) {
-    let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let listener = tcp_listen(addr, 128).await.expect("tcp_listen");
-    let local_addr = listener_local_addr(listener);
-    let client = tcp_connect(local_addr).await.expect("tcp_connect");
+    let client = tcp_connect(addr).await.expect("tcp_connect");
     let (server, _peer) = accept_once(listener).await.expect("accept_once");
     (listener, client, server)
 }
 
-fn listener_local_addr(fd: FixedFd) -> std::net::SocketAddr {
-    CURRENT_REACTOR.with(|r| {
-        let guard = r.borrow();
-        let reactor = guard.as_ref().expect("reactor");
-        let raw_fd = reactor.fixed_fd_raw(fd).expect("unknown FixedFd");
-
-        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        let ret = unsafe {
-            libc::getsockname(
-                raw_fd,
-                &mut addr as *mut libc::sockaddr_storage as *mut libc::sockaddr,
-                &mut len,
-            )
-        };
-        assert_eq!(ret, 0, "getsockname failed");
-
-        let sa = unsafe { &*(&addr as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
-        std::net::SocketAddr::from((
-            std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)),
-            u16::from_be(sa.sin_port),
-        ))
-    })
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 // ── Low-level recv helpers ───────────────────────────────────────────────────

@@ -163,42 +163,32 @@ async fn run_net_bench() {
 // ── TCP helper: establish a loopback pair ────────────────────────────────────
 
 async fn loopback_pair() -> (FixedFd, FixedFd, FixedFd) {
-    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let port = free_port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let listener = tcp_listen(addr, 128).await.expect("tcp_listen");
 
-    // Retrieve the actual bound address.
-    let local_addr = listener_local_addr(listener);
-
-    let client = tcp_connect(local_addr).await.expect("tcp_connect");
+    let client = tcp_connect(addr).await.expect("tcp_connect");
     let (server, _peer) = accept_once(listener).await.expect("accept_once");
 
     (listener, client, server)
 }
 
-fn listener_local_addr(fd: FixedFd) -> SocketAddr {
-    use monterey::CURRENT_REACTOR;
-    CURRENT_REACTOR.with(|r| {
-        let guard = r.borrow();
-        let reactor = guard.as_ref().expect("reactor");
-        let raw_fd = reactor.fixed_fd_raw(fd).expect("unknown FixedFd");
+/// Find a free TCP port by binding a temporary std socket to port 0.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
 
-        let mut addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        let ret = unsafe {
-            libc::getsockname(
-                raw_fd,
-                &mut addr as *mut libc::sockaddr_storage as *mut libc::sockaddr,
-                &mut len,
-            )
-        };
-        assert_eq!(ret, 0, "getsockname failed");
-
-        let sa = unsafe { &*(&addr as *const libc::sockaddr_storage as *const libc::sockaddr_in) };
-        SocketAddr::from((
-            std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)),
-            u16::from_be(sa.sin_port),
-        ))
-    })
+/// Find a free UDP port by binding a temporary std socket to port 0.
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 
 // ── TCP throughput benchmarks ────────────────────────────────────────────────
@@ -369,14 +359,14 @@ async fn bench_tcp_echo_roundtrip() -> BenchResult {
 // ── TCP connection lifecycle benchmarks ──────────────────────────────────────
 
 async fn bench_tcp_connect() -> BenchResult {
-    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let port = free_port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let listener = tcp_listen(addr, 1024).await.expect("tcp_listen");
-    let local_addr = listener_local_addr(listener);
 
     // Warmup.
     let warmup = TCP_CONNECT_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        let client = tcp_connect(local_addr).await.unwrap();
+        let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         let _ = close(client).await;
         let _ = close(server).await;
@@ -384,7 +374,7 @@ async fn bench_tcp_connect() -> BenchResult {
 
     let t0 = Instant::now();
     for _ in 0..TCP_CONNECT_ITERS {
-        let client = tcp_connect(local_addr).await.unwrap();
+        let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         let _ = close(client).await;
         let _ = close(server).await;
@@ -397,14 +387,14 @@ async fn bench_tcp_connect() -> BenchResult {
 }
 
 async fn bench_tcp_shutdown() -> BenchResult {
-    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let port = free_port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let listener = tcp_listen(addr, 1024).await.expect("tcp_listen");
-    let local_addr = listener_local_addr(listener);
 
     // Warmup.
     let warmup = TCP_SHUTDOWN_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        let client = tcp_connect(local_addr).await.unwrap();
+        let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         shutdown(client, Shutdown::Write).await.unwrap();
         let _ = close(client).await;
@@ -413,7 +403,7 @@ async fn bench_tcp_shutdown() -> BenchResult {
 
     let t0 = Instant::now();
     for _ in 0..TCP_SHUTDOWN_ITERS {
-        let client = tcp_connect(local_addr).await.unwrap();
+        let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         shutdown(client, Shutdown::Write).await.unwrap();
         let _ = close(client).await;
@@ -427,14 +417,14 @@ async fn bench_tcp_shutdown() -> BenchResult {
 }
 
 async fn bench_tcp_close() -> BenchResult {
-    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let port = free_port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let listener = tcp_listen(addr, 1024).await.expect("tcp_listen");
-    let local_addr = listener_local_addr(listener);
 
     // Warmup.
     let warmup = TCP_CLOSE_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        let client = tcp_connect(local_addr).await.unwrap();
+        let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         let _ = close(client).await;
         let _ = close(server).await;
@@ -442,7 +432,7 @@ async fn bench_tcp_close() -> BenchResult {
 
     let t0 = Instant::now();
     for _ in 0..TCP_CLOSE_ITERS {
-        let client = tcp_connect(local_addr).await.unwrap();
+        let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         let _ = close(client).await;
         let _ = close(server).await;
@@ -457,9 +447,12 @@ async fn bench_tcp_close() -> BenchResult {
 // ── UDP benchmarks ───────────────────────────────────────────────────────────
 
 async fn bench_udp_send_to_1k() -> BenchResult {
-    let sender = udp_bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let receiver = udp_bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let recv_addr = listener_local_addr(receiver);
+    let send_port = free_udp_port();
+    let recv_port = free_udp_port();
+    let send_addr: SocketAddr = format!("127.0.0.1:{send_port}").parse().unwrap();
+    let recv_addr: SocketAddr = format!("127.0.0.1:{recv_port}").parse().unwrap();
+    let sender = udp_bind(send_addr).await.unwrap();
+    let receiver = udp_bind(recv_addr).await.unwrap();
     let total = UDP_SEND_TO_ITERS + UDP_SEND_TO_ITERS / WARMUP_FRACTION;
 
     let data = [0xABu8; MSG_SIZE];
@@ -496,9 +489,12 @@ async fn bench_udp_send_to_1k() -> BenchResult {
 }
 
 async fn bench_udp_echo_roundtrip() -> BenchResult {
-    let client_sock = udp_bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let server_sock = udp_bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let server_addr = listener_local_addr(server_sock);
+    let client_port = free_udp_port();
+    let server_port = free_udp_port();
+    let client_addr: SocketAddr = format!("127.0.0.1:{client_port}").parse().unwrap();
+    let server_addr: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
+    let client_sock = udp_bind(client_addr).await.unwrap();
+    let server_sock = udp_bind(server_addr).await.unwrap();
     let total = UDP_ECHO_ITERS + UDP_ECHO_ITERS / WARMUP_FRACTION;
 
     let data = [0xABu8; MSG_SIZE];
@@ -659,9 +655,12 @@ async fn bench_tcp_echo_latency(size: usize, iters: u64) -> BenchResult {
 
 /// Ping-pong round-trip latency over UDP at a given message size.
 async fn bench_udp_echo_latency(size: usize, iters: u64) -> BenchResult {
-    let client_sock = udp_bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let server_sock = udp_bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-    let server_addr = listener_local_addr(server_sock);
+    let client_port = free_udp_port();
+    let server_port = free_udp_port();
+    let client_addr: SocketAddr = format!("127.0.0.1:{client_port}").parse().unwrap();
+    let server_addr: SocketAddr = format!("127.0.0.1:{server_port}").parse().unwrap();
+    let client_sock = udp_bind(client_addr).await.unwrap();
+    let server_sock = udp_bind(server_addr).await.unwrap();
     let warmup = iters / WARMUP_FRACTION;
     let total = iters + warmup;
 
@@ -713,9 +712,9 @@ async fn bench_udp_echo_latency(size: usize, iters: u64) -> BenchResult {
 
 /// Single-shot accept in a loop via `accept_once`.
 async fn bench_accept_single() -> BenchResult {
-    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let port = free_port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let listener = tcp_listen(addr, 1024).await.expect("tcp_listen");
-    let local_addr = listener_local_addr(listener);
     let warmup = ACCEPT_ITERS / WARMUP_FRACTION;
 
     let (done_tx, done_rx) = oneshot::<()>();
@@ -723,7 +722,7 @@ async fn bench_accept_single() -> BenchResult {
     // Connector task: connects then closes each fd.
     spawn(async move {
         for _ in 0..(warmup + ACCEPT_ITERS) {
-            let fd = tcp_connect(local_addr).await.unwrap();
+            let fd = tcp_connect(addr).await.unwrap();
             let _ = close(fd).await;
         }
         done_tx.send(()).ok();
@@ -750,9 +749,9 @@ async fn bench_accept_single() -> BenchResult {
 
 /// Multishot accept via `AcceptStream`.
 async fn bench_accept_multi() -> BenchResult {
-    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let port = free_port();
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let listener = tcp_listen(addr, 1024).await.expect("tcp_listen");
-    let local_addr = listener_local_addr(listener);
     let warmup = ACCEPT_ITERS / WARMUP_FRACTION;
 
     let (done_tx, done_rx) = oneshot::<()>();
@@ -760,7 +759,7 @@ async fn bench_accept_multi() -> BenchResult {
     // Connector task: connects then closes each fd.
     spawn(async move {
         for _ in 0..(warmup + ACCEPT_ITERS) {
-            let fd = tcp_connect(local_addr).await.unwrap();
+            let fd = tcp_connect(addr).await.unwrap();
             let _ = close(fd).await;
         }
         done_tx.send(()).ok();

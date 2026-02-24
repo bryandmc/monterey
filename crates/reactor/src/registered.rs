@@ -13,6 +13,92 @@ impl FixedFd {
     }
 }
 
+/// Bitmap-based free slot tracker for O(1) alloc, free, and mark_occupied.
+///
+/// Each bit represents a slot: 1 = free, 0 = occupied.
+/// Uses `trailing_zeros` for O(1) find-first-free within each u64 word
+/// and a summary hint to skip fully-occupied words.
+struct SlotBitmap {
+    /// Bitmap words: bit i of word j represents slot (j * 64 + i).
+    /// 1 = free, 0 = occupied.
+    words: Vec<u64>,
+    /// Index of the first word that might have a free bit.
+    /// Avoids scanning fully-occupied leading words.
+    hint: usize,
+    /// Number of free slots.
+    free_count: usize,
+}
+
+impl SlotBitmap {
+    /// Create a bitmap with `capacity` slots, all initially free.
+    fn new(capacity: usize) -> Self {
+        let num_words = (capacity + 63) / 64;
+        let mut words = vec![u64::MAX; num_words];
+        // Clear bits beyond capacity in the last word.
+        let remainder = capacity % 64;
+        if remainder != 0 {
+            words[num_words - 1] = (1u64 << remainder) - 1;
+        }
+        Self {
+            words,
+            hint: 0,
+            free_count: capacity,
+        }
+    }
+
+    /// Allocate the lowest-numbered free slot. Returns `None` if full.
+    fn alloc(&mut self) -> Option<u32> {
+        if self.free_count == 0 {
+            return None;
+        }
+        for i in self.hint..self.words.len() {
+            let w = self.words[i];
+            if w != 0 {
+                let bit = w.trailing_zeros();
+                let slot = i as u32 * 64 + bit;
+                self.words[i] &= !(1u64 << bit);
+                self.free_count -= 1;
+                self.hint = i;
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    /// Mark a slot as occupied (kernel auto-allocated it). O(1).
+    fn mark_occupied(&mut self, index: u32) {
+        let word = index as usize / 64;
+        let bit = index % 64;
+        debug_assert!(
+            self.words[word] & (1u64 << bit) != 0,
+            "mark_occupied: slot {index} already occupied"
+        );
+        self.words[word] &= !(1u64 << bit);
+        self.free_count -= 1;
+    }
+
+    /// Mark a slot as free. O(1).
+    fn free(&mut self, index: u32) {
+        let word = index as usize / 64;
+        let bit = index % 64;
+        debug_assert!(
+            self.words[word] & (1u64 << bit) == 0,
+            "free: slot {index} already free"
+        );
+        self.words[word] |= 1u64 << bit;
+        self.free_count += 1;
+        // Update hint so future allocs don't skip this word.
+        if word < self.hint {
+            self.hint = word;
+        }
+    }
+
+    #[cfg(test)]
+    fn free_count(&self) -> usize {
+        self.free_count
+    }
+}
+
 /// Manages the io_uring fixed file table for a single reactor.
 ///
 /// The table maps `FixedFd` indices to raw file descriptors.
@@ -21,8 +107,8 @@ pub struct FixedFileTable {
     /// The raw fds corresponding to each fixed file slot.
     /// `None` entries are unoccupied slots (using -1 as the kernel sentinel).
     fds: Vec<Option<RawFd>>,
-    /// Stack of free slot indices for O(1) allocation.
-    free_slots: Vec<u32>,
+    /// Bitmap of free slots for O(1) alloc/free/mark_occupied.
+    free_slots: SlotBitmap,
     /// Current registered count.
     registered_count: usize,
 }
@@ -32,7 +118,7 @@ impl FixedFileTable {
     pub fn new(capacity: usize) -> Self {
         Self {
             fds: vec![None; capacity],
-            free_slots: (0..capacity as u32).rev().collect(),
+            free_slots: SlotBitmap::new(capacity),
             registered_count: 0,
         }
     }
@@ -40,7 +126,7 @@ impl FixedFileTable {
     /// Allocate a slot for `fd`. Returns the `FixedFd` index.
     /// Returns `None` if the table is full.
     pub fn insert(&mut self, fd: RawFd) -> Option<FixedFd> {
-        let slot = self.free_slots.pop()?;
+        let slot = self.free_slots.alloc()?;
         self.fds[slot as usize] = Some(fd);
         self.registered_count += 1;
         Some(FixedFd(slot))
@@ -52,7 +138,7 @@ impl FixedFileTable {
     /// The caller must pass the returned `FixedFd` index to the SQE's
     /// `file_index()` so the kernel installs the fd at this slot.
     pub fn alloc_slot(&mut self) -> Option<FixedFd> {
-        let slot = self.free_slots.pop()?;
+        let slot = self.free_slots.alloc()?;
         self.fds[slot as usize] = Some(-1);
         self.registered_count += 1;
         Some(FixedFd(slot))
@@ -62,21 +148,21 @@ impl FixedFileTable {
     ///
     /// Used when the kernel picks a slot via `IORING_FILE_INDEX_ALLOC`
     /// (e.g., multishot accept, pipe). We need to sync our tracking with
-    /// the kernel's choice.
+    /// the kernel's choice. O(1).
     pub fn mark_occupied(&mut self, index: u32) {
         debug_assert!(
             self.fds[index as usize].is_none(),
             "mark_occupied: slot {index} already occupied"
         );
         self.fds[index as usize] = Some(-1);
-        self.free_slots.retain(|&s| s != index);
+        self.free_slots.mark_occupied(index);
         self.registered_count += 1;
     }
 
     /// Remove a fixed fd, freeing its slot.
     pub fn remove(&mut self, fixed: FixedFd) -> Option<RawFd> {
         let fd = self.fds[fixed.0 as usize].take()?;
-        self.free_slots.push(fixed.0);
+        self.free_slots.free(fixed.0);
         self.registered_count -= 1;
         Some(fd)
     }
@@ -203,5 +289,58 @@ mod tests {
         assert!(table.alloc_slot().is_some()); // 2 remaining
         assert!(table.alloc_slot().is_some()); // 1 remaining
         assert!(table.alloc_slot().is_none()); // full (3 alloc + 1 mark = 4)
+    }
+
+    #[test]
+    fn slot_bitmap_non_power_of_two() {
+        // 65 slots spans 2 words: word 0 has 64 bits, word 1 has 1 bit.
+        let mut bm = SlotBitmap::new(65);
+        assert_eq!(bm.free_count(), 65);
+        // Allocate all 65 slots.
+        for i in 0..65 {
+            assert_eq!(bm.alloc(), Some(i));
+        }
+        assert_eq!(bm.alloc(), None);
+        assert_eq!(bm.free_count(), 0);
+        // Free slot 64 (the lone bit in word 1).
+        bm.free(64);
+        assert_eq!(bm.free_count(), 1);
+        assert_eq!(bm.alloc(), Some(64));
+        assert_eq!(bm.alloc(), None);
+    }
+
+    #[test]
+    fn slot_bitmap_mark_occupied_is_o1() {
+        // Simulates multishot accept: kernel picks a slot, we sync tracking.
+        let mut bm = SlotBitmap::new(1024);
+        // Mark slot 500 as occupied (kernel chose it).
+        bm.mark_occupied(500);
+        assert_eq!(bm.free_count(), 1023);
+        // Allocate remaining — slot 500 should be skipped.
+        let mut allocated = Vec::new();
+        while let Some(slot) = bm.alloc() {
+            allocated.push(slot);
+        }
+        assert_eq!(allocated.len(), 1023);
+        assert!(!allocated.contains(&500));
+    }
+
+    #[test]
+    fn slot_bitmap_alloc_free_cycle() {
+        let mut bm = SlotBitmap::new(128);
+        // Alloc all, free all, alloc all again.
+        let mut slots = Vec::new();
+        for _ in 0..128 {
+            slots.push(bm.alloc().unwrap());
+        }
+        assert_eq!(bm.alloc(), None);
+        for &s in &slots {
+            bm.free(s);
+        }
+        assert_eq!(bm.free_count(), 128);
+        for _ in 0..128 {
+            assert!(bm.alloc().is_some());
+        }
+        assert_eq!(bm.alloc(), None);
     }
 }
