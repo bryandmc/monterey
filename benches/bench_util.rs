@@ -141,8 +141,26 @@ fn write_json(filename: &str, results: &[BenchResult]) {
         format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
     };
 
+    let git_commit = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                String::from_utf8(o.stdout)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+
     let mut json = String::from("{\n");
     json.push_str(&format!("  \"timestamp\": \"{timestamp}\",\n"));
+    if !git_commit.is_empty() {
+        json.push_str(&format!("  \"git_commit\": \"{git_commit}\",\n"));
+    }
     json.push_str("  \"benchmarks\": [\n");
 
     for (i, r) in results.iter().enumerate() {
