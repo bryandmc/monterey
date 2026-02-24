@@ -168,6 +168,22 @@ impl ZcRxIfq {
         let refill_ring_ptr = refill_ring_ptr as *mut u8;
 
         // 6. Extract refill ring pointers from mmap'd base + kernel-provided offsets.
+        //    The kernel wrote these offsets during register_ifq; validate they
+        //    fall within the mmap'd region (defends against kernel bugs / compat issues).
+        debug_assert!(
+            (off_head as usize) + std::mem::size_of::<AtomicU32>() <= refill_ring_size,
+            "refill head offset {off_head} out of mmap bounds ({refill_ring_size})",
+        );
+        debug_assert!(
+            (off_tail as usize) + std::mem::size_of::<AtomicU32>() <= refill_ring_size,
+            "refill tail offset {off_tail} out of mmap bounds ({refill_ring_size})",
+        );
+        debug_assert!(
+            (off_rqes as usize) < refill_ring_size,
+            "refill rqes offset {off_rqes} out of mmap bounds ({refill_ring_size})",
+        );
+        // SAFETY: offsets come from the kernel's register_ifq output and point
+        // within the mmap'd refill ring region.
         let refill_head = unsafe { refill_ring_ptr.add(off_head as usize) as *const AtomicU32 };
         let refill_tail = unsafe { refill_ring_ptr.add(off_tail as usize) as *const AtomicU32 };
         let refill_rqes = unsafe { refill_ring_ptr.add(off_rqes as usize) as *mut io_uring_zcrx_rqe };
@@ -293,6 +309,13 @@ impl ZcRxStream {
                 let area_offset = off & !IORING_ZCRX_AREA_MASK;
 
                 let ifq = unsafe { &*self.ifq };
+                debug_assert!(
+                    (area_offset as usize) + (raw.result as usize) <= ifq.area_size,
+                    "ZC Rx area_offset {} + len {} exceeds area_size {}",
+                    area_offset, raw.result, ifq.area_size,
+                );
+                // SAFETY: area_offset comes from the kernel CQE and points
+                // within the mmap'd receive area.
                 let data = unsafe { ifq.area_ptr.add(area_offset as usize) as *const u8 };
 
                 Poll::Ready(Some(Ok(ZcRxBuf {
@@ -351,5 +374,387 @@ pub fn recv_zc(fd: FixedFd, ifq: &ZcRxIfq) -> ZcRxStream {
         user_data,
         ifq: ifq as *const ZcRxIfq,
         slot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::ManuallyDrop;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    use io_uring::types::IORING_ZCRX_AREA_SHIFT;
+    use monterey_reactor::RawCqe;
+
+    fn noop_waker() -> Waker {
+        const VTABLE: RawWakerVTable =
+            RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    struct TestRing {
+        head: AtomicU32,
+        tail: AtomicU32,
+        rqes: Vec<io_uring_zcrx_rqe>,
+    }
+
+    impl TestRing {
+        fn new(entries: u32) -> Self {
+            Self {
+                head: AtomicU32::new(0),
+                tail: AtomicU32::new(0),
+                rqes: (0..entries)
+                    .map(|_| io_uring_zcrx_rqe {
+                        off: 0,
+                        len: 0,
+                        __pad: 0,
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    impl ZcRxIfq {
+        /// Build a test IFQ backed by heap memory.
+        ///
+        /// The caller must wrap the result in `ManuallyDrop` to prevent
+        /// `Drop` from calling `munmap` on heap-allocated memory.
+        fn test_new(area: &mut Vec<u8>, ring: &mut TestRing, token: u64) -> Self {
+            let entries = ring.rqes.len() as u32;
+            Self {
+                area_ptr: area.as_mut_ptr(),
+                area_size: area.len(),
+                area_token: token << IORING_ZCRX_AREA_SHIFT,
+                refill_ring_ptr: std::ptr::null_mut(),
+                refill_ring_size: 0,
+                refill_head: &ring.head as *const AtomicU32,
+                refill_tail: &ring.tail as *const AtomicU32,
+                refill_mask: entries - 1,
+                refill_rqes: ring.rqes.as_mut_ptr(),
+                zcrx_id: 0,
+            }
+        }
+    }
+
+    fn make_test_stream(ifq: &ZcRxIfq, slot: Rc<MultiShotSlot>) -> ZcRxStream {
+        ZcRxStream {
+            _fd: FixedFd(0),
+            user_data: 0,
+            ifq: ifq as *const ZcRxIfq,
+            slot,
+        }
+    }
+
+    // ── Refill ring tests ───────────────────────────────────────────────────
+
+    #[test]
+    fn refill_populates_rqe() {
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(4);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 1));
+
+        ifq.refill(128, 256);
+
+        let expected_token = 1u64 << IORING_ZCRX_AREA_SHIFT;
+        assert_eq!(ring.rqes[0].off, 128 | expected_token);
+        assert_eq!(ring.rqes[0].len, 256);
+    }
+
+    #[test]
+    fn refill_advances_tail() {
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(4);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+
+        assert_eq!(ring.tail.load(Ordering::Relaxed), 0);
+        ifq.refill(0, 64);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), 1);
+        ifq.refill(64, 64);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn refill_index_wraps_around_mask() {
+        let entries = 4u32;
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(entries);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+
+        // Fill all 4 entries (head=0, capacity=4).
+        for i in 0..entries {
+            ifq.refill(i as u64 * 64, 64);
+        }
+        assert_eq!(ring.tail.load(Ordering::Relaxed), entries);
+
+        // Drain all (simulate kernel consuming).
+        ring.head.store(entries, Ordering::Release);
+
+        // Next refill: tail=4, index = 4 & 3 = 0 (wrapped).
+        ifq.refill(999, 32);
+        assert_eq!(ring.rqes[0].off, 999);
+        assert_eq!(ring.rqes[0].len, 32);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), entries + 1);
+    }
+
+    #[test]
+    fn refill_ring_full_is_noop() {
+        let entries = 4u32;
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(entries);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+
+        // Fill to capacity.
+        for _ in 0..entries {
+            ifq.refill(0, 64);
+        }
+        let tail_after_fill = ring.tail.load(Ordering::Relaxed);
+        assert_eq!(tail_after_fill, entries);
+
+        // Next refill is a no-op.
+        ifq.refill(0, 64);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), tail_after_fill);
+    }
+
+    #[test]
+    fn refill_resumes_after_head_advance() {
+        let entries = 4u32;
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(entries);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+
+        // Fill to capacity.
+        for _ in 0..entries {
+            ifq.refill(0, 64);
+        }
+
+        // Advance head by 2 (kernel consumed 2).
+        ring.head.store(2, Ordering::Release);
+
+        // Can refill 2 more.
+        ifq.refill(100, 64);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), entries + 1);
+        ifq.refill(200, 64);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), entries + 2);
+
+        // Full again.
+        ifq.refill(300, 64);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), entries + 2);
+    }
+
+    #[test]
+    fn refill_u32_wraparound() {
+        let entries = 4u32;
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(entries);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+
+        // Set near u32::MAX.
+        let start = u32::MAX - 1;
+        ring.head.store(start, Ordering::Release);
+        ring.tail.store(start, Ordering::Release);
+
+        // Fill 4 entries (wraps past u32::MAX).
+        for i in 0..entries {
+            ifq.refill(i as u64 * 100, 64);
+        }
+        let expected_tail = start.wrapping_add(entries);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), expected_tail);
+
+        // Full — refill is no-op.
+        ifq.refill(0, 64);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), expected_tail);
+
+        // Advance head past wrap point, refill succeeds.
+        ring.head.store(start.wrapping_add(2), Ordering::Release);
+        ifq.refill(0, 64);
+        assert_eq!(
+            ring.tail.load(Ordering::Relaxed),
+            expected_tail.wrapping_add(1)
+        );
+    }
+
+    #[test]
+    fn refill_batch_fill_drain_cycles() {
+        let entries = 8u32;
+        let mut area = vec![0u8; 65536];
+        let mut ring = TestRing::new(entries);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+
+        for _cycle in 0..100u32 {
+            // Fill to capacity.
+            for i in 0..entries {
+                ifq.refill(i as u64 * 100, 64);
+            }
+            let tail = ring.tail.load(Ordering::Relaxed);
+            // Full — extra refill is no-op.
+            ifq.refill(0, 64);
+            assert_eq!(ring.tail.load(Ordering::Relaxed), tail);
+
+            // Drain all (kernel consumed everything).
+            ring.head.store(tail, Ordering::Release);
+        }
+        assert_eq!(ring.tail.load(Ordering::Relaxed), 100 * entries);
+    }
+
+    // ── CQE parsing tests ──────────────────────────────────────────────────
+
+    #[test]
+    fn poll_next_extracts_area_offset() {
+        let mut area = vec![0u8; 4096];
+        area[128..132].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut ring = TestRing::new(4);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 1));
+        let slot = MultiShotSlot::new();
+        let mut stream = make_test_stream(&ifq, slot.clone());
+
+        let area_offset = 128u64;
+        let token = 1u64 << IORING_ZCRX_AREA_SHIFT;
+        slot.push(RawCqe {
+            user_data: 0,
+            result: 4,
+            flags: 0,
+            big_cqe: [area_offset | token, 0],
+        });
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Ready(Some(Ok(buf))) => {
+                assert_eq!(buf.len(), 4);
+                assert_eq!(buf.area_offset, area_offset);
+                assert_eq!(buf.as_slice(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+            }
+            Poll::Ready(Some(Err(e))) => panic!("unexpected error: {e}"),
+            Poll::Ready(None) => panic!("unexpected end of stream"),
+            Poll::Pending => panic!("unexpected Pending"),
+        }
+    }
+
+    #[test]
+    fn poll_next_error_result() {
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(4);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+        let slot = MultiShotSlot::new();
+        let mut stream = make_test_stream(&ifq, slot.clone());
+
+        slot.push(RawCqe {
+            user_data: 0,
+            result: -libc::ECONNRESET,
+            flags: 0,
+            big_cqe: [0, 0],
+        });
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Ready(Some(Err(e))) => {
+                assert_eq!(e.raw_os_error(), Some(libc::ECONNRESET));
+            }
+            Poll::Ready(Some(Ok(_))) => panic!("expected error, got Ok"),
+            Poll::Ready(None) => panic!("expected error, got None"),
+            Poll::Pending => panic!("expected error, got Pending"),
+        }
+    }
+
+    #[test]
+    fn poll_next_stream_ends_on_done() {
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(4);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+        let slot = MultiShotSlot::new();
+        let mut stream = make_test_stream(&ifq, slot.clone());
+
+        slot.mark_done();
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        match Pin::new(&mut stream).poll_next(&mut cx) {
+            Poll::Ready(None) => {}
+            Poll::Ready(Some(Ok(_))) => panic!("expected None, got Ok"),
+            Poll::Ready(Some(Err(e))) => panic!("expected None, got Err: {e}"),
+            Poll::Pending => panic!("expected None, got Pending"),
+        }
+    }
+
+    #[test]
+    fn poll_next_multiple_cqes() {
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(4);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+        let slot = MultiShotSlot::new();
+        let mut stream = make_test_stream(&ifq, slot.clone());
+
+        for i in 0..3u64 {
+            slot.push(RawCqe {
+                user_data: 0,
+                result: 32,
+                flags: 0,
+                big_cqe: [i * 100, 0],
+            });
+        }
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        for i in 0..3u64 {
+            match Pin::new(&mut stream).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(buf))) => {
+                    assert_eq!(buf.area_offset, i * 100);
+                    assert_eq!(buf.len(), 32);
+                }
+                Poll::Ready(Some(Err(e))) => panic!("unexpected error at {i}: {e}"),
+                Poll::Ready(None) => panic!("unexpected None at {i}"),
+                Poll::Pending => panic!("unexpected Pending at {i}"),
+            }
+        }
+
+        // No more CQEs — should pend.
+        assert!(matches!(
+            Pin::new(&mut stream).poll_next(&mut cx),
+            Poll::Pending
+        ));
+    }
+
+    // ── ZcRxBuf lifecycle tests ─────────────────────────────────────────────
+
+    #[test]
+    fn zcrx_buf_as_slice() {
+        let mut area = vec![0u8; 4096];
+        area[256..260].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut ring = TestRing::new(4);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 0));
+
+        let buf = ZcRxBuf {
+            ifq: &*ifq as *const ZcRxIfq,
+            data: unsafe { ifq.area_ptr.add(256) },
+            len: 4,
+            area_offset: 256,
+        };
+
+        assert_eq!(buf.as_slice(), &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(buf.len(), 4);
+        assert!(!buf.is_empty());
+    }
+
+    #[test]
+    fn zcrx_buf_drop_refills_ring() {
+        let mut area = vec![0u8; 4096];
+        let mut ring = TestRing::new(4);
+        let ifq = ManuallyDrop::new(ZcRxIfq::test_new(&mut area, &mut ring, 2));
+
+        let buf = ZcRxBuf {
+            ifq: &*ifq as *const ZcRxIfq,
+            data: unsafe { ifq.area_ptr.add(512) },
+            len: 128,
+            area_offset: 512,
+        };
+
+        assert_eq!(ring.tail.load(Ordering::Relaxed), 0);
+        drop(buf);
+        assert_eq!(ring.tail.load(Ordering::Relaxed), 1);
+
+        let expected_token = 2u64 << IORING_ZCRX_AREA_SHIFT;
+        assert_eq!(ring.rqes[0].off, 512 | expected_token);
+        assert_eq!(ring.rqes[0].len, 128);
     }
 }
