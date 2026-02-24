@@ -36,6 +36,7 @@ pub async fn udp_bind(addr: SocketAddr) -> io::Result<FixedFd> {
     let raw_fd = check_io_result(result)?;
 
     // Bind via io_uring IORING_OP_BIND (before registering as FixedFd).
+    // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
     let bind_slot_id = CURRENT_REACTOR.with(|r| {
@@ -82,6 +83,7 @@ pub async fn udp_bind(addr: SocketAddr) -> io::Result<FixedFd> {
 
 /// "Connect" a UDP socket to a remote address (sets default destination).
 pub async fn udp_connect(fd: FixedFd, addr: SocketAddr) -> io::Result<()> {
+    // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
 

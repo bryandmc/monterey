@@ -23,9 +23,10 @@ impl AlignedBuffer {
     /// # Panics
     /// Panics if the allocation fails or if alignment is not a power of two.
     pub fn alloc(size: usize, align: usize) -> Self {
+        assert!(size > 0, "AlignedBuffer::alloc: size must be non-zero");
         let layout = Layout::from_size_align(size, align)
             .expect("invalid buffer layout");
-        // SAFETY: layout is non-zero (size > 0 enforced by caller).
+        // SAFETY: layout has non-zero size (asserted above).
         let ptr = unsafe { alloc(layout) };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);

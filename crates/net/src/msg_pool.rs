@@ -37,6 +37,7 @@ impl MsgPool {
     pub fn new(capacity: usize) -> Self {
         let mut entries = Vec::with_capacity(capacity);
         for _ in 0..capacity {
+            // SAFETY: MsgSlot is a plain-data struct; zeroed is a valid initial state.
             entries.push(unsafe { std::mem::zeroed() });
         }
         Self {
@@ -64,6 +65,7 @@ impl MsgPool {
             iov_len: data.len(),
         };
 
+        // SAFETY: msghdr is a plain-data struct; zeroed then overwritten with valid pointers.
         slot.msg = unsafe { std::mem::zeroed() };
         slot.msg.msg_name = &mut slot.addr as *mut _ as *mut libc::c_void;
         slot.msg.msg_namelen = slot.addrlen;
@@ -84,6 +86,7 @@ impl MsgPool {
         let idx = self.alloc_raw();
         let slot = &mut self.entries[idx.0 as usize];
 
+        // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
         slot.addr = unsafe { std::mem::zeroed() };
         slot.addrlen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
 
@@ -92,6 +95,7 @@ impl MsgPool {
             iov_len: recv_buf.len(),
         };
 
+        // SAFETY: msghdr is a plain-data struct; zeroed then overwritten with valid pointers.
         slot.msg = unsafe { std::mem::zeroed() };
         slot.msg.msg_name = &mut slot.addr as *mut _ as *mut libc::c_void;
         slot.msg.msg_namelen = slot.addrlen;

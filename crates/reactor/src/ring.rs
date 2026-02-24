@@ -324,6 +324,7 @@ impl Reactor {
         }
         // Mirror to IOPOLL ring so ReadFixed/WriteFixed work on both rings.
         if let Some(ref iopoll) = self.iopoll_ring {
+            // SAFETY: same iovecs as above — valid for the lifetime of the pool.
             unsafe {
                 iopoll.submitter().register_buffers(&iov_vec)?;
             }
@@ -405,6 +406,7 @@ impl Reactor {
     /// SQE size). The extra 64 bytes are zeroed automatically.
     pub fn push_sqe(&mut self, sqe: squeue::Entry) {
         let sqe128 = squeue::Entry128::from(sqe);
+        // SAFETY: the SQE is fully initialized; we own the ring exclusively.
         unsafe {
             self.ring
                 .submission()
@@ -420,6 +422,7 @@ impl Reactor {
 
     /// Push a 128-byte SQE (for URING_CMD / NVMe passthrough).
     pub fn push_sqe128(&mut self, sqe: squeue::Entry128) {
+        // SAFETY: the 128-byte SQE is fully initialized; we own the ring exclusively.
         unsafe {
             self.ring
                 .submission()
@@ -437,6 +440,7 @@ impl Reactor {
     pub fn push_sqe_iopoll(&mut self, sqe: squeue::Entry) {
         let sqe128 = squeue::Entry128::from(sqe);
         if let Some(ref mut iopoll) = self.iopoll_ring {
+            // SAFETY: the SQE is fully initialized; we own the IOPOLL ring exclusively.
             unsafe {
                 iopoll
                     .submission()
@@ -455,6 +459,7 @@ impl Reactor {
     /// Falls back to the main ring if IOPOLL is not configured.
     pub fn push_sqe128_iopoll(&mut self, sqe: squeue::Entry128) {
         if let Some(ref mut iopoll) = self.iopoll_ring {
+            // SAFETY: the 128-byte SQE is fully initialized; we own the IOPOLL ring exclusively.
             unsafe {
                 iopoll.submission().push(&sqe).expect("IOPOLL SQ full");
             }
@@ -880,7 +885,9 @@ pub fn instant_to_timespec(deadline: std::time::Instant) -> types::Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut raw_ts) };
+    // SAFETY: CLOCK_MONOTONIC is always valid; clock_gettime writes into raw_ts.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut raw_ts) };
+    debug_assert!(rc == 0, "clock_gettime(CLOCK_MONOTONIC) failed: {rc}");
 
     let remaining = deadline.saturating_duration_since(now_instant);
     let total_ns = (raw_ts.tv_sec as u64) * 1_000_000_000

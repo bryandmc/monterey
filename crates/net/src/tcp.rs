@@ -18,6 +18,7 @@ pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
 
     // Set SO_REUSEADDR (no io_uring equivalent for setsockopt).
     let one: libc::c_int = 1;
+    // SAFETY: raw_fd is a valid socket, one is a valid c_int pointer.
     unsafe {
         libc::setsockopt(
             raw_fd,
@@ -29,6 +30,7 @@ pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
     };
 
     // Bind via io_uring IORING_OP_BIND.
+    // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
     if let Err(e) = submit_bind(raw_fd, &storage as *const _ as *const libc::sockaddr, addrlen).await {
@@ -52,6 +54,7 @@ pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
     let raw_fd = create_tcp_socket(addr.is_ipv6()).await?;
     let fixed = register_fd(raw_fd)?;
 
+    // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
 
