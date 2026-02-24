@@ -14,6 +14,7 @@ use io_uring::types::{
     IORING_MEM_REGION_TYPE_USER, IORING_ZCRX_AREA_MASK,
 };
 
+use monterey_buffers::{aligned::mmap_anonymous, HugePages};
 use monterey_reactor::{FixedFd, MultiShotSlot, CURRENT_REACTOR};
 
 /// Configuration for zero-copy receive.
@@ -32,6 +33,9 @@ pub struct ZcRxConfig {
     /// Number of entries in the refill ring.
     /// Default: 4096.
     pub refill_ring_entries: u32,
+
+    /// Huge page policy for the receive area. Default: `Never`.
+    pub huge_pages: HugePages,
 }
 
 impl Default for ZcRxConfig {
@@ -41,6 +45,7 @@ impl Default for ZcRxConfig {
             hw_rx_queue: 0,
             area_size: 16 * 1024 * 1024,
             refill_ring_entries: 4096,
+            huge_pages: HugePages::Never,
         }
     }
 }
@@ -90,19 +95,9 @@ impl ZcRxIfq {
         }
 
         // 2. Allocate the receive area (page-aligned, anonymous).
-        let area_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                config.area_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if area_ptr == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
+        //    Uses mmap_anonymous which always includes MAP_POPULATE (fixes
+        //    latent NUMA locality bug) and supports huge pages.
+        let (area_ptr, area_mmap_len) = mmap_anonymous(config.area_size, config.huge_pages)?;
         let area_ptr = area_ptr as *mut u8;
 
         // 3. Set up kernel registration structs.
@@ -131,7 +126,7 @@ impl ZcRxIfq {
         // The kernel writes back to ifq_reg (offsets, zcrx_id), area_reg (rq_area_token),
         // and region_desc (mmap_offset, size) through the pointers in the structs.
         reactor.register_ifq(&ifq_reg).map_err(|e| {
-            unsafe { libc::munmap(area_ptr as *mut libc::c_void, config.area_size); }
+            unsafe { libc::munmap(area_ptr as *mut libc::c_void, area_mmap_len); }
             e
         })?;
 
@@ -162,7 +157,7 @@ impl ZcRxIfq {
             )
         };
         if refill_ring_ptr == libc::MAP_FAILED {
-            unsafe { libc::munmap(area_ptr as *mut libc::c_void, config.area_size); }
+            unsafe { libc::munmap(area_ptr as *mut libc::c_void, area_mmap_len); }
             return Err(io::Error::last_os_error());
         }
         let refill_ring_ptr = refill_ring_ptr as *mut u8;
@@ -190,7 +185,7 @@ impl ZcRxIfq {
 
         Ok(Self {
             area_ptr,
-            area_size: config.area_size,
+            area_size: area_mmap_len,
             area_token,
             refill_ring_ptr,
             refill_ring_size,

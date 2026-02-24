@@ -38,7 +38,7 @@ pub use monterey_buffers::current_buf_pool;
 
 // Buffer management.
 pub use monterey_buffers::{
-    AlignedBuffer,
+    AlignedBuffer, HugePages, MmapRegion,
     BufferConfig, BufferPool, BufferRef, FixedBufSlice, OwnedBuf,
     FixedBufferPool,
     ProvidedBufRef, ProvidedBufRing, DetachedBuf,

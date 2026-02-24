@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicU16, Ordering};
 
 use io_uring::types::BufRingEntry;
 
+use crate::aligned::mmap_anonymous;
+use crate::HugePages;
+
 /// A registered provided buffer ring.
 ///
 /// The kernel selects a buffer from this ring at I/O completion time,
@@ -36,11 +39,12 @@ impl ProvidedBufRing {
     ///
     /// This does NOT register with the kernel — call `Reactor::register_buf_ring()`
     /// after construction, then `fill_initial()`.
-    pub fn new(entries: u16, buf_size: usize, group_id: u16) -> std::io::Result<Self> {
+    pub fn new(entries: u16, buf_size: usize, group_id: u16, huge_pages: HugePages) -> std::io::Result<Self> {
         let entry_count = entries as usize;
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
 
         // Ring entries: entries * size_of::<BufRingEntry>(), page-aligned.
+        // Too small (~8 KiB) for huge pages — always use regular mmap.
         let ring_size = entry_count * std::mem::size_of::<BufRingEntry>();
         let ring_mmap_len = (ring_size + page_size - 1) & !(page_size - 1);
 
@@ -59,24 +63,17 @@ impl ProvidedBufRing {
         }
         let ring_ptr = ring_ptr as *mut BufRingEntry;
 
-        // Buffer data: entries * buf_size, page-aligned.
+        // Buffer data: entries * buf_size. Uses huge-page-aware allocator.
         let buf_mmap_len_raw = entry_count * buf_size;
-        let buf_mmap_len = (buf_mmap_len_raw + page_size - 1) & !(page_size - 1);
+        let buf_mmap_len_min = (buf_mmap_len_raw + page_size - 1) & !(page_size - 1);
 
-        let buf_base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                buf_mmap_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE,
-                -1,
-                0,
-            )
+        let (buf_base, buf_mmap_len) = match mmap_anonymous(buf_mmap_len_min, huge_pages) {
+            Ok(result) => result,
+            Err(e) => {
+                unsafe { libc::munmap(ring_ptr as *mut libc::c_void, ring_mmap_len); }
+                return Err(e);
+            }
         };
-        if buf_base == libc::MAP_FAILED {
-            unsafe { libc::munmap(ring_ptr as *mut libc::c_void, ring_mmap_len); }
-            return Err(std::io::Error::last_os_error());
-        }
         let buf_base = buf_base as *mut u8;
 
         // The tail is stored in the `resv` field of ring_ptr[0].
@@ -331,7 +328,7 @@ mod tests {
 
     #[test]
     fn provided_buf_ring_new_and_fill() {
-        let ring = ProvidedBufRing::new(16, 4096, 3).unwrap();
+        let ring = ProvidedBufRing::new(16, 4096, 3, HugePages::Never).unwrap();
         assert_eq!(ring.group_id(), 3);
         assert_eq!(ring.buf_size(), 4096);
         assert_eq!(ring.entries(), 16);
@@ -348,7 +345,7 @@ mod tests {
 
     #[test]
     fn provided_buf_ref_from_cqe_and_drop_recycles() {
-        let ring = Rc::new(ProvidedBufRing::new(4, 128, 0).unwrap());
+        let ring = Rc::new(ProvidedBufRing::new(4, 128, 0, HugePages::Never).unwrap());
         ring.fill_initial();
 
         // Read current tail before creating a ref.
@@ -370,7 +367,7 @@ mod tests {
 
     #[test]
     fn provided_buf_ring_as_iovecs() {
-        let ring = ProvidedBufRing::new(4, 128, 0).unwrap();
+        let ring = ProvidedBufRing::new(4, 128, 0, HugePages::Never).unwrap();
         let iovecs = ring.as_iovecs();
         assert_eq!(iovecs.len(), 4);
         for (i, iov) in iovecs.iter().enumerate() {
@@ -382,7 +379,7 @@ mod tests {
 
     #[test]
     fn detach_prevents_recycle_until_drop() {
-        let ring = Rc::new(ProvidedBufRing::new(4, 128, 0).unwrap());
+        let ring = Rc::new(ProvidedBufRing::new(4, 128, 0, HugePages::Never).unwrap());
         ring.fill_initial();
 
         let tail = unsafe { &*(ring.tail) };

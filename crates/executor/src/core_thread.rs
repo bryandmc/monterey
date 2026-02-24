@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier};
 
 use monterey_reactor::{Reactor, RingConfig, RingFdTable, CURRENT_REACTOR, RING_FD_TABLE};
 use monterey_buffers::{FixedBufferPool, BufferConfig, BufferPool, ProvidedBufRing, CURRENT_PROVIDED_RING,
-                       WaitingBufferPool, CURRENT_WAITING_POOL};
+                       WaitingBufferPool, CURRENT_WAITING_POOL, HugePages};
 
 use crate::executor::Executor;
 use crate::{CURRENT_EXECUTOR, CORE_ID, Scheduler};
@@ -43,12 +43,17 @@ pub fn core_main(
 
     // 3. Allocate pools (NUMA-local: MAP_POPULATE + MPOL_BIND active).
     let fixed_pool = FixedBufferPool::new_shared(&config.buffers, config.buffers.ring_count);
-    prefault_pool(&fixed_pool);
+    // When using huge pages, mmap with MAP_POPULATE already faults pages
+    // under the active NUMA policy. Skip the manual prefault.
+    if config.buffers.huge_pages == HugePages::Never {
+        prefault_pool(&fixed_pool);
+    }
 
     let provided_ring = ProvidedBufRing::new(
         config.buffers.ring_count,
         config.buffers.ring_buf_size,
         config.buffers.ring_group_id,
+        config.buffers.huge_pages,
     )
     .expect("provided buffer ring allocation failed");
 

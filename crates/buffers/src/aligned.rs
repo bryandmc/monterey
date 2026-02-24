@@ -1,6 +1,9 @@
 //! Aligned memory allocation utilities for registered I/O buffers.
 
 use std::alloc::{alloc, dealloc, Layout};
+use std::io;
+
+use crate::HugePages;
 
 /// A heap-allocated buffer with a guaranteed alignment.
 ///
@@ -82,5 +85,186 @@ mod tests {
         for (i, &byte) in slice.iter().enumerate() {
             assert_eq!(byte, (i & 0xFF) as u8);
         }
+    }
+}
+
+// ── Huge-page-aware mmap ────────────────────────────────────────────────────
+
+const HUGE_2MB: usize = 2 * 1024 * 1024;
+
+/// `MAP_HUGE_2MB` — may not be in older `libc` crate versions.
+const MAP_HUGE_2MB: libc::c_int = 21 << 26;
+
+/// Round `len` up to the next 2 MiB boundary.
+fn round_up_2mb(len: usize) -> usize {
+    (len + HUGE_2MB - 1) & !(HUGE_2MB - 1)
+}
+
+/// Allocate anonymous memory with the given huge page policy.
+///
+/// Returns `(ptr, actual_mmap_len)`. The actual length may be larger than
+/// `len` when huge pages round up to a 2 MiB boundary. Caller must pass
+/// the returned length to `munmap`.
+///
+/// All paths include `MAP_POPULATE` to pre-fault pages under the active
+/// NUMA memory policy.
+pub fn mmap_anonymous(len: usize, huge_pages: HugePages) -> io::Result<(*mut u8, usize)> {
+    assert!(len > 0, "mmap_anonymous: len must be non-zero");
+
+    match huge_pages {
+        HugePages::Never => {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok((ptr as *mut u8, len))
+        }
+
+        HugePages::Auto => {
+            let huge_len = round_up_2mb(len);
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    huge_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE
+                        | libc::MAP_HUGETLB | MAP_HUGE_2MB,
+                    -1,
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED {
+                return Ok((ptr as *mut u8, huge_len));
+            }
+
+            // Fallback: regular mmap + advisory huge pages.
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            // Best-effort: MADV_HUGEPAGE hints the kernel to use THP.
+            unsafe { libc::madvise(ptr, len, libc::MADV_HUGEPAGE) };
+            Ok((ptr as *mut u8, len))
+        }
+
+        HugePages::Require => {
+            let huge_len = round_up_2mb(len);
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    huge_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE
+                        | libc::MAP_HUGETLB | MAP_HUGE_2MB,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            Ok((ptr as *mut u8, huge_len))
+        }
+    }
+}
+
+/// RAII wrapper for an `mmap`'d anonymous memory region.
+///
+/// Calls `munmap` on drop. Used for contiguous buffer allocations
+/// (fixed pool, provided ring buffers) that may use huge pages.
+pub struct MmapRegion {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: MmapRegion owns its allocation and is only accessed on one core thread.
+unsafe impl Send for MmapRegion {}
+unsafe impl Sync for MmapRegion {}
+
+impl MmapRegion {
+    /// Allocate an anonymous memory region with the given huge page policy.
+    pub fn alloc(len: usize, huge_pages: HugePages) -> io::Result<Self> {
+        let (ptr, actual_len) = mmap_anonymous(len, huge_pages)?;
+        Ok(Self { ptr, len: actual_len })
+    }
+
+    /// Return the base pointer.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr
+    }
+
+    /// Return the actual mapped length (may be rounded up for huge pages).
+    pub fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for MmapRegion {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+    }
+}
+
+#[cfg(test)]
+mod mmap_tests {
+    use super::*;
+
+    #[test]
+    fn round_up_2mb_values() {
+        assert_eq!(round_up_2mb(1), HUGE_2MB);
+        assert_eq!(round_up_2mb(HUGE_2MB), HUGE_2MB);
+        assert_eq!(round_up_2mb(HUGE_2MB + 1), 2 * HUGE_2MB);
+        assert_eq!(round_up_2mb(8 * 1024 * 1024), 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn mmap_region_never() {
+        let region = MmapRegion::alloc(4096, HugePages::Never).unwrap();
+        assert!(!region.as_ptr().is_null());
+        assert_eq!(region.len(), 4096);
+        // Write and read back.
+        unsafe {
+            region.as_ptr().write(0xAB);
+            assert_eq!(region.as_ptr().read(), 0xAB);
+        }
+    }
+
+    #[test]
+    fn mmap_region_auto_fallback() {
+        // Auto may or may not get huge pages, but should always succeed.
+        let region = MmapRegion::alloc(4096, HugePages::Auto).unwrap();
+        assert!(!region.as_ptr().is_null());
+        assert!(region.len() >= 4096);
+        unsafe {
+            region.as_ptr().write(0xCD);
+            assert_eq!(region.as_ptr().read(), 0xCD);
+        }
+    }
+
+    #[test]
+    fn mmap_region_large_auto() {
+        // 8 MiB — a realistic size for FixedBufferPool.
+        let size = 8 * 1024 * 1024;
+        let region = MmapRegion::alloc(size, HugePages::Auto).unwrap();
+        assert!(!region.as_ptr().is_null());
+        assert!(region.len() >= size);
     }
 }
