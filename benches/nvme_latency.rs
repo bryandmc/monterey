@@ -294,10 +294,14 @@ fn run_phase(
 // ── Entry point ──────────────────────────────────────────────────────────────
 
 fn main() {
-    let dev_path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/dev/ng0n1"));
+    let dev_path = match std::env::args().nth(1) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            println!("Skipping nvme_latency: no device path provided.");
+            println!("  Usage: sudo cargo bench --bench nvme_latency -- /dev/ng0n1");
+            return;
+        }
+    };
 
     println!("nvme_latency — QD=1 latency: IOPOLL vs interrupt-driven");
     println!("device: {}", dev_path.display());
