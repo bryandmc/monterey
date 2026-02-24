@@ -10,7 +10,8 @@ use monterey::{
     Runtime, RuntimeConfig, RingConfig, SqPollConfig,
     bounded, sleep, timeout,
     open, OpenFlags,
-    read, write_direct, fsync, fdatasync,
+    read, write_direct, readv, readv_direct, writev, writev_direct,
+    fsync, fdatasync,
     rename, mkdir, unlink, rmdir, statx, StatxMask,
     pipe, splice, SpliceFlags,
     tcp_listen, tcp_connect, accept_once,
@@ -495,6 +496,187 @@ fn fs_pipe_splice() {
 
             std::fs::remove_file(&src_path).ok();
             std::fs::remove_file(&dst_path).ok();
+        }
+    });
+}
+
+#[test]
+fn fs_readv_scatter() {
+    // Write known data, then scatter-read it into two iovecs.
+    let path = test_path("readv_scatter");
+    let data = b"AAAAbbbbbbbb"; // 4 + 8 bytes
+    std::fs::write(&path, data).unwrap();
+
+    run_async_test(move || {
+        let path = path.clone();
+        async move {
+            let fd = open(&path, OpenFlags::read_only()).await.expect("open failed");
+
+            let mut buf_a = [0u8; 4];
+            let mut buf_b = [0u8; 8];
+            let iovecs = [
+                libc::iovec { iov_base: buf_a.as_mut_ptr() as *mut _, iov_len: buf_a.len() },
+                libc::iovec { iov_base: buf_b.as_mut_ptr() as *mut _, iov_len: buf_b.len() },
+            ];
+
+            let n = readv(fd, 0, &iovecs).await.expect("readv failed");
+            assert_eq!(n, 12);
+            assert_eq!(&buf_a, b"AAAA");
+            assert_eq!(&buf_b, b"bbbbbbbb");
+
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+#[test]
+fn fs_writev_gather() {
+    // Gather-write from two iovecs, then verify the file contents.
+    let path = test_path("writev_gather");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(&path, OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }).await.expect("open failed");
+
+            let chunk_a = b"hello ";
+            let chunk_b = b"monterey";
+            let iovecs = [
+                libc::iovec { iov_base: chunk_a.as_ptr() as *mut _, iov_len: chunk_a.len() },
+                libc::iovec { iov_base: chunk_b.as_ptr() as *mut _, iov_len: chunk_b.len() },
+            ];
+
+            let n = writev(fd, 0, &iovecs).await.expect("writev failed");
+            assert_eq!(n, 14);
+
+            close(fd).await.ok();
+
+            let contents = std::fs::read(&path).unwrap();
+            assert_eq!(&contents, b"hello monterey");
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+#[test]
+fn fs_writev_readv_roundtrip() {
+    // Gather-write then scatter-read back, verifying full roundtrip.
+    let path = test_path("writev_readv_roundtrip");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(&path, OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }).await.expect("open failed");
+
+            // Write 3 chunks.
+            let w1 = b"aaa";
+            let w2 = b"BBBBB";
+            let w3 = b"cc";
+            let write_iovecs = [
+                libc::iovec { iov_base: w1.as_ptr() as *mut _, iov_len: w1.len() },
+                libc::iovec { iov_base: w2.as_ptr() as *mut _, iov_len: w2.len() },
+                libc::iovec { iov_base: w3.as_ptr() as *mut _, iov_len: w3.len() },
+            ];
+
+            let written = writev(fd, 0, &write_iovecs).await.expect("writev failed");
+            assert_eq!(written, 10);
+
+            // Scatter-read back into two buffers: 5 + 5.
+            let mut r1 = [0u8; 5];
+            let mut r2 = [0u8; 5];
+            let read_iovecs = [
+                libc::iovec { iov_base: r1.as_mut_ptr() as *mut _, iov_len: r1.len() },
+                libc::iovec { iov_base: r2.as_mut_ptr() as *mut _, iov_len: r2.len() },
+            ];
+
+            let n = readv(fd, 0, &read_iovecs).await.expect("readv failed");
+            assert_eq!(n, 10);
+            assert_eq!(&r1, b"aaaBB");
+            assert_eq!(&r2, b"BBBcc");
+
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+#[test]
+fn fs_readv_direct_roundtrip() {
+    // Test readv_direct and writev_direct via main ring (IOPOLL disabled).
+    let path = test_path("readv_direct_roundtrip");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(&path, OpenFlags {
+                read: true,
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            }).await.expect("open failed");
+
+            let w1 = b"DIRECT";
+            let w2 = b"test";
+            let write_iovecs = [
+                libc::iovec { iov_base: w1.as_ptr() as *mut _, iov_len: w1.len() },
+                libc::iovec { iov_base: w2.as_ptr() as *mut _, iov_len: w2.len() },
+            ];
+
+            let written = writev_direct(fd, 0, &write_iovecs).await.expect("writev_direct failed");
+            assert_eq!(written, 10);
+
+            let mut r = [0u8; 10];
+            let read_iovecs = [
+                libc::iovec { iov_base: r.as_mut_ptr() as *mut _, iov_len: r.len() },
+            ];
+
+            let n = readv_direct(fd, 0, &read_iovecs).await.expect("readv_direct failed");
+            assert_eq!(n, 10);
+            assert_eq!(&r, b"DIRECTtest");
+
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
         }
     });
 }

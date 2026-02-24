@@ -107,7 +107,8 @@ pub use monterey_sync::{
 
 // Filesystem.
 pub use monterey_fs::{
-    open, read_direct, write_direct, read, fsync, fdatasync, OpenFlags,
+    open, read, read_direct, readv, readv_direct, write_direct, writev, writev_direct,
+    fsync, fdatasync, OpenFlags,
     rename, mkdir, unlink, rmdir, statx, StatxMask,
     pipe, splice, tee, SpliceFlags,
 };
