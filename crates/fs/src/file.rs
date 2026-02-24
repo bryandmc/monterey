@@ -210,6 +210,116 @@ pub async fn read(
     Ok(buf.into_ref(bytes_read))
 }
 
+/// Buffered scatter read into multiple buffers (main ring).
+pub async fn readv(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::readv: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Readv::new(
+            io_uring::types::Fixed(fd.index()),
+            iovecs.as_ptr(),
+            iovecs.len() as u32,
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
+/// O_DIRECT scatter read (IOPOLL ring if available).
+pub async fn readv_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::readv_direct: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Readv::new(
+            io_uring::types::Fixed(fd.index()),
+            iovecs.as_ptr(),
+            iovecs.len() as u32,
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        if reactor.has_iopoll() {
+            reactor.push_sqe_iopoll(sqe);
+        } else {
+            reactor.push_sqe(sqe);
+        }
+
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
+/// Buffered gather write from multiple buffers (main ring).
+pub async fn writev(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::writev: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Writev::new(
+            io_uring::types::Fixed(fd.index()),
+            iovecs.as_ptr(),
+            iovecs.len() as u32,
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
+/// O_DIRECT gather write (IOPOLL ring if available).
+pub async fn writev_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::writev_direct: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Writev::new(
+            io_uring::types::Fixed(fd.index()),
+            iovecs.as_ptr(),
+            iovecs.len() as u32,
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        if reactor.has_iopoll() {
+            reactor.push_sqe_iopoll(sqe);
+        } else {
+            reactor.push_sqe(sqe);
+        }
+
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
 /// fsync via io_uring.
 pub async fn fsync(fd: FixedFd) -> io::Result<()> {
     let slot_id = submit_fsync(fd, false)?;
