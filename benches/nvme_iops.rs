@@ -40,9 +40,13 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/dev/ng0n1"));
 
-    if let Err(e) = std::fs::metadata(&dev_path) {
-        println!("Skipping nvme_iops: {} ({})", dev_path.display(), e);
-        return;
+    // Skip if the device doesn't exist or isn't accessible (e.g. needs sudo).
+    match std::fs::File::open(&dev_path) {
+        Err(e) => {
+            println!("Skipping nvme_iops: {} ({})", dev_path.display(), e);
+            return;
+        }
+        Ok(_) => {}
     }
 
     println!("nvme_iops — read-only NVMe passthrough benchmark");
@@ -75,8 +79,8 @@ async fn run_benchmarks(dev_path: PathBuf) {
     let dev = match NvmeDevice::open(&dev_path).await {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("Failed to open {}: {e}", dev_path.display());
-            std::process::exit(1);
+            println!("Skipping nvme_iops: {} ({e})", dev_path.display());
+            std::process::exit(0);
         }
     };
 

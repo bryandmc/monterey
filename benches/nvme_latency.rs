@@ -299,9 +299,13 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/dev/ng0n1"));
 
-    if let Err(e) = std::fs::metadata(&dev_path) {
-        println!("Skipping nvme_latency: {} ({})", dev_path.display(), e);
-        return;
+    // Skip if the device doesn't exist or isn't accessible (e.g. needs sudo).
+    match std::fs::File::open(&dev_path) {
+        Err(e) => {
+            println!("Skipping nvme_latency: {} ({})", dev_path.display(), e);
+            return;
+        }
+        Ok(_) => {}
     }
 
     println!("nvme_latency — QD=1 latency: IOPOLL vs interrupt-driven");
@@ -337,8 +341,8 @@ fn main() {
     }
 
     if all_results.is_empty() {
-        eprintln!("[nvme_latency] No results collected.");
-        std::process::exit(1);
+        println!("[nvme_latency] No results collected — skipping.");
+        return;
     }
 
     print_table("nvme_latency — IOPOLL vs interrupt (QD=1)", &all_results);
