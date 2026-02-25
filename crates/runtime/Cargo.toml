@@ -114,6 +114,11 @@ name = "sync"
 path = "../../benches/sync.rs"
 harness = false
 
+[[bench]]
+name = "hugepages"
+path = "../../benches/hugepages.rs"
+harness = false
+
 [[bin]]
 name = "nvme_bench"
 path = "../../tools/nvme_bench.rs"
