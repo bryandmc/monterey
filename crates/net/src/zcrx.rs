@@ -34,7 +34,7 @@ pub struct ZcRxConfig {
     /// Default: 4096.
     pub refill_ring_entries: u32,
 
-    /// Huge page policy for the receive area. Default: `Never`.
+    /// Huge page policy for the receive area. Default: `Auto`.
     pub huge_pages: HugePages,
 }
 
@@ -45,7 +45,7 @@ impl Default for ZcRxConfig {
             hw_rx_queue: 0,
             area_size: 16 * 1024 * 1024,
             refill_ring_entries: 4096,
-            huge_pages: HugePages::Never,
+            huge_pages: HugePages::Auto,
         }
     }
 }

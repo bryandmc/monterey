@@ -267,4 +267,118 @@ mod mmap_tests {
         assert!(!region.as_ptr().is_null());
         assert!(region.len() >= size);
     }
+
+    #[test]
+    fn mmap_auto_large_succeeds() {
+        // 4 MiB with Auto — must succeed (fallback to regular pages if needed).
+        let size = 4 * 1024 * 1024;
+        let region = MmapRegion::alloc(size, HugePages::Auto).unwrap();
+        assert!(!region.as_ptr().is_null());
+        assert!(region.len() >= size);
+
+        // Write and read back to verify the mapping is usable.
+        unsafe {
+            let ptr = region.as_ptr();
+            // Write at start, middle, and end.
+            ptr.write(0xAA);
+            ptr.add(size / 2).write(0xBB);
+            ptr.add(size - 1).write(0xCC);
+            assert_eq!(ptr.read(), 0xAA);
+            assert_eq!(ptr.add(size / 2).read(), 0xBB);
+            assert_eq!(ptr.add(size - 1).read(), 0xCC);
+        }
+    }
+
+    #[test]
+    fn mmap_auto_actually_uses_hugepages() {
+        // Probe: try Require with 2 MiB. If it succeeds, the system has
+        // huge pages and Auto should also get them (rounded to 2 MiB).
+        let probe = mmap_anonymous(HUGE_2MB, HugePages::Require);
+        if let Ok((ptr, len)) = probe {
+            // System has huge pages — clean up probe.
+            unsafe { libc::munmap(ptr as *mut libc::c_void, len) };
+
+            // Now allocate with Auto — should get huge pages too.
+            let region = MmapRegion::alloc(HUGE_2MB, HugePages::Auto).unwrap();
+            // When MAP_HUGETLB succeeds, length is rounded to 2 MiB.
+            assert_eq!(region.len(), HUGE_2MB);
+            unsafe {
+                region.as_ptr().write(0xDE);
+                assert_eq!(region.as_ptr().read(), 0xDE);
+            }
+        }
+        // else: no huge pages available, skip silently.
+    }
+
+    #[test]
+    fn mmap_auto_smaps_verification() {
+        // Allocate 4 MiB with Auto, then check /proc/self/smaps for
+        // AnonHugePages > 0 on this mapping.
+        let size = 4 * 1024 * 1024;
+        let region = MmapRegion::alloc(size, HugePages::Auto).unwrap();
+        let base = region.as_ptr() as usize;
+
+        // Touch every page to ensure they're faulted in.
+        for offset in (0..size).step_by(4096) {
+            unsafe { region.as_ptr().add(offset).write_volatile(0x42) };
+        }
+
+        // Parse /proc/self/smaps to find our mapping.
+        let smaps = match std::fs::read_to_string("/proc/self/smaps") {
+            Ok(s) => s,
+            Err(_) => return, // smaps unavailable, skip
+        };
+
+        let mut in_our_region = false;
+        let mut found_hugepages = false;
+        for line in smaps.lines() {
+            // VMA header lines look like: "7f1234000000-7f1234400000 rw-p ..."
+            if let Some(dash_pos) = line.find('-') {
+                if let Ok(start) = usize::from_str_radix(&line[..dash_pos], 16) {
+                    in_our_region = start == base;
+                }
+            }
+            if in_our_region {
+                if line.starts_with("AnonHugePages:") {
+                    let val: usize = line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    if val > 0 {
+                        found_hugepages = true;
+                    }
+                }
+                if line.starts_with("VmFlags:") && line.contains("ht") {
+                    found_hugepages = true;
+                }
+            }
+        }
+        // We don't assert found_hugepages — it depends on system config.
+        // This test just verifies the parsing doesn't crash.
+        let _ = found_hugepages;
+    }
+
+    #[test]
+    fn mmap_require_returns_error_without_hugepages() {
+        // Require should return Err (not panic) when huge pages are
+        // unavailable. If they ARE available, just verify it succeeds.
+        let result = mmap_anonymous(HUGE_2MB, HugePages::Require);
+        match result {
+            Ok((ptr, len)) => {
+                // System has huge pages — verify the mapping works.
+                assert!(!ptr.is_null());
+                assert_eq!(len, HUGE_2MB);
+                unsafe {
+                    (ptr as *mut u8).write(0xEF);
+                    assert_eq!((ptr as *mut u8).read(), 0xEF);
+                    libc::munmap(ptr as *mut libc::c_void, len);
+                }
+            }
+            Err(e) => {
+                // No huge pages — should be a clean error, not a panic.
+                assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory)
+            }
+        }
+    }
 }

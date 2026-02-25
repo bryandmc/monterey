@@ -1119,6 +1119,21 @@ fn zero_copy_recv_write_provided() {
     });
 }
 
+// ── HugePages::Auto integration test ─────────────────────────────────────────
+
+#[test]
+fn runtime_auto_hugepages() {
+    // Start a 1-core runtime with default config (HugePages::Auto).
+    // Acquire a buffer, write/read, proving the full stack works.
+    run_async_test(|| async {
+        let pool = current_buf_pool();
+        let mut buf = acquire_buf(&pool).expect("acquire buf");
+        let data = b"hugepage auto test";
+        buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+        assert_eq!(&buf.as_slice()[..data.len()], &data[..]);
+    });
+}
+
 // ── Typed cross-core messaging tests ─────────────────────────────────────────
 
 #[test]

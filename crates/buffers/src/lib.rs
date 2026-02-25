@@ -47,10 +47,10 @@ pub fn current_provided_ring() -> Rc<ProvidedBufRing> {
 /// which reduce TLB pressure by ~512x compared to regular 4 KiB pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HugePages {
-    /// Do not use huge pages. Default behavior unchanged.
-    #[default]
+    /// Do not use huge pages.
     Never,
     /// Try `MAP_HUGETLB`; fall back to regular mmap + `madvise(MADV_HUGEPAGE)`.
+    #[default]
     Auto,
     /// Require `MAP_HUGETLB`. Fail if huge pages are unavailable.
     Require,
@@ -77,7 +77,7 @@ pub struct BufferConfig {
     pub ring_buf_size: usize,
     /// Buffer group identifier used in SQEs. Default: 0.
     pub ring_group_id: u16,
-    /// Huge page policy for buffer memory allocations. Default: `Never`.
+    /// Huge page policy for buffer memory allocations. Default: `Auto`.
     pub huge_pages: HugePages,
 }
 
@@ -90,7 +90,7 @@ impl Default for BufferConfig {
             ring_count: 256,
             ring_buf_size: 4096,
             ring_group_id: 0,
-            huge_pages: HugePages::Never,
+            huge_pages: HugePages::Auto,
         }
     }
 }

@@ -266,4 +266,42 @@ mod tests {
             assert_eq!(iov.iov_len, 8192);
         }
     }
+
+    #[test]
+    fn pool_auto_uses_mmap_storage() {
+        // Enough buffers for >2MB total, proving the Mmap storage path.
+        let count = 64;
+        let buf_size = 4096;
+        let config = BufferConfig {
+            fixed_count: count,
+            fixed_buf_size: buf_size,
+            alignment: 4096,
+            huge_pages: HugePages::Auto,
+            ..BufferConfig::default()
+        };
+        let pool = FixedBufferPool::new_shared(&config, 0);
+
+        assert_eq!(pool.borrow().capacity(), count);
+        assert_eq!(pool.borrow().available(), count);
+
+        // Acquire and release a buffer.
+        let buf = FixedBufferPool::acquire(&pool).unwrap();
+        unsafe {
+            buf.as_ptr().write(0xCD);
+            assert_eq!(buf.as_ptr().read(), 0xCD);
+        }
+        let idx = buf.index();
+        drop(buf);
+        let buf2 = FixedBufferPool::acquire(&pool).unwrap();
+        assert_eq!(buf2.index(), idx);
+        drop(buf2);
+
+        // Verify contiguous iovecs (proves Mmap storage, not Heap).
+        let iovecs = pool.borrow().as_iovecs();
+        assert_eq!(iovecs.len(), count);
+        for i in 1..count {
+            let prev_end = iovecs[i - 1].iov_base as usize + iovecs[i - 1].iov_len;
+            assert_eq!(iovecs[i].iov_base as usize, prev_end);
+        }
+    }
 }
