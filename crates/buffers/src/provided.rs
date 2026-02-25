@@ -74,8 +74,6 @@ impl ProvidedBufRing {
                 return Err(e);
             }
         };
-        let buf_base = buf_base as *mut u8;
-
         // The tail is stored in the `resv` field of ring_ptr[0].
         // SAFETY: ring_ptr is valid, properly aligned, and we own the memory.
         let tail = unsafe { BufRingEntry::tail(ring_ptr) } as *const AtomicU16;

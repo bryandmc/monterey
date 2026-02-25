@@ -26,7 +26,7 @@ pub use aligned::{AlignedBuffer, MmapRegion};
 thread_local! {
     /// The current core's provided buffer ring.
     /// Set by `core_main` after initializing and registering the ring.
-    pub static CURRENT_PROVIDED_RING: RefCell<Option<Rc<ProvidedBufRing>>> = RefCell::new(None);
+    pub static CURRENT_PROVIDED_RING: RefCell<Option<Rc<ProvidedBufRing>>> = const { RefCell::new(None) };
 }
 
 /// Get the current core's provided buffer ring.

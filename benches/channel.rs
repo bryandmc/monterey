@@ -76,7 +76,7 @@ async fn bench_bounded(capacity: usize) -> BenchResult {
     // Receiver: drive in the main task and measure throughput.
     let t0 = Instant::now();
     let mut received = 0u64;
-    while let Some(_) = rx.recv().await {
+    while rx.recv().await.is_some() {
         received += 1;
         if received == MESSAGES {
             break;
@@ -105,7 +105,7 @@ async fn bench_unbounded() -> BenchResult {
     // Receiver: drain all messages.
     let t0 = Instant::now();
     let mut received = 0u64;
-    while let Some(_) = rx.recv().await {
+    while rx.recv().await.is_some() {
         received += 1;
         if received == MESSAGES {
             break;

@@ -70,9 +70,7 @@ async fn nvme_passthru_inner(
 
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
 
-    if result < 0 {
-        Err(NvmeError::from_kernel_result(result))
-    } else if result > 0 {
+    if result != 0 {
         Err(NvmeError::from_kernel_result(result))
     } else {
         Ok(NvmeResult { status: 0, result: 0 })

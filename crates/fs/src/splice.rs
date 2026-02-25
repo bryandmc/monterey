@@ -17,37 +17,9 @@ pub struct SpliceFlags {
 impl SpliceFlags {
     fn to_libc(self) -> u32 {
         let mut f = 0u32;
-        if self.r#move { f |= libc::SPLICE_F_MOVE as u32; }
-        if self.nonblock { f |= libc::SPLICE_F_NONBLOCK as u32; }
+        if self.r#move { f |= libc::SPLICE_F_MOVE; }
+        if self.nonblock { f |= libc::SPLICE_F_NONBLOCK; }
         f
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splice_flags_default() {
-        let flags = SpliceFlags::default();
-        assert!(!flags.r#move);
-        assert!(!flags.nonblock);
-        assert_eq!(flags.to_libc(), 0);
-    }
-
-    #[test]
-    fn splice_flags_to_libc() {
-        let flags = SpliceFlags { r#move: true, nonblock: false };
-        assert_eq!(flags.to_libc(), libc::SPLICE_F_MOVE as u32);
-
-        let flags = SpliceFlags { r#move: false, nonblock: true };
-        assert_eq!(flags.to_libc(), libc::SPLICE_F_NONBLOCK as u32);
-
-        let flags = SpliceFlags { r#move: true, nonblock: true };
-        assert_eq!(
-            flags.to_libc(),
-            libc::SPLICE_F_MOVE as u32 | libc::SPLICE_F_NONBLOCK as u32
-        );
     }
 }
 
@@ -162,4 +134,32 @@ pub async fn tee(
 
     let (result, _) = YieldOnCompletion::new(slot_id).await;
     Ok(check_io_result(result)? as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splice_flags_default() {
+        let flags = SpliceFlags::default();
+        assert!(!flags.r#move);
+        assert!(!flags.nonblock);
+        assert_eq!(flags.to_libc(), 0);
+    }
+
+    #[test]
+    fn splice_flags_to_libc() {
+        let flags = SpliceFlags { r#move: true, nonblock: false };
+        assert_eq!(flags.to_libc(), libc::SPLICE_F_MOVE);
+
+        let flags = SpliceFlags { r#move: false, nonblock: true };
+        assert_eq!(flags.to_libc(), libc::SPLICE_F_NONBLOCK);
+
+        let flags = SpliceFlags { r#move: true, nonblock: true };
+        assert_eq!(
+            flags.to_libc(),
+            libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK
+        );
+    }
 }

@@ -82,11 +82,8 @@ async fn test_flume_stream() {
     });
 
     let mut received = Vec::new();
-    loop {
-        match rx.recv_async().await {
-            Ok(val) => received.push(val),
-            Err(_) => break, // Channel closed.
-        }
+    while let Ok(val) = rx.recv_async().await {
+        received.push(val);
     }
 
     assert_eq!(received.len(), count as usize);
@@ -168,11 +165,8 @@ async fn bench_flume_throughput() {
 
     let t0 = Instant::now();
     let mut n = 0u64;
-    loop {
-        match rx.recv_async().await {
-            Ok(_) => n += 1,
-            Err(_) => break,
-        }
+    while rx.recv_async().await.is_ok() {
+        n += 1;
     }
     let elapsed = t0.elapsed();
 
@@ -197,7 +191,7 @@ async fn bench_tokio_throughput() {
 
     let t0 = Instant::now();
     let mut n = 0u64;
-    while let Some(_) = rx.recv().await {
+    while rx.recv().await.is_some() {
         n += 1;
     }
     let elapsed = t0.elapsed();

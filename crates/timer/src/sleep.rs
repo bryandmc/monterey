@@ -38,45 +38,43 @@ impl Future for SleepFuture {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        loop {
-            match &self.state {
-                SleepState::NotStarted => {
-                    let deadline = self.deadline;
-                    let ts = instant_to_timespec(deadline);
-                    let (user_data, slot_id, ts_idx) = CURRENT_REACTOR.with(|r| {
-                        r.borrow_mut()
-                            .as_mut()
-                            .expect("sleep called outside of a monterey runtime")
-                            .submit_timeout(ts, cx.waker())
-                    });
-                    self.state = SleepState::Waiting { user_data, slot_id, ts_idx };
-                    return Poll::Pending;
-                }
+        match &self.state {
+            SleepState::NotStarted => {
+                let deadline = self.deadline;
+                let ts = instant_to_timespec(deadline);
+                let (user_data, slot_id, ts_idx) = CURRENT_REACTOR.with(|r| {
+                    r.borrow_mut()
+                        .as_mut()
+                        .expect("sleep called outside of a monterey runtime")
+                        .submit_timeout(ts, cx.waker())
+                });
+                self.state = SleepState::Waiting { user_data, slot_id, ts_idx };
+                Poll::Pending
+            }
 
-                SleepState::Waiting { slot_id, ts_idx, .. } => {
-                    let result = CURRENT_REACTOR.with(|r| {
-                        let guard = r.borrow();
-                        let reactor = guard.as_ref().unwrap();
-                        reactor.slab().poll(*slot_id, cx)
-                    });
-                    match result {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(_) => {
-                            let ts_idx = *ts_idx;
-                            CURRENT_REACTOR.with(|r| {
-                                let mut guard = r.borrow_mut();
-                                let reactor = guard.as_mut().unwrap();
-                                reactor.slab().release(*slot_id);
-                                reactor.release_timespec(ts_idx);
-                            });
-                            self.state = SleepState::Done;
-                            return Poll::Ready(());
-                        }
+            SleepState::Waiting { slot_id, ts_idx, .. } => {
+                let result = CURRENT_REACTOR.with(|r| {
+                    let guard = r.borrow();
+                    let reactor = guard.as_ref().unwrap();
+                    reactor.slab().poll(*slot_id, cx)
+                });
+                match result {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(_) => {
+                        let ts_idx = *ts_idx;
+                        CURRENT_REACTOR.with(|r| {
+                            let mut guard = r.borrow_mut();
+                            let reactor = guard.as_mut().unwrap();
+                            reactor.slab().release(*slot_id);
+                            reactor.release_timespec(ts_idx);
+                        });
+                        self.state = SleepState::Done;
+                        Poll::Ready(())
                     }
                 }
-
-                SleepState::Done => return Poll::Ready(()),
             }
+
+            SleepState::Done => Poll::Ready(()),
         }
     }
 }

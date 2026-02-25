@@ -46,6 +46,11 @@ impl AlignedBuffer {
     pub fn len(&self) -> usize {
         self.len
     }
+
+    /// Returns true if the buffer has zero length.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl Drop for AlignedBuffer {
@@ -215,6 +220,11 @@ impl MmapRegion {
     pub fn len(&self) -> usize {
         self.len
     }
+
+    /// Returns true if the region has zero length.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl Drop for MmapRegion {
@@ -370,8 +380,8 @@ mod mmap_tests {
                 assert!(!ptr.is_null());
                 assert_eq!(len, HUGE_2MB);
                 unsafe {
-                    (ptr as *mut u8).write(0xEF);
-                    assert_eq!((ptr as *mut u8).read(), 0xEF);
+                    ptr.write(0xEF);
+                    assert_eq!(ptr.read(), 0xEF);
                     libc::munmap(ptr as *mut libc::c_void, len);
                 }
             }

@@ -35,14 +35,15 @@ const QD_SWEEP_ITERS: u64 = 100_000;
 // ── Entry point ──────────────────────────────────────────────────────────────
 
 fn main() {
-    let dev_path = match std::env::args().nth(1) {
-        Some(p) => PathBuf::from(p),
-        None => {
-            println!("Skipping nvme_iops: no device path provided.");
-            println!("  Usage: cargo bench --bench nvme_iops -- /dev/ng0n1");
-            return;
-        }
-    };
+    let dev_path = std::env::args()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev/ng0n1"));
+
+    if let Err(e) = std::fs::metadata(&dev_path) {
+        println!("Skipping nvme_iops: {} ({})", dev_path.display(), e);
+        return;
+    }
 
     println!("nvme_iops — read-only NVMe passthrough benchmark");
     println!("device: {}", dev_path.display());

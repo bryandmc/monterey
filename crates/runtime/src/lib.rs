@@ -364,7 +364,7 @@ impl RuntimeJoinHandle {
     pub fn join(self) -> io::Result<()> {
         for t in self.threads {
             t.join().map_err(|_| {
-                io::Error::new(io::ErrorKind::Other, "monterey core thread panicked")
+                io::Error::other("monterey core thread panicked")
             })?;
         }
         Ok(())

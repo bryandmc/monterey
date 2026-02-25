@@ -154,7 +154,7 @@ async fn bench_bounded_channel_64() -> BenchResult {
 
     let t0 = Instant::now();
     let mut received = 0u64;
-    while let Some(_) = rx.recv().await {
+    while rx.recv().await.is_some() {
         received += 1;
         if received == MESSAGES {
             break;
@@ -184,7 +184,7 @@ async fn bench_unbounded_channel() -> BenchResult {
     // Drain all messages.
     let t0 = Instant::now();
     let mut received = 0u64;
-    while let Some(_) = rx.recv().await {
+    while rx.recv().await.is_some() {
         received += 1;
         if received == MESSAGES {
             break;

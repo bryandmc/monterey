@@ -53,7 +53,7 @@ impl NvmeDeviceParams {
 
     /// Check alignment of a buffer address and size against the LBA size.
     pub fn validate_alignment(&self, addr: usize, size: usize) -> Result<(), NvmeError> {
-        if addr % self.lba_size != 0 || size % self.lba_size != 0 {
+        if !addr.is_multiple_of(self.lba_size) || !size.is_multiple_of(self.lba_size) {
             return Err(NvmeError::Misaligned {
                 addr,
                 size,

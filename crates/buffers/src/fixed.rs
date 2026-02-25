@@ -66,7 +66,7 @@ impl FixedBufferPool {
             FixedStorage::Heap(buffers)
         } else {
             assert!(
-                config.fixed_buf_size % config.alignment == 0,
+                config.fixed_buf_size.is_multiple_of(config.alignment),
                 "fixed_buf_size ({}) must be a multiple of alignment ({}) for contiguous mmap",
                 config.fixed_buf_size,
                 config.alignment,

@@ -75,18 +75,10 @@ pub const PRIORITY_IDLE: usize = 3;
 ///
 /// Useful for ensuring that latency-sensitive foreground tasks (e.g., query
 /// dispatch) preempt background compaction or scrub tasks.
+#[derive(Default)]
 pub struct PriorityScheduler {
     levels: [VecDeque<TaskId>; PRIORITY_LEVELS],
     count: usize,
-}
-
-impl Default for PriorityScheduler {
-    fn default() -> Self {
-        Self {
-            levels: Default::default(),
-            count: 0,
-        }
-    }
 }
 
 impl PriorityScheduler {

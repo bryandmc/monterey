@@ -32,7 +32,7 @@ struct SlotBitmap {
 impl SlotBitmap {
     /// Create a bitmap with `capacity` slots, all initially free.
     fn new(capacity: usize) -> Self {
-        let num_words = (capacity + 63) / 64;
+        let num_words = capacity.div_ceil(64);
         let mut words = vec![u64::MAX; num_words];
         // Clear bits beyond capacity in the last word.
         let remainder = capacity % 64;

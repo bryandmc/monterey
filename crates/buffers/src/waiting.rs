@@ -18,7 +18,7 @@ thread_local! {
     /// The current core's buffer pool (single source of truth).
     /// Set by `core_main` after initializing the pool.
     /// `current_buf_pool()` coerces from this to `SharedBufferPool`.
-    pub static CURRENT_WAITING_POOL: RefCell<Option<SharedWaitingPool>> = RefCell::new(None);
+    pub static CURRENT_WAITING_POOL: RefCell<Option<SharedWaitingPool>> = const { RefCell::new(None) };
 }
 
 /// Get the current core's `SharedWaitingPool`.

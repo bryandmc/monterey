@@ -98,8 +98,6 @@ impl ZcRxIfq {
         //    Uses mmap_anonymous which always includes MAP_POPULATE (fixes
         //    latent NUMA locality bug) and supports huge pages.
         let (area_ptr, area_mmap_len) = mmap_anonymous(config.area_size, config.huge_pages)?;
-        let area_ptr = area_ptr as *mut u8;
-
         // 3. Set up kernel registration structs.
         let mut area_reg = io_uring_zcrx_area_reg {
             addr: area_ptr as u64,
@@ -125,9 +123,8 @@ impl ZcRxIfq {
         // SAFETY: register_ifq passes the struct to the kernel via io_uring_register(2).
         // The kernel writes back to ifq_reg (offsets, zcrx_id), area_reg (rq_area_token),
         // and region_desc (mmap_offset, size) through the pointers in the structs.
-        reactor.register_ifq(&ifq_reg).map_err(|e| {
+        reactor.register_ifq(&ifq_reg).inspect_err(|_| {
             unsafe { libc::munmap(area_ptr as *mut libc::c_void, area_mmap_len); }
-            e
         })?;
 
         // Read kernel-filled output fields.

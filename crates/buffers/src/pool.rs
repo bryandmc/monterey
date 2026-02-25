@@ -250,7 +250,7 @@ impl BufferPool for NopPool {
     fn release(&mut self, _index: u16) {
         // Free the boxed allocation on release.
         unsafe {
-            let _ = Box::from_raw(std::slice::from_raw_parts_mut(self.ptr, self.len));
+            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len));
         }
     }
     fn buf_size(&self) -> usize { self.len }

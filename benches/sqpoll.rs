@@ -98,7 +98,7 @@ fn free_port() -> u16 {
 }
 
 fn format_size(bytes: usize) -> String {
-    if bytes >= 1024 && bytes % 1024 == 0 {
+    if bytes >= 1024 && bytes.is_multiple_of(1024) {
         format!("{}k", bytes / 1024)
     } else {
         format!("{}b", bytes)

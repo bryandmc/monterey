@@ -114,10 +114,10 @@ const VTABLE: RawWakerVTable = RawWakerVTable::new(
     |ptr| RawWaker::new(ptr, &VTABLE),
 
     // wake: consumes the waker. Route to correct core.
-    |ptr| do_wake(ptr),
+    do_wake,
 
     // wake_by_ref: borrows the waker. Identical to wake since no owned resource.
-    |ptr| do_wake(ptr),
+    do_wake,
 
     // drop: nothing to free — the data is just a usize.
     |_ptr| {},
