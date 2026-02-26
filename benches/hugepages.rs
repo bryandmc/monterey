@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monterey::{
-    BufferConfig, FixedFd, HugePages, LinkedChain, OwnedBuf, RingConfig, Runtime,
-    RuntimeConfig, CURRENT_REACTOR,
+    BufferConfig, FixedFd, HugePages, OwnedBuf, RingConfig, Runtime,
+    RuntimeConfig, submit_sqe,
     accept_once, acquire_buf, close, current_buf_pool, open, recv_once, send, shutdown,
     spawn, tcp_connect, tcp_listen,
     OpenFlags, Shutdown, oneshot,
@@ -218,9 +218,7 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    match future.await {
+    match submit_sqe(sqe).await {
         Ok(_) => Some(fd),
         Err(e) => {
             println!("[skip] O_DIRECT write failed: {e}");
@@ -241,10 +239,8 @@ async fn do_read_fixed_4k(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize>
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    let results = future.await.map_err(|e| e.error)?;
-    Ok(results[0].0 as usize)
+    let (n, _) = submit_sqe(sqe).await?;
+    Ok(n as usize)
 }
 
 async fn bench_direct_read_4k(fd: FixedFd, prefix: &str) -> BenchResult {
@@ -282,9 +278,7 @@ async fn do_write_fixed_4k(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<()> {
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    future.await.map_err(|e| e.error)?;
+    submit_sqe(sqe).await?;
     Ok(())
 }
 

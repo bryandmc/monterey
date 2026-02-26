@@ -18,7 +18,7 @@ pub use io_uring::types::Timespec;
 pub use cqe::{OpType, CompletionSlab, SlotId, RawCqe, TimespecIdx, encode_user_data, decode_user_data};
 pub use chain::{LinkedChain, ChainFuture, ChainError};
 pub use registered::{FixedFd, FixedFileTable};
-pub use submit::{YieldOnCompletion, MultiCompletion, check_io_result};
+pub use submit::{YieldOnCompletion, MultiCompletion, check_io_result, submit_sqe};
 
 thread_local! {
     // Thread-local reference to the current core's reactor.

@@ -107,6 +107,24 @@ impl Drop for MultiCompletion {
     }
 }
 
+/// Submit a single SQE and await its completion.
+///
+/// Allocates a completion slot, sets `user_data`, pushes the SQE, and awaits
+/// the CQE. Returns `(result, flags)` on success. For linked chains of
+/// multiple SQEs, use [`LinkedChain`](crate::LinkedChain) instead.
+pub async fn submit_sqe(sqe: io_uring::squeue::Entry) -> std::io::Result<(i32, u32)> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("submit_sqe: not on monterey core");
+        let (ud, slot_id) = reactor.alloc_completion(crate::cqe::OpType::Io);
+        reactor.push_sqe(sqe.user_data(ud));
+        slot_id
+    });
+    let (result, flags) = YieldOnCompletion::new(slot_id).await;
+    check_io_result(result)?;
+    Ok((result, flags))
+}
+
 /// Convert a negative kernel result to an `io::Error`.
 #[inline]
 pub fn check_io_result(result: i32) -> std::io::Result<i32> {

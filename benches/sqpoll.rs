@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monterey::{
-    FixedFd, LinkedChain, Runtime, RuntimeConfig, RingConfig, SqPollConfig,
+    FixedFd, Runtime, RuntimeConfig, RingConfig, SqPollConfig, submit_sqe,
     accept_once, acquire_buf, close, current_buf_pool, fsync, open, pipe, read, send, send_fixed, shutdown,
-    sleep, spawn, tcp_connect, tcp_listen, oneshot, OpenFlags, Shutdown, CURRENT_REACTOR,
+    sleep, spawn, tcp_connect, tcp_listen, oneshot, OpenFlags, Shutdown,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -124,7 +124,7 @@ fn random_offset(state: &mut u64, file_size: usize) -> u64 {
 
 // ── Disk helpers ─────────────────────────────────────────────────────────────
 
-/// Buffered write via raw SQE + LinkedChain (same technique as fs.rs).
+/// Buffered write via raw SQE.
 async fn do_buffered_write(fd: FixedFd, data: &[u8]) -> std::io::Result<()> {
     let sqe = io_uring::opcode::Write::new(
         io_uring::types::Fixed(fd.index()),
@@ -133,9 +133,7 @@ async fn do_buffered_write(fd: FixedFd, data: &[u8]) -> std::io::Result<()> {
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    future.await.map_err(|e| e.error)?;
+    submit_sqe(sqe).await?;
     Ok(())
 }
 
@@ -148,9 +146,7 @@ async fn do_buffered_write_at(fd: FixedFd, data: &[u8], offset: u64) -> std::io:
     )
     .offset(offset)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    future.await.map_err(|e| e.error)?;
+    submit_sqe(sqe).await?;
     Ok(())
 }
 
@@ -1089,9 +1085,7 @@ async fn do_buffered_pipe_write(fd: FixedFd, data: &[u8]) -> std::io::Result<()>
         data.len() as u32,
     )
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    future.await.map_err(|e| e.error)?;
+    submit_sqe(sqe).await?;
     Ok(())
 }
 

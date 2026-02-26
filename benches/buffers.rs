@@ -20,8 +20,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    BufferConfig, FixedFd, LinkedChain, OwnedBuf, RingConfig, Runtime,
-    RuntimeConfig, CURRENT_REACTOR,
+    BufferConfig, FixedFd, OwnedBuf, RingConfig, Runtime,
+    RuntimeConfig, submit_sqe,
     accept_once, acquire_buf, close, current_buf_pool, open, recv_once, send, shutdown,
     spawn, tcp_connect, tcp_listen,
     OpenFlags, Shutdown, oneshot,
@@ -127,11 +127,9 @@ async fn do_recv_heap(fd: FixedFd, size: usize) -> std::io::Result<usize> {
         size as u32,
     )
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    let results = future.await.map_err(|e| e.error)?;
+    let (n, _) = submit_sqe(sqe).await?;
     drop(buf);
-    Ok(results[0].0 as usize)
+    Ok(n as usize)
 }
 
 /// Recv with a pre-allocated, reused buffer.
@@ -142,10 +140,8 @@ async fn do_recv_prealloc(fd: FixedFd, buf: &mut [u8]) -> std::io::Result<usize>
         buf.len() as u32,
     )
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    let results = future.await.map_err(|e| e.error)?;
-    Ok(results[0].0 as usize)
+    let (n, _) = submit_sqe(sqe).await?;
+    Ok(n as usize)
 }
 
 // ── Low-level read helpers ───────────────────────────────────────────────────
@@ -159,10 +155,8 @@ async fn do_read_regular(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize> 
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    let results = future.await.map_err(|e| e.error)?;
-    Ok(results[0].0 as usize)
+    let (n, _) = submit_sqe(sqe).await?;
+    Ok(n as usize)
 }
 
 /// Read with IORING_OP_READ_FIXED (pre-pinned registered buffer).
@@ -175,10 +169,8 @@ async fn do_read_fixed(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize> {
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    let results = future.await.map_err(|e| e.error)?;
-    Ok(results[0].0 as usize)
+    let (n, _) = submit_sqe(sqe).await?;
+    Ok(n as usize)
 }
 
 // ── Network recv benchmarks ──────────────────────────────────────────────────
@@ -333,7 +325,7 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
     let mut buf = acquire_buf(&pool).expect("acquire buf for pre-fill");
     buf.as_mut_slice()[..BUF_SIZE].fill(0xAB);
 
-    // Write via LinkedChain through main ring (IOPOLL disabled).
+    // Write via main ring (IOPOLL disabled).
     let sqe = io_uring::opcode::WriteFixed::new(
         io_uring::types::Fixed(fd.index()),
         buf.as_ptr() as *const u8,
@@ -342,9 +334,7 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    match future.await {
+    match submit_sqe(sqe).await {
         Ok(_) => Some(fd),
         Err(e) => {
             println!("[skip] O_DIRECT write failed: {e}");

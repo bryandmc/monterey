@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use monterey::{
-    LinkedChain, OpenFlags, Runtime, RuntimeConfig, CURRENT_REACTOR,
+    OpenFlags, Runtime, RuntimeConfig, submit_sqe,
     acquire_buf, bounded, current_buf_pool, oneshot, open, read, write, sleep, spawn, unbounded, unlink,
 };
 
@@ -237,20 +237,12 @@ async fn bench_nop_sqe() -> BenchResult {
 
     // Warmup.
     for _ in 0..1_000u64 {
-        let chain = LinkedChain::new().push(io_uring::opcode::Nop::new().build());
-        let future = CURRENT_REACTOR.with(|r| {
-            chain.submit(r.borrow_mut().as_mut().unwrap())
-        });
-        let _ = future.await;
+        let _ = submit_sqe(io_uring::opcode::Nop::new().build()).await;
     }
 
     let t0 = Instant::now();
     for _ in 0..ITERS {
-        let chain = LinkedChain::new().push(io_uring::opcode::Nop::new().build());
-        let future = CURRENT_REACTOR.with(|r| {
-            chain.submit(r.borrow_mut().as_mut().unwrap())
-        });
-        let _ = future.await;
+        let _ = submit_sqe(io_uring::opcode::Nop::new().build()).await;
     }
     bench_result("nop_sqe", "io", ITERS, t0.elapsed())
 }

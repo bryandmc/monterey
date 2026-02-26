@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    BufferConfig, LinkedChain, OwnedBuf, RingConfig, Runtime, RuntimeConfig, CURRENT_REACTOR,
+    BufferConfig, OwnedBuf, RingConfig, Runtime, RuntimeConfig, submit_sqe,
     acquire_buf, close, current_buf_pool, fdatasync, fsync, open, pipe, read, read_direct, splice,
     spawn, statx, unlink, write_direct, OpenFlags, SpliceFlags, StatxMask,
 };
@@ -211,9 +211,7 @@ async fn do_buffered_write(fd: FixedFd, data: &[u8]) -> std::io::Result<()> {
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    future.await.map_err(|e| e.error)?;
+    submit_sqe(sqe).await?;
     Ok(())
 }
 
@@ -227,9 +225,7 @@ async fn do_direct_write_main_ring(fd: FixedFd, buf: &OwnedBuf) -> std::io::Resu
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    future.await.map_err(|e| e.error)?;
+    submit_sqe(sqe).await?;
     Ok(())
 }
 
@@ -243,10 +239,8 @@ async fn do_direct_read_main_ring(fd: FixedFd, buf: &mut OwnedBuf) -> std::io::R
     )
     .offset(0)
     .build();
-    let chain = LinkedChain::new().push(sqe);
-    let future = CURRENT_REACTOR.with(|r| chain.submit(r.borrow_mut().as_mut().unwrap()));
-    let results = future.await.map_err(|e| e.error)?;
-    Ok(results[0].0 as usize)
+    let (n, _) = submit_sqe(sqe).await?;
+    Ok(n as usize)
 }
 
 // ── Buffered I/O benchmarks ─────────────────────────────────────────────────

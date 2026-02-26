@@ -52,6 +52,7 @@ pub use monterey_reactor::{
     FixedFd,
     RingConfig, SqPollConfig, IoPollConfig,
     LinkedChain, ChainFuture, ChainError,
+    submit_sqe,
     CURRENT_REACTOR, RING_FD_TABLE,
 };
 
