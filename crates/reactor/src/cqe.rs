@@ -244,6 +244,7 @@ impl CompletionSlab {
     /// if waiting for more data.
     pub fn poll_multi(&self, id: SlotId, cx: &mut Context<'_>) -> Poll<Option<RawCqe>> {
         let entry = &self.entries[id.index as usize];
+        debug_assert!(entry.multi.get(), "poll_multi called on single-shot slot");
         if let Some(cqe) = entry.pending.borrow_mut().pop_front() {
             return Poll::Ready(Some(cqe));
         }
