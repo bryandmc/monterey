@@ -1,9 +1,7 @@
 //! io_uring ring setup, configuration, and the core `Reactor` type.
 
-use std::collections::HashMap;
 use std::io;
 use std::os::unix::io::RawFd;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
@@ -19,8 +17,8 @@ type IoPollRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry32>;
 use monterey_buffers::BufferPool;
 
 use crate::cqe::{
-    CompletionSlab, MultiShotSlot, OpType, RawCqe, SlotId, TimespecIdx, TimespecPool,
-    MULTI_SENTINEL, decode_user_data, encode_user_data,
+    CompletionSlab, OpType, RawCqe, SlotId, TimespecIdx, TimespecPool,
+    decode_user_data, encode_user_data,
 };
 use crate::registered::{FixedFd, FixedFileTable};
 
@@ -156,14 +154,8 @@ pub struct Reactor {
     /// Mid-turn flush trigger threshold.
     submit_threshold: usize,
 
-    /// Pre-allocated slab for single-shot completion slots (hot path).
+    /// Pre-allocated slab for completion slots (single-shot and multi-shot).
     slab: CompletionSlab,
-
-    /// HashMap for completion slots
-    multi_slots: HashMap<u64, Rc<MultiShotSlot>>,
-
-    /// Monotonically increasing counter for multishot user_data uniqueness.
-    next_multi_token: u16,
 
     /// Current core ID.
     core_id: usize,
@@ -218,8 +210,6 @@ impl Reactor {
             pending_iopoll_sqes: 0,
             submit_threshold: config.submit_threshold,
             slab: CompletionSlab::new(slab_capacity),
-            multi_slots: HashMap::with_capacity(16),
-            next_multi_token: 0,
             core_id,
             iopoll_inflight: 0,
             sqpoll: config.sqpoll.is_some(),
@@ -398,11 +388,13 @@ impl Reactor {
         &self.slab
     }
 
-    /// Allocate a unique user_data for a multishot operation (HashMap-backed).
-    pub fn next_multi_user_data(&mut self, op: OpType) -> u64 {
-        let token = self.next_multi_token;
-        self.next_multi_token = self.next_multi_token.wrapping_add(1);
-        encode_user_data(op, 0, SlotId { index: MULTI_SENTINEL, generation: token })
+    /// Allocate a slab slot for a multi-shot operation and return `(user_data, SlotId)`.
+    ///
+    /// Multi-shot slots queue CQEs internally and are polled via `slab().poll_multi()`.
+    pub fn alloc_multi_completion(&self, op: OpType) -> (u64, SlotId) {
+        let slot_id = self.slab.alloc_multi();
+        let ud = encode_user_data(op, 0, slot_id);
+        (ud, slot_id)
     }
 
     // ── SQE submission ────────────────────────────────────────────────────────
@@ -734,22 +726,10 @@ impl Reactor {
                 // No task to wake.
             }
             OpType::Timeout | OpType::Io | OpType::FutexWait => {
-                // Multi-shot path: check HashMap first (cold, usually empty).
-                if slot_id.index == MULTI_SENTINEL {
-                    if let Some(multi) = self.multi_slots.get(&raw.user_data) {
-                        let multi = multi.clone(); // clone Rc to avoid borrow issue
-                        multi.push(*raw);
-                        if !cqueue::more(raw.flags) {
-                            self.multi_slots.remove(&raw.user_data);
-                            multi.mark_done();
-                        }
-                    }
-                    return;
-                }
-
-                // Single-shot path: look up in slab (hot path, O(1)).
-                // The generation check inside store() rejects stale CQEs.
-                self.slab.store(slot_id, raw.result, raw.flags);
+                // Unified path: both single-shot and multi-shot go through the slab.
+                // The slab entry's `multi` flag determines dispatch behavior internally.
+                // The generation check inside store_cqe() rejects stale CQEs.
+                self.slab.store_cqe(slot_id, raw, cqueue::more(raw.flags));
             }
         }
     }
@@ -789,13 +769,10 @@ impl Reactor {
     /// Submit `IORING_OP_ASYNC_CANCEL` targeting `user_data`.
     pub fn cancel_op(&mut self, user_data: u64) {
         let (_, _, slot_id) = decode_user_data(user_data);
-        if slot_id.index == MULTI_SENTINEL {
-            self.multi_slots.remove(&user_data);
-        } else {
-            // Release the slab entry so dispatch_cqe() discards the
-            // eventual -ECANCELED CQE (generation mismatch).
-            self.slab.release(slot_id);
-        }
+        // Release the slab entry so dispatch_cqe() discards the
+        // eventual -ECANCELED CQE (generation mismatch).
+        // Works for both single-shot and multi-shot slots.
+        self.slab.release(slot_id);
 
         let sqe = io_uring::opcode::AsyncCancel::new(user_data)
             .build()
@@ -880,13 +857,6 @@ impl Reactor {
         let sqe = crate::sqe::msg_ring(target_ring_fd, msg_type as i32, payload, CQE_FLAG_MSG_RING)
             .user_data(encode_user_data(OpType::MsgRing, 0, SlotId { index: 0, generation: 0 }));
         self.push_sqe(sqe);
-    }
-
-    // ── Multishot operations ──────────────────────────────────────────────────
-
-    /// Register a multishot completion slot (e.g., for ZC RX RecvZc).
-    pub fn multishot_insert(&mut self, ud: u64, slot: Rc<MultiShotSlot>) {
-        self.multi_slots.insert(ud, slot);
     }
 
     // ── IFQ registration ────────────────────────────────────────────────────

@@ -15,10 +15,10 @@ pub mod chain;
 
 pub use ring::{Reactor, RingConfig, SqPollConfig, IoPollConfig, RingFdTable, instant_to_timespec};
 pub use io_uring::types::Timespec;
-pub use cqe::{OpType, CompletionSlab, SlotId, MultiShotSlot, RawCqe, TimespecIdx, encode_user_data, decode_user_data};
+pub use cqe::{OpType, CompletionSlab, SlotId, RawCqe, TimespecIdx, encode_user_data, decode_user_data};
 pub use chain::{LinkedChain, ChainFuture, ChainError};
 pub use registered::{FixedFd, FixedFileTable};
-pub use submit::{YieldOnCompletion, check_io_result};
+pub use submit::{YieldOnCompletion, MultiCompletion, check_io_result};
 
 thread_local! {
     // Thread-local reference to the current core's reactor.

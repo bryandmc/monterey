@@ -5,11 +5,10 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use monterey_reactor::{FixedFd, MultiShotSlot, CURRENT_REACTOR};
-use monterey_reactor::submit::check_io_result;
+use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::submit::{MultiCompletion, check_io_result};
 
 use crate::msg_pool::MSG_POOL;
 
@@ -71,13 +70,11 @@ impl fmt::Debug for LazySocketAddr {
 /// into the fixed file table — no `register_files()` syscall per connection.
 /// Cancelled automatically when the `AcceptStream` is dropped.
 pub fn accept(listener: FixedFd) -> AcceptStream {
-    let (user_data, slot) = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("accept: reactor not initialized");
+    let (user_data, slot_id) = CURRENT_REACTOR.with(|r| {
+        let guard = r.borrow();
+        let reactor = guard.as_ref().expect("accept: reactor not initialized");
 
-        let ud = reactor.next_multi_user_data(monterey_reactor::OpType::Io);
-        let slot = MultiShotSlot::new();
-        reactor.multishot_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::AcceptMulti::new(
             io_uring::types::Fixed(listener.index()),
@@ -86,14 +83,14 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
         .build()
         .user_data(ud);
 
-        reactor.push_sqe(sqe);
-        (ud, slot)
+        drop(guard);
+        r.borrow_mut().as_mut().unwrap().push_sqe(sqe);
+        (ud, slot_id)
     });
 
     AcceptStream {
         _listener: listener,
-        user_data,
-        slot,
+        multi: MultiCompletion::new(slot_id, user_data),
     }
 }
 
@@ -179,11 +176,10 @@ pub(crate) fn parse_sockaddr(
 ///
 /// Uses `allocate_file_index(true)` so the kernel auto-allocates fixed file
 /// table slots — no `register_files()` syscall per connection.
-/// Cancelled via `IORING_OP_ASYNC_CANCEL` on drop.
+/// Cancelled via `IORING_OP_ASYNC_CANCEL` on drop (handled by `MultiCompletion`).
 pub struct AcceptStream {
     _listener: FixedFd,
-    user_data: u64,
-    slot: Rc<MultiShotSlot>,
+    multi: MultiCompletion,
 }
 
 impl AcceptStream {
@@ -196,7 +192,7 @@ impl AcceptStream {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<(FixedFd, LazySocketAddr)>>> {
-        match self.slot.poll_next(cx) {
+        match self.multi.poll_next(cx) {
             Poll::Ready(Some(raw)) => {
                 if raw.result < 0 {
                     return Poll::Ready(Some(Err(
@@ -224,17 +220,5 @@ impl AcceptStream {
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
-    }
-}
-
-impl Drop for AcceptStream {
-    fn drop(&mut self) {
-        CURRENT_REACTOR.with(|r| {
-            if let Ok(mut guard) = r.try_borrow_mut() {
-                if let Some(reactor) = guard.as_mut() {
-                    reactor.cancel_op(self.user_data);
-                }
-            }
-        });
     }
 }

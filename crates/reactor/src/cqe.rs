@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 // ── User data encoding ────────────────────────────────────────────────────────
@@ -37,9 +36,6 @@ impl OpType {
         }
     }
 }
-
-/// Sentinel slot index used for multishot operations (HashMap-backed, not slab).
-pub const MULTI_SENTINEL: u32 = 0xFF_FFFF;
 
 /// Index + generation pair identifying a slot in the `CompletionSlab`.
 ///
@@ -79,7 +75,7 @@ pub fn decode_user_data(ud: u64) -> (OpType, u16, SlotId) {
 /// (which writes results during `dispatch_cqe`) and futures (which poll during
 /// `run_ready`).
 struct SlabEntry {
-    /// CQE result, filled by `store()`.
+    /// CQE result, filled by `store_cqe()` (single-shot only).
     result: Cell<Option<(i32, u32)>>,
     /// Waker registered by the awaiting future.
     waker: RefCell<Option<Waker>>,
@@ -89,6 +85,12 @@ struct SlabEntry {
     next_free: Cell<u32>,
     /// True when this slot is allocated to an in-flight operation.
     occupied: Cell<bool>,
+    /// True = multi-shot mode (CQE queue); false = single-shot (inline result).
+    multi: Cell<bool>,
+    /// CQE queue for multi-shot operations. Only heap-allocates on first push.
+    pending: RefCell<VecDeque<RawCqe>>,
+    /// No more CQEs expected (multi-shot only). Set when `IORING_CQE_F_MORE` is absent.
+    done: Cell<bool>,
 }
 
 /// Pre-allocated slab of completion slots.
@@ -106,7 +108,7 @@ pub struct CompletionSlab {
 impl CompletionSlab {
     /// Create a slab with `capacity` pre-allocated entries.
     pub fn new(capacity: usize) -> Self {
-        assert!(capacity > 0 && capacity <= MULTI_SENTINEL as usize);
+        assert!(capacity > 0 && capacity <= 0xFF_FFFE);
         let mut entries = Vec::with_capacity(capacity);
         for i in 0..capacity {
             entries.push(SlabEntry {
@@ -119,6 +121,9 @@ impl CompletionSlab {
                     u32::MAX
                 }),
                 occupied: Cell::new(false),
+                multi: Cell::new(false),
+                pending: RefCell::new(VecDeque::new()),
+                done: Cell::new(false),
             });
         }
         Self {
@@ -139,6 +144,28 @@ impl CompletionSlab {
         entry.result.set(None);
         *entry.waker.borrow_mut() = None;
         entry.occupied.set(true);
+        entry.multi.set(false);
+        entry.done.set(false);
+        SlotId {
+            index: head,
+            generation: entry.generation.get(),
+        }
+    }
+
+    /// Allocate a slot for a multi-shot operation. Returns `SlotId`.
+    ///
+    /// Multi-shot slots queue CQEs via `store_cqe()` and are polled via `poll_multi()`.
+    pub fn alloc_multi(&self) -> SlotId {
+        let head = self.free_head.get();
+        assert!(head != u32::MAX, "CompletionSlab exhausted");
+        let entry = &self.entries[head as usize];
+        self.free_head.set(entry.next_free.get());
+        entry.result.set(None);
+        *entry.waker.borrow_mut() = None;
+        entry.occupied.set(true);
+        entry.multi.set(true);
+        entry.done.set(false);
+        // VecDeque is already empty from previous release (or init).
         SlotId {
             index: head,
             generation: entry.generation.get(),
@@ -161,28 +188,42 @@ impl CompletionSlab {
         entry.generation.set(if next == 0 { 1 } else { next });
         entry.result.set(None);
         entry.waker.borrow_mut().take();
+        entry.multi.set(false);
+        entry.done.set(false);
+        entry.pending.borrow_mut().clear();
         entry.next_free.set(self.free_head.get());
         self.free_head.set(id.index);
     }
 
-    /// Store a CQE result into a slot. Returns `false` if the slot is stale
+    /// Store a CQE into a slot. Returns `false` if the slot is stale
     /// (generation mismatch or already released).
     ///
-    /// Called by `dispatch_cqe()` on the reactor side. If a waker is registered,
-    /// it is taken and woken.
-    pub fn store(&self, id: SlotId, result: i32, flags: u32) -> bool {
+    /// Unified dispatch entry point for both single-shot and multi-shot ops.
+    /// - Single-shot: writes `(result, flags)` inline.
+    /// - Multi-shot: pushes `RawCqe` to the pending queue; sets `done` when
+    ///   `more` is false.
+    ///
+    /// Wakes the registered waker in both cases.
+    pub fn store_cqe(&self, id: SlotId, raw: &RawCqe, more: bool) -> bool {
         let entry = &self.entries[id.index as usize];
         if !entry.occupied.get() || entry.generation.get() != id.generation {
             return false;
         }
-        entry.result.set(Some((result, flags)));
+        if entry.multi.get() {
+            entry.pending.borrow_mut().push_back(*raw);
+            if !more {
+                entry.done.set(true);
+            }
+        } else {
+            entry.result.set(Some((raw.result, raw.flags)));
+        }
         if let Some(w) = entry.waker.borrow_mut().take() {
             w.wake();
         }
         true
     }
 
-    /// Poll a slot for its CQE result.
+    /// Poll a single-shot slot for its CQE result.
     ///
     /// Returns `Ready((result, flags))` if the CQE has arrived, or `Pending`
     /// after registering the waker for notification.
@@ -194,6 +235,23 @@ impl CompletionSlab {
             *entry.waker.borrow_mut() = Some(cx.waker().clone());
             Poll::Pending
         }
+    }
+
+    /// Poll a multi-shot slot for the next CQE.
+    ///
+    /// Returns `Ready(Some(cqe))` if a CQE is queued, `Ready(None)` if the
+    /// operation is complete and all CQEs have been consumed, or `Pending`
+    /// if waiting for more data.
+    pub fn poll_multi(&self, id: SlotId, cx: &mut Context<'_>) -> Poll<Option<RawCqe>> {
+        let entry = &self.entries[id.index as usize];
+        if let Some(cqe) = entry.pending.borrow_mut().pop_front() {
+            return Poll::Ready(Some(cqe));
+        }
+        if entry.done.get() {
+            return Poll::Ready(None);
+        }
+        *entry.waker.borrow_mut() = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     /// Pre-register a waker without polling (used by timer submission).
@@ -247,7 +305,7 @@ impl TimespecPool {
 // ── RawCqe ──────────────────────────────────────────────────────────────────
 
 /// Scratch buffer entry for staged CQE collection.
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct RawCqe {
     pub user_data: u64,
     pub result: i32,
@@ -258,60 +316,6 @@ pub struct RawCqe {
     pub big_cqe: [u64; 2],
 }
 
-// ── MultiShotSlot ────────────────────────────────────────────────────────────
-
-/// Shared state for multishot operations (e.g. ZC RX).
-///
-/// The reactor pushes raw CQE data as completions arrive; the stream
-/// future polls to consume them. Both sides run on the same thread.
-pub struct MultiShotSlot {
-    pending: RefCell<VecDeque<RawCqe>>,
-    waker: RefCell<Option<Waker>>,
-    done: Cell<bool>,
-}
-
-impl MultiShotSlot {
-    pub fn new() -> Rc<Self> {
-        Rc::new(Self {
-            pending: RefCell::new(VecDeque::new()),
-            waker: RefCell::new(None),
-            done: Cell::new(false),
-        })
-    }
-
-    /// Called by the reactor when a CQE arrives for this multishot op.
-    pub fn push(&self, cqe: RawCqe) {
-        self.pending.borrow_mut().push_back(cqe);
-        if let Some(w) = self.waker.borrow_mut().take() {
-            w.wake();
-        }
-    }
-
-    /// Called by the reactor when `IORING_CQE_F_MORE` is NOT set,
-    /// indicating no further CQEs will arrive for this operation.
-    pub fn mark_done(&self) {
-        self.done.set(true);
-        if let Some(w) = self.waker.borrow_mut().take() {
-            w.wake();
-        }
-    }
-
-    /// Poll for the next raw CQE from this multishot operation.
-    ///
-    /// Returns `Ready(Some(cqe))` if data is available, `Ready(None)`
-    /// if the operation is complete and all data has been consumed, or
-    /// `Pending` if waiting for more data.
-    pub fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<RawCqe>> {
-        if let Some(cqe) = self.pending.borrow_mut().pop_front() {
-            return Poll::Ready(Some(cqe));
-        }
-        if self.done.get() {
-            return Poll::Ready(None);
-        }
-        *self.waker.borrow_mut() = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -370,11 +374,11 @@ mod tests {
     }
 
     #[test]
-    fn encode_decode_multi_sentinel() {
-        let slot = SlotId { index: MULTI_SENTINEL, generation: 42 };
+    fn encode_decode_max_slot_index() {
+        let slot = SlotId { index: 0xFF_FFFE, generation: 42 };
         let ud = encode_user_data(OpType::Io, 0, slot);
         let (_, _, decoded) = decode_user_data(ud);
-        assert_eq!(decoded.index, MULTI_SENTINEL);
+        assert_eq!(decoded.index, 0xFF_FFFE);
         assert_eq!(decoded.generation, 42);
     }
 
@@ -413,7 +417,8 @@ mod tests {
         assert!(matches!(slab.poll(id, &mut cx), Poll::Pending));
 
         // Store result.
-        assert!(slab.store(id, 42, 0x10));
+        let raw = RawCqe { user_data: 0, result: 42, flags: 0x10, big_cqe: [0, 0] };
+        assert!(slab.store_cqe(id, &raw, false));
 
         // After store: ready.
         match slab.poll(id, &mut cx) {
@@ -429,7 +434,8 @@ mod tests {
         slab.release(id); // generation incremented
 
         // Store with old generation → rejected.
-        assert!(!slab.store(id, 42, 0));
+        let raw = RawCqe { user_data: 0, result: 42, flags: 0, big_cqe: [0, 0] };
+        assert!(!slab.store_cqe(id, &raw, false));
     }
 
     #[test]
@@ -506,7 +512,82 @@ mod tests {
         slab.register_waker(id, &waker);
 
         // Store should wake the registered waker (doesn't panic).
-        slab.store(id, 0, 0);
+        let raw = RawCqe { user_data: 0, result: 0, flags: 0, big_cqe: [0, 0] };
+        slab.store_cqe(id, &raw, false);
+    }
+
+    // ── Multi-shot slab tests ─────────────────────────────────────────────
+
+    #[test]
+    fn slab_multi_store_poll() {
+        let slab = CompletionSlab::new(4);
+        let id = slab.alloc_multi();
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // No CQEs yet — pending.
+        assert!(matches!(slab.poll_multi(id, &mut cx), Poll::Pending));
+
+        // Push two CQEs with more=true.
+        let raw1 = RawCqe { user_data: 1, result: 10, flags: 0, big_cqe: [0, 0] };
+        let raw2 = RawCqe { user_data: 2, result: 20, flags: 0, big_cqe: [0, 0] };
+        assert!(slab.store_cqe(id, &raw1, true));
+        assert!(slab.store_cqe(id, &raw2, true));
+
+        // Poll returns them in FIFO order.
+        match slab.poll_multi(id, &mut cx) {
+            Poll::Ready(Some(cqe)) => assert_eq!(cqe.result, 10),
+            other => panic!("expected Ready(Some), got {:?}", other),
+        }
+        match slab.poll_multi(id, &mut cx) {
+            Poll::Ready(Some(cqe)) => assert_eq!(cqe.result, 20),
+            other => panic!("expected Ready(Some), got {:?}", other),
+        }
+
+        // Queue drained — pending again.
+        assert!(matches!(slab.poll_multi(id, &mut cx), Poll::Pending));
+    }
+
+    #[test]
+    fn slab_multi_done() {
+        let slab = CompletionSlab::new(4);
+        let id = slab.alloc_multi();
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Push final CQE (more=false).
+        let raw = RawCqe { user_data: 0, result: 42, flags: 0, big_cqe: [0, 0] };
+        slab.store_cqe(id, &raw, false);
+
+        // Get the CQE.
+        match slab.poll_multi(id, &mut cx) {
+            Poll::Ready(Some(cqe)) => assert_eq!(cqe.result, 42),
+            other => panic!("expected Ready(Some), got {:?}", other),
+        }
+
+        // Stream ends.
+        assert!(matches!(slab.poll_multi(id, &mut cx), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn slab_multi_release_clears_queue() {
+        let slab = CompletionSlab::new(4);
+        let id = slab.alloc_multi();
+
+        // Push some CQEs.
+        let raw = RawCqe { user_data: 0, result: 1, flags: 0, big_cqe: [0, 0] };
+        slab.store_cqe(id, &raw, true);
+        slab.store_cqe(id, &raw, true);
+
+        // Release clears the queue.
+        slab.release(id);
+
+        // Re-alloc the same slot — should be clean.
+        let id2 = slab.alloc_multi();
+        assert_eq!(id2.index, id.index);
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(slab.poll_multi(id2, &mut cx), Poll::Pending));
     }
 
     #[test]

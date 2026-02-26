@@ -4,7 +4,7 @@ use std::io;
 
 use monterey_buffers::OwnedBuf;
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
-use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
+use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_result};
 
 const IORING_CQE_F_MORE: u32 = 1 << 1;
 const IORING_CQE_F_NOTIF: u32 = 1 << 3;
@@ -48,16 +48,14 @@ pub async fn send(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
 /// awaits both the completion CQE and the notification CQE before returning.
 /// Returns the number of bytes sent.
 ///
-/// Uses a `MultiShotSlot` so both CQEs (completion + notification) are
+/// Uses a multi-shot slab slot so both CQEs (completion + notification) are
 /// correctly captured even when they arrive in the same CQE batch.
 pub async fn send_zc(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
-    let slot = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send_zc: reactor not initialized");
+    let multi = CURRENT_REACTOR.with(|r| {
+        let guard = r.borrow();
+        let reactor = guard.as_ref().expect("send_zc: reactor not initialized");
 
-        let ud = reactor.next_multi_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::MultiShotSlot::new();
-        reactor.multishot_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::SendZc::new(
             io_uring::types::Fixed(fd.index()),
@@ -67,18 +65,19 @@ pub async fn send_zc(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
         .build()
         .user_data(ud);
 
-        reactor.push_sqe(sqe);
-        slot
+        drop(guard);
+        r.borrow_mut().as_mut().unwrap().push_sqe(sqe);
+        MultiCompletion::new(slot_id, ud)
     });
 
     // Await the completion CQE (bytes sent).
-    let cqe = std::future::poll_fn(|cx| slot.poll_next(cx)).await
+    let cqe = std::future::poll_fn(|cx| multi.poll_next(cx)).await
         .expect("send_zc: completion CQE missing");
     let bytes_sent = check_io_result(cqe.result)? as usize;
 
     if cqe.flags & IORING_CQE_F_MORE != 0 {
         // Await the notification CQE (buffer released by NIC).
-        let notif = std::future::poll_fn(|cx| slot.poll_next(cx)).await
+        let notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await
             .expect("send_zc: notification CQE missing");
         debug_assert!(
             notif.flags & IORING_CQE_F_NOTIF != 0,
@@ -102,16 +101,14 @@ pub struct ZcSendResult {
 /// Sets the report-usage flag so the kernel indicates in the notification CQE
 /// whether the buffer was actually zero-copied or fell back to a copy.
 ///
-/// Uses a `MultiShotSlot` so both CQEs (completion + notification) are
+/// Uses a multi-shot slab slot so both CQEs (completion + notification) are
 /// correctly captured even when they arrive in the same CQE batch.
 pub async fn send_zc_report(fd: FixedFd, data: &OwnedBuf) -> io::Result<ZcSendResult> {
-    let slot = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send_zc_report: reactor not initialized");
+    let multi = CURRENT_REACTOR.with(|r| {
+        let guard = r.borrow();
+        let reactor = guard.as_ref().expect("send_zc_report: reactor not initialized");
 
-        let ud = reactor.next_multi_user_data(monterey_reactor::OpType::Io);
-        let slot = monterey_reactor::MultiShotSlot::new();
-        reactor.multishot_insert(ud, slot.clone());
+        let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         // IORING_SEND_ZC_REPORT_USAGE is encoded in the SQE's `ioprio` field.
         // In io-uring 0.7, `SendZc::zc_flags()` sets this field.
@@ -124,17 +121,18 @@ pub async fn send_zc_report(fd: FixedFd, data: &OwnedBuf) -> io::Result<ZcSendRe
         .build()
         .user_data(ud);
 
-        reactor.push_sqe(sqe);
-        slot
+        drop(guard);
+        r.borrow_mut().as_mut().unwrap().push_sqe(sqe);
+        MultiCompletion::new(slot_id, ud)
     });
 
-    let cqe = std::future::poll_fn(|cx| slot.poll_next(cx)).await
+    let cqe = std::future::poll_fn(|cx| multi.poll_next(cx)).await
         .expect("send_zc_report: completion CQE missing");
     let bytes_sent = check_io_result(cqe.result)? as usize;
 
     if cqe.flags & IORING_CQE_F_MORE != 0 {
         // Await the notification CQE (buffer released by NIC).
-        let notif = std::future::poll_fn(|cx| slot.poll_next(cx)).await
+        let notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await
             .expect("send_zc_report: notification CQE missing");
 
         // IORING_NOTIF_USAGE_ZC_COPIED is set when the kernel copied the
