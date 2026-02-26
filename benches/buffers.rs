@@ -190,12 +190,12 @@ fn spawn_sender(
     total_bytes: usize,
 ) -> monterey::OneshotReceiver<()> {
     let (done_tx, done_rx) = oneshot::<()>();
-    let buf = OwnedBuf::from_slice(&vec![0xABu8; BUF_SIZE]);
+    let send_data = vec![0xABu8; BUF_SIZE];
 
     spawn(async move {
         let mut remaining = total_bytes;
         while remaining > 0 {
-            match send(client, &buf).await {
+            match send(client, &send_data).await {
                 Ok(n) => remaining = remaining.saturating_sub(n),
                 Err(_) => break,
             }

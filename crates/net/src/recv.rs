@@ -14,8 +14,8 @@ use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_resu
 /// Cancelled automatically when the `RecvStream` is dropped.
 pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
     let (user_data, slot_id) = CURRENT_REACTOR.with(|r| {
-        let guard = r.borrow();
-        let reactor = guard.as_ref().expect("recv: reactor not initialized");
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("recv: reactor not initialized");
 
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
@@ -26,9 +26,7 @@ pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
         .build()
         .user_data(ud);
 
-        // Drop immutable borrow before mutable borrow for push_sqe.
-        drop(guard);
-        r.borrow_mut().as_mut().unwrap().push_sqe(sqe);
+        reactor.push_sqe(sqe);
         (ud, slot_id)
     });
 

@@ -2,7 +2,7 @@
 
 use std::io;
 
-use monterey_buffers::OwnedBuf;
+use monterey_buffers::{BufferRef, OwnedBuf};
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
 use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_result};
 
@@ -18,8 +18,41 @@ const IORING_NOTIF_USAGE_ZC_COPIED: u32 = 1 << 31;
 /// field of the SQE as documented in `include/uapi/linux/io_uring.h`).
 const IORING_SEND_ZC_REPORT_USAGE: u16 = 1;
 
-/// Send data from a fixed buffer.
-pub async fn send(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
+/// Send data from a registered buffer using `IORING_OP_WRITE_FIXED`.
+///
+/// The kernel skips `copy_from_user` because the buffer pages are already
+/// pinned via `IORING_REGISTER_BUFFERS`. Use this when sending data that
+/// is already in a registered buffer (e.g. from [`monterey_fs::read`]).
+pub async fn send_fixed(fd: FixedFd, data: &BufferRef) -> io::Result<usize> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("send_fixed: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::WriteFixed::new(
+            io_uring::types::Fixed(fd.index()),
+            data.as_ptr(),
+            data.len() as u32,
+            data.index(),
+        )
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
+/// Send data via `IORING_OP_SEND`.
+///
+/// Takes a plain byte slice. For data already in a registered buffer (e.g.
+/// from [`monterey_fs::read`]), use [`send_fixed`] instead to avoid
+/// `copy_from_user` overhead.
+pub async fn send(fd: FixedFd, data: &[u8]) -> io::Result<usize> {
     let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("send: reactor not initialized");
@@ -28,8 +61,8 @@ pub async fn send(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
 
         let sqe = io_uring::opcode::Send::new(
             io_uring::types::Fixed(fd.index()),
-            data.as_ptr() as *const u8,
-            data.capacity() as u32,
+            data.as_ptr(),
+            data.len() as u32,
         )
         .build()
         .user_data(ud);
@@ -52,8 +85,8 @@ pub async fn send(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
 /// correctly captured even when they arrive in the same CQE batch.
 pub async fn send_zc(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
     let multi = CURRENT_REACTOR.with(|r| {
-        let guard = r.borrow();
-        let reactor = guard.as_ref().expect("send_zc: reactor not initialized");
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("send_zc: reactor not initialized");
 
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
@@ -65,8 +98,7 @@ pub async fn send_zc(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
         .build()
         .user_data(ud);
 
-        drop(guard);
-        r.borrow_mut().as_mut().unwrap().push_sqe(sqe);
+        reactor.push_sqe(sqe);
         MultiCompletion::new(slot_id, ud)
     });
 
@@ -105,8 +137,8 @@ pub struct ZcSendResult {
 /// correctly captured even when they arrive in the same CQE batch.
 pub async fn send_zc_report(fd: FixedFd, data: &OwnedBuf) -> io::Result<ZcSendResult> {
     let multi = CURRENT_REACTOR.with(|r| {
-        let guard = r.borrow();
-        let reactor = guard.as_ref().expect("send_zc_report: reactor not initialized");
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("send_zc_report: reactor not initialized");
 
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
@@ -121,8 +153,7 @@ pub async fn send_zc_report(fd: FixedFd, data: &OwnedBuf) -> io::Result<ZcSendRe
         .build()
         .user_data(ud);
 
-        drop(guard);
-        r.borrow_mut().as_mut().unwrap().push_sqe(sqe);
+        reactor.push_sqe(sqe);
         MultiCompletion::new(slot_id, ud)
     });
 

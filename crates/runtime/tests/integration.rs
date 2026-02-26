@@ -16,7 +16,7 @@ use monterey::{
     pipe, splice, SpliceFlags,
     tcp_listen, tcp_connect, accept_once,
     recv, recv_once,
-    send, shutdown, close, Shutdown,
+    send, send_fixed, send_zc_report, shutdown, close, Shutdown,
     OwnedBuf, acquire_buf, current_buf_pool,
     send_typed, on_typed_message,
 };
@@ -696,8 +696,7 @@ fn tcp_connect_send_recv() {
         // Spawn a client that connects and sends data.
         monterey::spawn(async move {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
-            let buf = OwnedBuf::from_slice(b"hello from client");
-            send(client, &buf).await.expect("send failed");
+            send(client, b"hello from client").await.expect("send failed");
             close(client).await.ok();
         });
 
@@ -726,8 +725,7 @@ fn tcp_echo() {
         let (tx, mut rx) = bounded::<Vec<u8>>(1);
         monterey::spawn(async move {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
-            let buf = OwnedBuf::from_slice(b"ping");
-            send(client, &buf).await.expect("send failed");
+            send(client, b"ping").await.expect("send failed");
 
             // Read echo response.
             let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
@@ -742,8 +740,7 @@ fn tcp_echo() {
         let data = read(conn, 0, buf).await.expect("server read failed");
         assert_eq!(data.as_slice(), b"ping");
 
-        let echo_buf = OwnedBuf::from_slice(data.as_slice());
-        send(conn, &echo_buf).await.expect("echo send failed");
+        send_fixed(conn, &data).await.expect("echo send failed");
         close(conn).await.ok();
         close(listener).await.ok();
 
@@ -764,8 +761,7 @@ fn tcp_shutdown_eof() {
         // Client: connect, send data, shutdown write side.
         monterey::spawn(async move {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
-            let buf = OwnedBuf::from_slice(b"before shutdown");
-            send(client, &buf).await.expect("send failed");
+            send(client, b"before shutdown").await.expect("send failed");
             shutdown(client, Shutdown::Write).await.expect("shutdown failed");
             // Keep client alive long enough for server to read EOF.
             sleep(Duration::from_millis(100)).await;
@@ -786,6 +782,50 @@ fn tcp_shutdown_eof() {
 
         close(conn).await.ok();
         close(listener).await.ok();
+    });
+}
+
+#[test]
+fn tcp_send_zc_report() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        // Client: connect, send via send_zc_report, print report.
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+
+            let pool = current_buf_pool();
+            let mut buf = acquire_buf(&pool).expect("acquire buf");
+            let data = b"zc report test";
+            buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+
+            let result = send_zc_report(client, &buf).await.expect("send_zc_report failed");
+            eprintln!(
+                "[tcp_send_zc_report] bytes_sent={}, was_zero_copy={}",
+                result.bytes_sent, result.was_zero_copy,
+            );
+            assert!(result.bytes_sent >= data.len());
+
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        // Server: accept, read, verify data, relay back via channel.
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
+        let data = read(conn, 0, buf).await.expect("server read failed");
+        tx.send(data.as_slice().to_vec()).await.ok();
+
+        close(conn).await.ok();
+        close(listener).await.ok();
+
+        let received = rx.recv().await.expect("channel recv failed");
+        assert_eq!(&received[..14], b"zc report test");
     });
 }
 
@@ -868,8 +908,7 @@ fn sqpoll_tcp_echo() {
         let (tx, mut rx) = bounded::<Vec<u8>>(1);
         monterey::spawn(async move {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
-            let buf = OwnedBuf::from_slice(b"sqpoll ping");
-            send(client, &buf).await.expect("send failed");
+            send(client, b"sqpoll ping").await.expect("send failed");
 
             let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
             let response = read(client, 0, buf).await.expect("read response failed");
@@ -882,8 +921,7 @@ fn sqpoll_tcp_echo() {
         let data = read(conn, 0, buf).await.expect("server read failed");
         assert_eq!(data.as_slice(), b"sqpoll ping");
 
-        let echo_buf = OwnedBuf::from_slice(data.as_slice());
-        send(conn, &echo_buf).await.expect("echo send failed");
+        send_fixed(conn, &data).await.expect("echo send failed");
         close(conn).await.ok();
         close(listener).await.ok();
 
@@ -975,8 +1013,7 @@ fn recv_once_buffer_select() {
 
         monterey::spawn(async move {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
-            let buf = OwnedBuf::from_slice(b"hello bufselect");
-            send(client, &buf).await.expect("send failed");
+            send(client, b"hello bufselect").await.expect("send failed");
             close(client).await.ok();
         });
 
@@ -1006,8 +1043,7 @@ fn recv_multishot_buffer_select() {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
             // Send three messages with a small delay so they arrive as separate CQEs.
             for msg in &[b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
-                let buf = OwnedBuf::from_slice(msg);
-                send(client, &buf).await.expect("send failed");
+                send(client, msg).await.expect("send failed");
                 sleep(Duration::from_millis(10)).await;
             }
             shutdown(client, Shutdown::Write).await.ok();
@@ -1083,8 +1119,7 @@ fn zero_copy_recv_write_provided() {
             // Client sends data.
             monterey::spawn(async move {
                 let client = tcp_connect(addr).await.expect("tcp_connect failed");
-                let buf = OwnedBuf::from_slice(b"zero-copy recv to file!");
-                send(client, &buf).await.expect("send failed");
+                send(client, b"zero-copy recv to file!").await.expect("send failed");
                 close(client).await.ok();
             });
 

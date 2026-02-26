@@ -330,8 +330,8 @@ impl ZcRxStream {
 /// The socket must be connected to a flow steered to the IFQ's Rx queue.
 pub fn recv_zc(fd: FixedFd, ifq: &ZcRxIfq) -> ZcRxStream {
     let (user_data, slot_id) = CURRENT_REACTOR.with(|r| {
-        let guard = r.borrow();
-        let reactor = guard.as_ref().expect("recv_zc: reactor not initialized");
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("recv_zc: reactor not initialized");
 
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
@@ -343,8 +343,7 @@ pub fn recv_zc(fd: FixedFd, ifq: &ZcRxIfq) -> ZcRxStream {
         .build()
         .user_data(ud);
 
-        drop(guard);
-        r.borrow_mut().as_mut().unwrap().push_sqe(sqe);
+        reactor.push_sqe(sqe);
         (ud, slot_id)
     });
 

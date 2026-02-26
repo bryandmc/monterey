@@ -248,6 +248,41 @@ pub async fn write_direct(
     Ok(check_io_result(result)? as usize)
 }
 
+/// Buffered write from a pre-registered buffer (main ring).
+///
+/// Writes `buf.capacity()` bytes from the registered `OwnedBuf` to the
+/// file at the given offset. Uses `IORING_OP_WRITE_FIXED` so the kernel
+/// skips `copy_from_user` (pages are already pinned). Always uses the
+/// main ring (suitable for page-cache-backed writes).
+pub async fn write(
+    fd: FixedFd,
+    offset: u64,
+    buf: &OwnedBuf,
+) -> io::Result<usize> {
+    let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::write: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::WriteFixed::new(
+            io_uring::types::Fixed(fd.index()),
+            buf.as_ptr() as *const u8,
+            buf.capacity() as u32,
+            buf.index(),
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        (ud, slot_id)
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
 /// Buffered read using a pre-registered buffer (zero heap allocation).
 ///
 /// Reads up to `buf.capacity()` bytes from the file at the given offset

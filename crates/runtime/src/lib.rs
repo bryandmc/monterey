@@ -83,7 +83,7 @@ pub use monterey_net::{
     udp_bind, udp_connect, send_to, recv_from,
     accept, accept_once, AcceptStream, LazySocketAddr,
     recv, recv_once, RecvStream,
-    send, send_zc, send_zc_report, ZcSendResult,
+    send, send_fixed, send_zc, send_zc_report, ZcSendResult,
     shutdown, close, Shutdown,
     ZcRxConfig, ZcRxIfq, ZcRxBuf, recv_zc, ZcRxStream,
 };
@@ -107,7 +107,7 @@ pub use monterey_sync::{
 
 // Filesystem.
 pub use monterey_fs::{
-    open, read, read_direct, readv, readv_direct, write_direct, write_provided,
+    open, read, read_direct, readv, readv_direct, write, write_direct, write_provided,
     writev, writev_direct, fsync, fdatasync, OpenFlags,
     rename, mkdir, unlink, rmdir, statx, StatxMask,
     pipe, splice, tee, SpliceFlags,

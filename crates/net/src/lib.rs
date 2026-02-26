@@ -17,6 +17,6 @@ pub use tcp::{tcp_listen, tcp_connect};
 pub use udp::{udp_bind, udp_connect, send_to, recv_from};
 pub use accept::{accept, accept_once, AcceptStream, LazySocketAddr};
 pub use recv::{recv, recv_once, RecvStream};
-pub use send::{send, send_zc, send_zc_report, ZcSendResult};
+pub use send::{send, send_fixed, send_zc, send_zc_report, ZcSendResult};
 pub use shutdown::{shutdown, close, Shutdown};
 pub use zcrx::{ZcRxConfig, ZcRxIfq, ZcRxBuf, recv_zc, ZcRxStream};

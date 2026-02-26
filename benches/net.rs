@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use monterey::{
     FixedFd, OwnedBuf, Runtime, RuntimeConfig,
-    accept, accept_once, close, read, send, send_zc, shutdown,
+    accept, accept_once, close, read, send, send_fixed, send_zc, shutdown,
     spawn, tcp_connect, tcp_listen,
     udp_bind, send_to, recv_from,
     pipe, splice, SpliceFlags,
@@ -197,7 +197,8 @@ fn free_udp_port() -> u16 {
 /// message size. Client sends in a hot loop, spawned drain reads until EOF.
 async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> BenchResult {
     let (listener, client, server) = loopback_pair().await;
-    let buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    let data = vec![0xABu8; size];
+    let zc_buf = OwnedBuf::from_slice(&data);
 
     let (done_tx, done_rx) = oneshot::<()>();
 
@@ -218,18 +219,18 @@ async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> Ben
     let warmup = iters / WARMUP_FRACTION;
     for _ in 0..warmup {
         if zero_copy {
-            send_zc(client, &buf).await.unwrap();
+            send_zc(client, &zc_buf).await.unwrap();
         } else {
-            send(client, &buf).await.unwrap();
+            send(client, &data).await.unwrap();
         }
     }
 
     let t0 = Instant::now();
     for _ in 0..iters {
         if zero_copy {
-            send_zc(client, &buf).await.unwrap();
+            send_zc(client, &zc_buf).await.unwrap();
         } else {
-            send(client, &buf).await.unwrap();
+            send(client, &data).await.unwrap();
         }
     }
     let elapsed = t0.elapsed();
@@ -263,7 +264,7 @@ fn format_size(bytes: usize) -> String {
 /// the same byte count.
 async fn bench_tcp_read_1k() -> BenchResult {
     let (listener, client, server) = loopback_pair().await;
-    let buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+    let send_data = vec![0xABu8; MSG_SIZE];
     let total_bytes = (TCP_READ_ITERS + TCP_READ_ITERS / WARMUP_FRACTION) as usize * MSG_SIZE;
 
     let (done_tx, done_rx) = oneshot::<()>();
@@ -272,7 +273,7 @@ async fn bench_tcp_read_1k() -> BenchResult {
     spawn(async move {
         let mut remaining = total_bytes;
         while remaining > 0 {
-            match send(client, &buf).await {
+            match send(client, &send_data).await {
                 Ok(n) => remaining = remaining.saturating_sub(n),
                 Err(_) => break,
             }
@@ -310,7 +311,7 @@ async fn bench_tcp_read_1k() -> BenchResult {
 /// expected bytes are processed.
 async fn bench_tcp_echo_roundtrip() -> BenchResult {
     let (listener, client, server) = loopback_pair().await;
-    let client_buf = OwnedBuf::from_slice(&[0xABu8; MSG_SIZE]);
+    let client_data = [0xABu8; MSG_SIZE];
     let total_bytes = (TCP_ECHO_ITERS + TCP_ECHO_ITERS / WARMUP_FRACTION) as usize * MSG_SIZE;
 
     let (done_tx, done_rx) = oneshot::<()>();
@@ -323,8 +324,7 @@ async fn bench_tcp_echo_roundtrip() -> BenchResult {
                 Ok(data) if data.is_empty() => break,
                 Ok(data) => {
                     remaining = remaining.saturating_sub(data.len());
-                    let reply = OwnedBuf::from_slice(data.as_slice());
-                    if send(server, &reply).await.is_err() {
+                    if send_fixed(server, &data).await.is_err() {
                         break;
                     }
                 }
@@ -338,13 +338,13 @@ async fn bench_tcp_echo_roundtrip() -> BenchResult {
     // Warmup.
     let warmup = TCP_ECHO_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        send(client, &client_buf).await.unwrap();
+        send(client, &client_data).await.unwrap();
         let _ = read(client, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..TCP_ECHO_ITERS {
-        send(client, &client_buf).await.unwrap();
+        send(client, &client_data).await.unwrap();
         let _ = read(client, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
     }
     let elapsed = t0.elapsed();
@@ -541,7 +541,7 @@ async fn bench_udp_echo_roundtrip() -> BenchResult {
 /// clock measures the receiver's measured loop. Reports ns per chunk.
 async fn bench_tcp_throughput(size: usize, iters: u64) -> BenchResult {
     let (listener, client, server) = loopback_pair().await;
-    let buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    let send_data = vec![0xABu8; size];
     let warmup = iters / WARMUP_FRACTION;
 
     let (done_tx, done_rx) = oneshot::<()>();
@@ -549,7 +549,7 @@ async fn bench_tcp_throughput(size: usize, iters: u64) -> BenchResult {
     // Sender task: sends warmup + measured chunks, then shuts down write side.
     spawn(async move {
         for _ in 0..(warmup + iters) {
-            if send(client, &buf).await.is_err() {
+            if send(client, &send_data).await.is_err() {
                 break;
             }
         }
@@ -598,7 +598,7 @@ async fn bench_tcp_throughput(size: usize, iters: u64) -> BenchResult {
 /// Ping-pong round-trip latency at a given message size.
 async fn bench_tcp_echo_latency(size: usize, iters: u64) -> BenchResult {
     let (listener, client, server) = loopback_pair().await;
-    let client_buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    let client_data = vec![0xABu8; size];
     let warmup = iters / WARMUP_FRACTION;
     let total_bytes = (iters + warmup) as usize * size;
 
@@ -612,8 +612,7 @@ async fn bench_tcp_echo_latency(size: usize, iters: u64) -> BenchResult {
                 Ok(data) if data.is_empty() => break,
                 Ok(data) => {
                     remaining = remaining.saturating_sub(data.len());
-                    let reply = OwnedBuf::from_slice(data.as_slice());
-                    if send(server, &reply).await.is_err() {
+                    if send_fixed(server, &data).await.is_err() {
                         break;
                     }
                 }
@@ -626,13 +625,13 @@ async fn bench_tcp_echo_latency(size: usize, iters: u64) -> BenchResult {
 
     // Warmup.
     for _ in 0..warmup {
-        send(client, &client_buf).await.unwrap();
+        send(client, &client_data).await.unwrap();
         let _ = read(client, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..iters {
-        send(client, &client_buf).await.unwrap();
+        send(client, &client_data).await.unwrap();
         let _ = read(client, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
     }
     let elapsed = t0.elapsed();
@@ -807,10 +806,10 @@ async fn bench_proxy_manual(size: usize, iters: u64) -> BenchResult {
     let (proxy_done_tx, proxy_done_rx) = oneshot::<()>();
 
     // Sender: pushes warmup + measured chunks, then shuts down.
-    let send_buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    let send_data = vec![0xABu8; size];
     spawn(async move {
         for _ in 0..(warmup + iters) {
-            if send(client, &send_buf).await.is_err() {
+            if send(client, &send_data).await.is_err() {
                 break;
             }
         }
@@ -819,14 +818,13 @@ async fn bench_proxy_manual(size: usize, iters: u64) -> BenchResult {
         let _ = close(client).await;
     });
 
-    // Manual proxy: read → send loop until EOF.
+    // Manual proxy: read → send_fixed loop until EOF.
     spawn(async move {
         loop {
             match read(proxy_in, 0, acquire_buf(&current_buf_pool()).expect("buf")).await {
                 Ok(data) if data.is_empty() => break,
                 Ok(data) => {
-                    let buf = OwnedBuf::from_slice(data.as_slice());
-                    if send(proxy_out, &buf).await.is_err() {
+                    if send_fixed(proxy_out, &data).await.is_err() {
                         break;
                     }
                 }
@@ -889,10 +887,10 @@ async fn bench_proxy_splice(size: usize, iters: u64) -> BenchResult {
     let (proxy_done_tx, proxy_done_rx) = oneshot::<()>();
 
     // Sender: pushes warmup + measured chunks, then shuts down.
-    let send_buf = OwnedBuf::from_slice(&vec![0xABu8; size]);
+    let send_data = vec![0xABu8; size];
     spawn(async move {
         for _ in 0..(warmup + iters) {
-            if send(client, &send_buf).await.is_err() {
+            if send(client, &send_data).await.is_err() {
                 break;
             }
         }

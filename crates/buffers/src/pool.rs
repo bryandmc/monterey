@@ -177,6 +177,11 @@ impl BufferRef {
     pub fn index(&self) -> u16 {
         self.index
     }
+
+    /// Raw pointer to the start of the valid data.
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr
+    }
 }
 
 impl Drop for BufferRef {

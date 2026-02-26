@@ -219,10 +219,11 @@ async fn do_buffered_write(fd: FixedFd, data: &[u8]) -> std::io::Result<()> {
 
 /// O_DIRECT write via main ring (fallback when IOPOLL not supported).
 async fn do_direct_write_main_ring(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<()> {
-    let sqe = io_uring::opcode::Write::new(
+    let sqe = io_uring::opcode::WriteFixed::new(
         io_uring::types::Fixed(fd.index()),
-        buf.as_ptr(),
+        buf.as_ptr() as *const u8,
         buf.capacity() as u32,
+        buf.index(),
     )
     .offset(0)
     .build();
@@ -234,10 +235,11 @@ async fn do_direct_write_main_ring(fd: FixedFd, buf: &OwnedBuf) -> std::io::Resu
 
 /// O_DIRECT read via main ring (fallback when IOPOLL not supported).
 async fn do_direct_read_main_ring(fd: FixedFd, buf: &mut OwnedBuf) -> std::io::Result<usize> {
-    let sqe = io_uring::opcode::Read::new(
+    let sqe = io_uring::opcode::ReadFixed::new(
         io_uring::types::Fixed(fd.index()),
         buf.as_ptr(),
         buf.capacity() as u32,
+        buf.index(),
     )
     .offset(0)
     .build();

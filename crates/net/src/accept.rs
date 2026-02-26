@@ -71,8 +71,8 @@ impl fmt::Debug for LazySocketAddr {
 /// Cancelled automatically when the `AcceptStream` is dropped.
 pub fn accept(listener: FixedFd) -> AcceptStream {
     let (user_data, slot_id) = CURRENT_REACTOR.with(|r| {
-        let guard = r.borrow();
-        let reactor = guard.as_ref().expect("accept: reactor not initialized");
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("accept: reactor not initialized");
 
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
@@ -83,8 +83,7 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
         .build()
         .user_data(ud);
 
-        drop(guard);
-        r.borrow_mut().as_mut().unwrap().push_sqe(sqe);
+        reactor.push_sqe(sqe);
         (ud, slot_id)
     });
 

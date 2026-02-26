@@ -20,7 +20,6 @@ use monterey::{
     FixedFd, LazySocketAddr,
     tcp_listen, accept_once,
     recv, send, close,
-    OwnedBuf,
     spawn,
 };
 
@@ -92,9 +91,8 @@ async fn echo_connection(fd: FixedFd, peer: LazySocketAddr, buf_group: u16) {
 
         let data = buf.as_slice();
 
-        // Echo back using a copy of the received data.
-        let echo_buf = OwnedBuf::from_slice(data);
-        let _ = send(fd, &echo_buf).await;
+        // Echo back.
+        let _ = send(fd, data).await;
     }
 
     println!("Connection closed: {peer}");
