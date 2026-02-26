@@ -20,7 +20,6 @@ use monterey::{
     udp_bind, send_to, recv_from,
     pipe, splice, SpliceFlags,
     Shutdown, oneshot,
-    acquire_buf, current_buf_pool,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -205,7 +204,7 @@ async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> Ben
     // Drain task reads until EOF (triggered by client close after sends).
     spawn(async move {
         loop {
-            match read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await {
+            match read(server, 0).await {
                 Ok(data) if data.is_empty() => break,
                 Ok(_) => {}
                 Err(_) => break,
@@ -286,7 +285,7 @@ async fn bench_tcp_read_1k() -> BenchResult {
     let warmup_bytes = (TCP_READ_ITERS / WARMUP_FRACTION) as usize * MSG_SIZE;
     let mut warmup_remaining = warmup_bytes;
     while warmup_remaining > 0 {
-        let data = read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let data = read(server, 0).await.unwrap();
         warmup_remaining = warmup_remaining.saturating_sub(data.len());
     }
 
@@ -295,7 +294,7 @@ async fn bench_tcp_read_1k() -> BenchResult {
     let mut measured_remaining = measured_bytes;
     let t0 = Instant::now();
     while measured_remaining > 0 {
-        let data = read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let data = read(server, 0).await.unwrap();
         measured_remaining = measured_remaining.saturating_sub(data.len());
     }
     let elapsed = t0.elapsed();
@@ -320,7 +319,7 @@ async fn bench_tcp_echo_roundtrip() -> BenchResult {
     spawn(async move {
         let mut remaining = total_bytes;
         while remaining > 0 {
-            match read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await {
+            match read(server, 0).await {
                 Ok(data) if data.is_empty() => break,
                 Ok(data) => {
                     remaining = remaining.saturating_sub(data.len());
@@ -339,13 +338,13 @@ async fn bench_tcp_echo_roundtrip() -> BenchResult {
     let warmup = TCP_ECHO_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
         send(client, &client_data).await.unwrap();
-        let _ = read(client, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let _ = read(client, 0).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..TCP_ECHO_ITERS {
         send(client, &client_data).await.unwrap();
-        let _ = read(client, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let _ = read(client, 0).await.unwrap();
     }
     let elapsed = t0.elapsed();
 
@@ -562,7 +561,7 @@ async fn bench_tcp_throughput(size: usize, iters: u64) -> BenchResult {
     let warmup_bytes = warmup as usize * size;
     let mut remaining = warmup_bytes;
     while remaining > 0 {
-        let data = read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let data = read(server, 0).await.unwrap();
         remaining = remaining.saturating_sub(data.len());
     }
 
@@ -571,7 +570,7 @@ async fn bench_tcp_throughput(size: usize, iters: u64) -> BenchResult {
     let mut remaining = measured_bytes;
     let t0 = Instant::now();
     while remaining > 0 {
-        let data = read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let data = read(server, 0).await.unwrap();
         if data.is_empty() {
             break;
         }
@@ -608,7 +607,7 @@ async fn bench_tcp_echo_latency(size: usize, iters: u64) -> BenchResult {
     spawn(async move {
         let mut remaining = total_bytes;
         while remaining > 0 {
-            match read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await {
+            match read(server, 0).await {
                 Ok(data) if data.is_empty() => break,
                 Ok(data) => {
                     remaining = remaining.saturating_sub(data.len());
@@ -626,13 +625,13 @@ async fn bench_tcp_echo_latency(size: usize, iters: u64) -> BenchResult {
     // Warmup.
     for _ in 0..warmup {
         send(client, &client_data).await.unwrap();
-        let _ = read(client, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let _ = read(client, 0).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..iters {
         send(client, &client_data).await.unwrap();
-        let _ = read(client, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let _ = read(client, 0).await.unwrap();
     }
     let elapsed = t0.elapsed();
 
@@ -821,7 +820,7 @@ async fn bench_proxy_manual(size: usize, iters: u64) -> BenchResult {
     // Manual proxy: read → send_fixed loop until EOF.
     spawn(async move {
         loop {
-            match read(proxy_in, 0, acquire_buf(&current_buf_pool()).expect("buf")).await {
+            match read(proxy_in, 0).await {
                 Ok(data) if data.is_empty() => break,
                 Ok(data) => {
                     if send_fixed(proxy_out, &data).await.is_err() {
@@ -841,7 +840,7 @@ async fn bench_proxy_manual(size: usize, iters: u64) -> BenchResult {
     let warmup_bytes = warmup as usize * size;
     let mut remaining = warmup_bytes;
     while remaining > 0 {
-        let data = read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let data = read(server, 0).await.unwrap();
         if data.is_empty() {
             break;
         }
@@ -853,7 +852,7 @@ async fn bench_proxy_manual(size: usize, iters: u64) -> BenchResult {
     let mut remaining = measured_bytes;
     let t0 = Instant::now();
     while remaining > 0 {
-        let data = read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let data = read(server, 0).await.unwrap();
         if data.is_empty() {
             break;
         }
@@ -930,7 +929,7 @@ async fn bench_proxy_splice(size: usize, iters: u64) -> BenchResult {
     let warmup_bytes = warmup as usize * size;
     let mut remaining = warmup_bytes;
     while remaining > 0 {
-        let data = read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let data = read(server, 0).await.unwrap();
         if data.is_empty() {
             break;
         }
@@ -942,7 +941,7 @@ async fn bench_proxy_splice(size: usize, iters: u64) -> BenchResult {
     let mut remaining = measured_bytes;
     let t0 = Instant::now();
     while remaining > 0 {
-        let data = read(server, 0, acquire_buf(&current_buf_pool()).expect("buf")).await.unwrap();
+        let data = read(server, 0).await.unwrap();
         if data.is_empty() {
             break;
         }

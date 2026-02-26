@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use monterey_buffers::{OwnedBuf, BufferRef, DetachedBuf};
+use monterey_buffers::{OwnedBuf, BufferRef, DetachedBuf, acquire_buf_async};
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
@@ -248,20 +248,94 @@ pub async fn write_direct(
     Ok(check_io_result(result)? as usize)
 }
 
+/// Buffered write from a user slice (main ring).
+///
+/// Writes `data.len()` bytes from the provided slice to the file at the
+/// given offset using `IORING_OP_WRITE`. The kernel reads directly from
+/// the user's memory — no buffer pool allocation needed.
+///
+/// For writes using pre-registered (kernel-pinned) buffers, use
+/// [`write_buf`] instead.
+pub async fn write(
+    fd: FixedFd,
+    offset: u64,
+    data: &[u8],
+) -> io::Result<usize> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::write: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Write::new(
+            io_uring::types::Fixed(fd.index()),
+            data.as_ptr(),
+            data.len() as u32,
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
+/// Buffered read into a user-provided slice (main ring).
+///
+/// Reads up to `buf.len()` bytes from the file at the given offset into
+/// the provided mutable slice using `IORING_OP_READ`. The kernel writes
+/// directly into the caller's memory — no buffer pool allocation needed.
+///
+/// Returns the number of bytes actually read.
+///
+/// For reads using pre-registered (kernel-pinned) buffers, use
+/// [`read`] or [`read_buf`] instead.
+pub async fn read_into(
+    fd: FixedFd,
+    offset: u64,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::read_into: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Read::new(
+            io_uring::types::Fixed(fd.index()),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
 /// Buffered write from a pre-registered buffer (main ring).
 ///
 /// Writes `buf.capacity()` bytes from the registered `OwnedBuf` to the
 /// file at the given offset. Uses `IORING_OP_WRITE_FIXED` so the kernel
 /// skips `copy_from_user` (pages are already pinned). Always uses the
 /// main ring (suitable for page-cache-backed writes).
-pub async fn write(
+pub async fn write_buf(
     fd: FixedFd,
     offset: u64,
     buf: &OwnedBuf,
 ) -> io::Result<usize> {
     let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::write: reactor not initialized");
+        let reactor = guard.as_mut().expect("fs::write_buf: reactor not initialized");
 
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -283,7 +357,22 @@ pub async fn write(
     Ok(check_io_result(result)? as usize)
 }
 
-/// Buffered read using a pre-registered buffer (zero heap allocation).
+/// Buffered read with automatic buffer acquisition (main ring).
+///
+/// Acquires a registered buffer from the pool (suspending if exhausted),
+/// reads up to the buffer's capacity from the file at the given offset,
+/// and returns a `BufferRef` with the valid bytes.
+///
+/// For callers that manage their own buffers, use [`read_buf`] instead.
+pub async fn read(
+    fd: FixedFd,
+    offset: u64,
+) -> io::Result<BufferRef> {
+    let buf = acquire_buf_async().await;
+    read_buf(fd, offset, buf).await
+}
+
+/// Buffered read using a caller-provided pre-registered buffer.
 ///
 /// Reads up to `buf.capacity()` bytes from the file at the given offset
 /// into the provided `OwnedBuf`. Uses `IORING_OP_READ_FIXED` with the
@@ -291,7 +380,7 @@ pub async fn write(
 /// submitted on the main ring (suitable for page-cache-backed reads).
 ///
 /// Returns a `BufferRef` with the valid bytes read.
-pub async fn read(
+pub async fn read_buf(
     fd: FixedFd,
     offset: u64,
     buf: OwnedBuf,

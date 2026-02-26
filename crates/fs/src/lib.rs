@@ -7,6 +7,6 @@ pub mod file;
 pub mod ops;
 pub mod splice;
 
-pub use file::{open, read, read_direct, readv, readv_direct, write, write_direct, write_provided, writev, writev_direct, fsync, fdatasync, OpenFlags};
+pub use file::{open, read, read_buf, read_into, read_direct, readv, readv_direct, write, write_buf, write_direct, write_provided, writev, writev_direct, fsync, fdatasync, OpenFlags};
 pub use ops::{rename, mkdir, unlink, rmdir, statx, StatxMask};
 pub use splice::{pipe, splice, tee, SpliceFlags};

@@ -17,7 +17,8 @@ use monterey::{
     tcp_listen, tcp_connect, accept_once,
     recv, recv_once,
     send, send_fixed, send_zc_report, shutdown, close, Shutdown,
-    OwnedBuf, acquire_buf, current_buf_pool,
+    acquire_buf, acquire_buf_async, current_buf_pool,
+    BufferConfig,
     send_typed, on_typed_message,
 };
 
@@ -231,8 +232,7 @@ fn fs_open_read_write() {
                 monterey::write_direct(fd, 0, &buf).await.expect("write failed");
 
                 // Read it back.
-                let buf = OwnedBuf::from_slice(&vec![0u8; data.len()]);
-                let result = monterey::read(fd, 0, buf).await.expect("read failed");
+                let result = monterey::read(fd, 0).await.expect("read failed");
                 assert_eq!(result.as_slice(), &data[..]);
 
                 std::fs::remove_file(&dir).ok();
@@ -266,8 +266,7 @@ fn fs_read_buffered() {
         let path = path.clone();
         async move {
             let fd = open(&path, OpenFlags::read_only()).await.expect("open failed");
-            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-            let result = read(fd, 0, buf).await.expect("read failed");
+            let result = read(fd, 0).await.expect("read failed");
             assert_eq!(result.as_slice(), &data[..]);
             close(fd).await.expect("close failed");
             std::fs::remove_file(&path).ok();
@@ -308,8 +307,7 @@ fn fs_write_read_roundtrip() {
             let written = write_direct(fd, 0, &buf).await.expect("write failed");
             assert!(written >= data.len());
 
-            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-            let result = read(fd, 0, buf).await.expect("read failed");
+            let result = read(fd, 0).await.expect("read failed");
             // write_direct writes the full buffer capacity; verify our data is at the start.
             assert!(result.as_slice().len() >= data.len());
             assert_eq!(&result.as_slice()[..data.len()], &data[..]);
@@ -704,8 +702,7 @@ fn tcp_connect_send_recv() {
         let (conn, peer) = accept_once(listener).await.expect("accept_once failed");
         assert_eq!(peer.get().unwrap().ip(), std::net::Ipv4Addr::LOCALHOST);
 
-        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-        let data = read(conn, 0, buf).await.expect("read from conn failed");
+        let data = read(conn, 0).await.expect("read from conn failed");
         assert_eq!(data.as_slice(), b"hello from client");
 
         close(conn).await.ok();
@@ -728,16 +725,14 @@ fn tcp_echo() {
             send(client, b"ping").await.expect("send failed");
 
             // Read echo response.
-            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-            let response = read(client, 0, buf).await.expect("read response failed");
+            let response = read(client, 0).await.expect("read response failed");
             tx.send(response.as_slice().to_vec()).await.ok();
             close(client).await.ok();
         });
 
         // Server: accept, read, echo back.
         let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
-        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-        let data = read(conn, 0, buf).await.expect("server read failed");
+        let data = read(conn, 0).await.expect("server read failed");
         assert_eq!(data.as_slice(), b"ping");
 
         send_fixed(conn, &data).await.expect("echo send failed");
@@ -771,13 +766,11 @@ fn tcp_shutdown_eof() {
         // Server: accept, read data, then read again to see EOF (0 bytes).
         let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
 
-        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-        let data = read(conn, 0, buf).await.expect("server read failed");
+        let data = read(conn, 0).await.expect("server read failed");
         assert_eq!(data.as_slice(), b"before shutdown");
 
         // After client shutdown(Write), server should see EOF (empty read).
-        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-        let eof = read(conn, 0, buf).await.expect("server read eof failed");
+        let eof = read(conn, 0).await.expect("server read eof failed");
         assert!(eof.as_slice().is_empty(), "expected EOF (empty read), got {} bytes", eof.as_slice().len());
 
         close(conn).await.ok();
@@ -817,8 +810,7 @@ fn tcp_send_zc_report() {
 
         // Server: accept, read, verify data, relay back via channel.
         let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
-        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-        let data = read(conn, 0, buf).await.expect("server read failed");
+        let data = read(conn, 0).await.expect("server read failed");
         tx.send(data.as_slice().to_vec()).await.ok();
 
         close(conn).await.ok();
@@ -910,15 +902,13 @@ fn sqpoll_tcp_echo() {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
             send(client, b"sqpoll ping").await.expect("send failed");
 
-            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-            let response = read(client, 0, buf).await.expect("read response failed");
+            let response = read(client, 0).await.expect("read response failed");
             tx.send(response.as_slice().to_vec()).await.ok();
             close(client).await.ok();
         });
 
         let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
-        let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-        let data = read(conn, 0, buf).await.expect("server read failed");
+        let data = read(conn, 0).await.expect("server read failed");
         assert_eq!(data.as_slice(), b"sqpoll ping");
 
         send_fixed(conn, &data).await.expect("echo send failed");
@@ -1142,8 +1132,7 @@ fn zero_copy_recv_write_provided() {
             // DetachedBuf dropped here → buffer recycled back to provided ring.
 
             // 4. Read the file back with a fixed-pool buffer and verify.
-            let buf = acquire_buf(&current_buf_pool()).expect("acquire buf");
-            let result = read(fd, 0, buf).await.expect("read failed");
+            let result = read(fd, 0).await.expect("read failed");
             assert_eq!(&result.as_slice()[..recv_len], &expected[..]);
 
             close(conn).await.ok();
@@ -1222,4 +1211,85 @@ fn typed_message_cross_core() {
 
     let msg = received.lock().unwrap().take().expect("message not received");
     assert_eq!(msg, "hello typed");
+}
+
+// ── Buffer pool exhaustion test ──────────────────────────────────────────────
+
+#[test]
+fn buffer_pool_exhaustion_waits() {
+    // Use a tiny pool (4 fixed buffers) and spawn 8 concurrent file reads.
+    // With the old sync acquire_buf(), the 5th task would panic. With the
+    // new read() (backed by acquire_buf_async), tasks beyond the pool size
+    // suspend until a buffer is released, and all 8 complete successfully.
+    let path = test_path("pool_exhaust");
+    let data = b"pool exhaustion test data padding!"; // 33 bytes
+    std::fs::write(&path, data).unwrap();
+
+    let mut config = RuntimeConfig::default();
+    config.buffers = BufferConfig {
+        fixed_count: 4,
+        fixed_buf_size: 4096,
+        alignment: 4096,
+        ..BufferConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(&path, OpenFlags::read_only()).await.expect("open failed");
+
+            // Spawn 8 concurrent reads, each holding its buffer briefly.
+            let concurrent = 8u32;
+            let (tx, mut rx) = monterey::bounded::<u32>(concurrent as usize);
+
+            for i in 0..concurrent {
+                let tx = tx.clone();
+                monterey::spawn(async move {
+                    // read() internally calls acquire_buf_async — will wait if pool exhausted.
+                    let result = read(fd, 0).await.expect("read failed");
+                    assert!(!result.is_empty(), "task {i}: expected data, got empty read");
+                    // BufferRef dropped here → buffer released back to pool, waking waiters.
+                    tx.send(i).await.ok();
+                });
+            }
+            drop(tx);
+
+            let mut completed = Vec::new();
+            while let Some(id) = rx.recv().await {
+                completed.push(id);
+                if completed.len() == concurrent as usize {
+                    break;
+                }
+            }
+
+            assert_eq!(
+                completed.len(), concurrent as usize,
+                "expected all {concurrent} tasks to complete, got {}",
+                completed.len(),
+            );
+
+            // Also verify acquire_buf_async directly: exhaust the pool, then
+            // spawn a task that releases a buffer, proving the waiter wakes.
+            let pool = current_buf_pool();
+            let mut held = Vec::new();
+            while let Some(buf) = acquire_buf(&pool) {
+                held.push(buf);
+            }
+            assert_eq!(held.len(), 4, "should have acquired all 4 buffers");
+
+            let (done_tx, done_rx) = monterey::oneshot::<()>();
+            monterey::spawn(async move {
+                let _buf = acquire_buf_async().await;
+                done_tx.send(()).ok();
+            });
+
+            // Release one buffer so the waiter can proceed.
+            held.pop();
+
+            done_rx.recv().await.expect("waiter should have been woken");
+
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
+    });
 }

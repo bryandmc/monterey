@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use monterey::{
     BufferConfig, OwnedBuf, RingConfig, Runtime, RuntimeConfig, submit_sqe,
-    acquire_buf, close, current_buf_pool, fdatasync, fsync, open, pipe, read, read_direct, splice,
+    acquire_buf, close, current_buf_pool, fdatasync, fsync, open, pipe, read_buf, read_direct, splice,
     spawn, statx, unlink, write_direct, OpenFlags, SpliceFlags, StatxMask,
 };
 
@@ -262,13 +262,13 @@ async fn bench_buffered_read_4k(fd: FixedFd) -> BenchResult {
     let warmup = BUFFERED_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
-        let _ = read(fd, 0, buf).await.unwrap();
+        let _ = read_buf(fd, 0, buf).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..BUFFERED_ITERS {
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
-        let _ = read(fd, 0, buf).await.unwrap();
+        let _ = read_buf(fd, 0, buf).await.unwrap();
     }
     bench_result("buffered_read_4k", "buffered", BUFFERED_ITERS, t0.elapsed())
 }

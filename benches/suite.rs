@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use monterey::{
     OpenFlags, Runtime, RuntimeConfig, submit_sqe,
-    acquire_buf, bounded, current_buf_pool, oneshot, open, read, write, sleep, spawn, unbounded, unlink,
+    acquire_buf, bounded, current_buf_pool, oneshot, open, read_buf, write_buf, sleep, spawn, unbounded, unlink,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -263,21 +263,21 @@ async fn bench_file_roundtrip() -> BenchResult {
     let fd = open(path, flags).await.expect("open tmpfile");
 
     // 4 KiB write buffer from the registered pool.
-    let mut write_buf = acquire_buf(&current_buf_pool()).expect("acquire write buf");
-    write_buf.as_mut_slice()[..4096].fill(0xAB);
+    let mut wbuf = acquire_buf(&current_buf_pool()).expect("acquire write buf");
+    wbuf.as_mut_slice()[..4096].fill(0xAB);
 
     // Warmup.
     for _ in 0..100 {
-        write(fd, 0, &write_buf).await.expect("warmup write");
+        write_buf(fd, 0, &wbuf).await.expect("warmup write");
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
-        let _ = read(fd, 0, buf).await.expect("warmup read");
+        let _ = read_buf(fd, 0, buf).await.expect("warmup read");
     }
 
     let t0 = Instant::now();
     for _ in 0..ITERS {
-        write(fd, 0, &write_buf).await.expect("write");
+        write_buf(fd, 0, &wbuf).await.expect("write");
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
-        let _ = read(fd, 0, buf).await.expect("read");
+        let _ = read_buf(fd, 0, buf).await.expect("read");
     }
     let elapsed = t0.elapsed();
 
