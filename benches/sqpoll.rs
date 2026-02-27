@@ -198,25 +198,20 @@ async fn bench_echo(prefix: &str) -> BenchResult {
         let _ = read_buf(client, 0, buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(ECHO_ITERS as usize);
     for _ in 0..ECHO_ITERS {
+        let t0 = Instant::now();
         send(client, &client_data).await.unwrap();
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
         let _ = read_buf(client, 0, buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     done_rx.recv().await.ok();
     let _ = close(client).await;
     let _ = close(listener).await;
 
-    bench_result_with_throughput(
-        &format!("{prefix}_echo_1k"),
-        "sqpoll_net_echo",
-        ECHO_ITERS,
-        elapsed,
-        MSG_SIZE,
-    )
+    rec.finish(&format!("{prefix}_echo_1k"), "sqpoll_net_echo", Some(MSG_SIZE))
 }
 
 /// Fire-and-forget TCP sends at MSG_SIZE.
@@ -244,24 +239,19 @@ async fn bench_send(prefix: &str) -> BenchResult {
         send(client, &send_data).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(SEND_ITERS as usize);
     for _ in 0..SEND_ITERS {
+        let t0 = Instant::now();
         send(client, &send_data).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     shutdown(client, Shutdown::Write).await.unwrap();
     done_rx.recv().await.ok();
     let _ = close(client).await;
     let _ = close(listener).await;
 
-    bench_result_with_throughput(
-        &format!("{prefix}_send_1k"),
-        "sqpoll_net_send",
-        SEND_ITERS,
-        elapsed,
-        MSG_SIZE,
-    )
+    rec.finish(&format!("{prefix}_send_1k"), "sqpoll_net_send", Some(MSG_SIZE))
 }
 
 /// Sustained TCP streaming throughput: concurrent sender/receiver.
@@ -486,17 +476,14 @@ async fn bench_timer_serial(prefix: &str) -> BenchResult {
         sleep(dur).await;
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(TIMER_SERIAL_ITERS as usize);
     for _ in 0..TIMER_SERIAL_ITERS {
+        let t0 = Instant::now();
         sleep(dur).await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
 
-    bench_result(
-        &format!("{prefix}_timer"),
-        "sqpoll_timer",
-        TIMER_SERIAL_ITERS,
-        t0.elapsed(),
-    )
+    rec.finish(&format!("{prefix}_timer"), "sqpoll_timer", None)
 }
 
 /// 64 concurrent tasks, each doing repeated short sleeps.
@@ -558,23 +545,18 @@ async fn bench_disk_read(prefix: &str, bench_dir: &Path) -> BenchResult {
         let _ = read_buf(fd, 0, buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DISK_READ_ITERS as usize);
     for _ in 0..DISK_READ_ITERS {
+        let t0 = Instant::now();
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
         let _ = read_buf(fd, 0, buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    bench_result_with_throughput(
-        &format!("{prefix}_read_4k"),
-        "sqpoll_disk_read",
-        DISK_READ_ITERS,
-        elapsed,
-        DISK_BUF_SIZE,
-    )
+    rec.finish(&format!("{prefix}_read_4k"), "sqpoll_disk_read", Some(DISK_BUF_SIZE))
 }
 
 /// Buffered 4 KiB writes to a file.
@@ -595,22 +577,17 @@ async fn bench_disk_write(prefix: &str, bench_dir: &Path) -> BenchResult {
         do_buffered_write(fd, &data).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DISK_WRITE_ITERS as usize);
     for _ in 0..DISK_WRITE_ITERS {
+        let t0 = Instant::now();
         do_buffered_write(fd, &data).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    bench_result_with_throughput(
-        &format!("{prefix}_write_4k"),
-        "sqpoll_disk_write",
-        DISK_WRITE_ITERS,
-        elapsed,
-        DISK_BUF_SIZE,
-    )
+    rec.finish(&format!("{prefix}_write_4k"), "sqpoll_disk_write", Some(DISK_BUF_SIZE))
 }
 
 /// Write 4 KiB + fsync in a loop.
@@ -632,23 +609,18 @@ async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
         fsync(fd).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DISK_FSYNC_ITERS as usize);
     for _ in 0..DISK_FSYNC_ITERS {
+        let t0 = Instant::now();
         do_buffered_write(fd, &data).await.unwrap();
         fsync(fd).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    bench_result_with_throughput(
-        &format!("{prefix}_fsync_4k"),
-        "sqpoll_disk_fsync",
-        DISK_FSYNC_ITERS,
-        elapsed,
-        DISK_BUF_SIZE,
-    )
+    rec.finish(&format!("{prefix}_fsync_4k"), "sqpoll_disk_fsync", Some(DISK_BUF_SIZE))
 }
 
 // ── Concurrent disk workloads ─────────────────────────────────────────────────
@@ -784,24 +756,19 @@ async fn bench_random_read(prefix: &str, bench_dir: &Path) -> BenchResult {
         let _ = read_buf(fd, off, buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DISK_RANDOM_READ_ITERS as usize);
     for _ in 0..DISK_RANDOM_READ_ITERS {
+        let t0 = Instant::now();
         let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
         let _ = read_buf(fd, off, buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    bench_result_with_throughput(
-        &format!("{prefix}_rand_read_4k"),
-        "sqpoll_disk_rand",
-        DISK_RANDOM_READ_ITERS,
-        elapsed,
-        DISK_BUF_SIZE,
-    )
+    rec.finish(&format!("{prefix}_rand_read_4k"), "sqpoll_disk_rand", Some(DISK_BUF_SIZE))
 }
 
 /// Serial random 4 KiB writes across a 64 MiB file.
@@ -825,23 +792,18 @@ async fn bench_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
         do_buffered_write_at(fd, &data, off).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DISK_RANDOM_WRITE_ITERS as usize);
     for _ in 0..DISK_RANDOM_WRITE_ITERS {
+        let t0 = Instant::now();
         let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
         do_buffered_write_at(fd, &data, off).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    bench_result_with_throughput(
-        &format!("{prefix}_rand_write_4k"),
-        "sqpoll_disk_rand",
-        DISK_RANDOM_WRITE_ITERS,
-        elapsed,
-        DISK_BUF_SIZE,
-    )
+    rec.finish(&format!("{prefix}_rand_write_4k"), "sqpoll_disk_rand", Some(DISK_BUF_SIZE))
 }
 
 /// 64 concurrent tasks each doing random 4 KiB reads across a 64 MiB file.

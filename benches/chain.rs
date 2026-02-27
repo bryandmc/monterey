@@ -60,17 +60,19 @@ async fn bench_nop_chain(chain_len: usize) -> BenchResult {
         });
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(ITERS as usize);
     for _ in 0..ITERS {
         let chain = build_nop_chain(chain_len);
         let future = CURRENT_REACTOR.with(|r| {
             chain.submit(r.borrow_mut().as_mut().unwrap())
         });
+        let t0 = Instant::now();
         // Await the chain completion.
         let _ = future.await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
 
-    bench_result(&format!("nop_chain_{chain_len}"), "chain", ITERS, t0.elapsed())
+    rec.finish(&format!("nop_chain_{chain_len}"), "chain", None)
 }
 
 /// Build a NOP chain of `len` linked SQEs.

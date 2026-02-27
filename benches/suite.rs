@@ -223,11 +223,13 @@ async fn bench_timer_sleep_100us() -> BenchResult {
         sleep(dur).await;
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(ITERS as usize);
     for _ in 0..ITERS {
+        let t0 = Instant::now();
         sleep(dur).await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result("timer_sleep_100us", "timer", ITERS, t0.elapsed())
+    rec.finish("timer_sleep_100us", "timer", None)
 }
 
 // ── I/O benchmarks ───────────────────────────────────────────────────────────
@@ -240,11 +242,13 @@ async fn bench_nop_sqe() -> BenchResult {
         let _ = submit_sqe(io_uring::opcode::Nop::new().build()).await;
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(ITERS as usize);
     for _ in 0..ITERS {
+        let t0 = Instant::now();
         let _ = submit_sqe(io_uring::opcode::Nop::new().build()).await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result("nop_sqe", "io", ITERS, t0.elapsed())
+    rec.finish("nop_sqe", "io", None)
 }
 
 async fn bench_file_roundtrip() -> BenchResult {
@@ -273,17 +277,18 @@ async fn bench_file_roundtrip() -> BenchResult {
         let _ = read_buf(fd, 0, buf).await.expect("warmup read");
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(ITERS as usize);
     for _ in 0..ITERS {
+        let t0 = Instant::now();
         write_buf(fd, 0, &wbuf).await.expect("write");
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
         let _ = read_buf(fd, 0, buf).await.expect("read");
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     unlink(path).await.expect("unlink tmpfile");
 
-    bench_result("file_roundtrip", "io", ITERS, elapsed)
+    rec.finish("file_roundtrip", "io", None)
 }
 
 // Output helpers provided by bench_util.rs (included above).

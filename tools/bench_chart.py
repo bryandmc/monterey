@@ -63,6 +63,17 @@ COLORS = {
 
 DEFAULT_COLOR = "#888888"
 
+
+def format_ns(ns: float) -> str:
+    """Format a nanosecond value with compact units."""
+    if ns >= 1_000_000:
+        return f"{ns / 1_000_000:.2f} ms"
+    elif ns >= 1_000:
+        return f"{ns / 1_000:.1f} \u00b5s"
+    else:
+        return f"{ns:.1f} ns"
+
+
 # ── SVG chart generation ─────────────────────────────────────────────────────
 
 def _bar_color(category: str, name: str) -> str:
@@ -100,14 +111,14 @@ def _bar_color(category: str, name: str) -> str:
     return COLORS.get(category, DEFAULT_COLOR)
 
 
-def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> str:
+def make_bar_chart(category: str, benchmarks: list[dict], width: int = 800) -> str:
     """Generate an SVG horizontal bar chart for a single category.
 
     Each chart uses its own scale so bars are readable within that category.
     """
     bar_height = 36
     label_width = 200
-    value_width = 100
+    value_width = 200
     chart_width = width - label_width - value_width
     padding = 8
     top_margin = 40
@@ -179,12 +190,7 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> s
 
         # Value.
         ns = b["ns_per_op"]
-        if ns >= 1_000_000:
-            label = f"{ns / 1_000_000:.2f} ms"
-        elif ns >= 1_000:
-            label = f"{ns / 1_000:.1f} \u00b5s"
-        else:
-            label = f"{ns:.1f} ns"
+        label = format_ns(ns)
 
         mbps = b.get("mb_per_sec")
         if mbps is not None:
@@ -192,6 +198,10 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 600) -> s
                 label += f"  ({mbps / 1_000:.2f} GB/s)"
             else:
                 label += f"  ({mbps:.1f} MB/s)"
+
+        p99 = b.get("p99_ns")
+        if p99 is not None:
+            label += f"  p99: {format_ns(p99)}"
 
         lines.append(
             f'  <text x="{label_width + bar_w + 8}" y="{y + bar_height // 2 + 5}" '
@@ -218,18 +228,22 @@ def generate_html(benchmarks: list[dict], timestamp: str = "unknown") -> str:
 
     # Summary table.
     has_throughput = any(b.get("mb_per_sec") is not None for b in benchmarks)
+    has_p99 = any(b.get("p99_ns") is not None for b in benchmarks)
     table_rows = []
     for b in benchmarks:
         ns = b["ns_per_op"]
         ops = b["ops_per_sec"]
         mbps = b.get("mb_per_sec")
         tp_cell = f"<td class='num'>{mbps:,.1f}</td>" if mbps is not None else "<td class='num'>-</td>"
+        p99 = b.get("p99_ns")
+        p99_cell = f"<td class='num'>{format_ns(p99)}</td>" if p99 is not None else "<td class='num'>-</td>"
         table_rows.append(
             f"<tr>"
             f"<td>{b['category']}</td>"
             f"<td>{b['name']}</td>"
             f"<td class='num'>{b['iterations']:,}</td>"
             f"<td class='num'>{ns:,.1f}</td>"
+            f"{p99_cell if has_p99 else ''}"
             f"{tp_cell if has_throughput else ''}"
             f"<td class='num'>{ops:,.0f}</td>"
             f"</tr>"
@@ -243,7 +257,7 @@ def generate_html(benchmarks: list[dict], timestamp: str = "unknown") -> str:
 <style>
   body {{
     font-family: "SF Mono", "Cascadia Code", "Fira Code", monospace;
-    max-width: 800px;
+    max-width: 1000px;
     margin: 40px auto;
     padding: 0 20px;
     background: #fafafa;
@@ -300,6 +314,7 @@ def generate_html(benchmarks: list[dict], timestamp: str = "unknown") -> str:
         <th>Benchmark</th>
         <th style="text-align:right">Iterations</th>
         <th style="text-align:right">ns/op</th>
+        {'<th style="text-align:right">p99</th>' if has_p99 else ''}
         {'<th style="text-align:right">MB/s</th>' if has_throughput else ''}
         <th style="text-align:right">ops/sec</th>
       </tr>

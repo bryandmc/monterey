@@ -252,19 +252,14 @@ async fn bench_direct_read_4k(fd: FixedFd, prefix: &str) -> BenchResult {
         do_read_fixed_4k(fd, &buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DIRECT_ITERS as usize);
     for _ in 0..DIRECT_ITERS {
+        let t0 = Instant::now();
         do_read_fixed_4k(fd, &buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
-    bench_result_with_throughput(
-        &format!("{prefix}_direct_read_4k"),
-        "direct",
-        DIRECT_ITERS,
-        elapsed,
-        4096,
-    )
+    rec.finish(&format!("{prefix}_direct_read_4k"), "direct", Some(4096))
 }
 
 // ── direct_write_4k: O_DIRECT WriteFixed through main ring ──────────────────
@@ -292,19 +287,14 @@ async fn bench_direct_write_4k(fd: FixedFd, prefix: &str) -> BenchResult {
         do_write_fixed_4k(fd, &buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DIRECT_ITERS as usize);
     for _ in 0..DIRECT_ITERS {
+        let t0 = Instant::now();
         do_write_fixed_4k(fd, &buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
-    bench_result_with_throughput(
-        &format!("{prefix}_direct_write_4k"),
-        "direct",
-        DIRECT_ITERS,
-        elapsed,
-        4096,
-    )
+    rec.finish(&format!("{prefix}_direct_write_4k"), "direct", Some(4096))
 }
 
 // ── recv_bufselect: TCP recv into provided-ring buffer ───────────────────────

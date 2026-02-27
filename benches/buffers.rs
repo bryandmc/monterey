@@ -353,13 +353,14 @@ async fn bench_read_regular(fd: FixedFd) -> BenchResult {
         do_read_regular(fd, &buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(READ_ITERS as usize);
     for _ in 0..READ_ITERS {
+        let t0 = Instant::now();
         do_read_regular(fd, &buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
-    bench_result("read_regular", "read_buf", READ_ITERS, elapsed)
+    rec.finish("read_regular", "read_buf", None)
 }
 
 async fn bench_read_fixed(fd: FixedFd) -> BenchResult {
@@ -371,13 +372,14 @@ async fn bench_read_fixed(fd: FixedFd) -> BenchResult {
         do_read_fixed(fd, &buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(READ_ITERS as usize);
     for _ in 0..READ_ITERS {
+        let t0 = Instant::now();
         do_read_fixed(fd, &buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
-    bench_result("read_fixed", "read_buf", READ_ITERS, elapsed)
+    rec.finish("read_fixed", "read_buf", None)
 }
 
 // ── Workspace helpers ────────────────────────────────────────────────────────

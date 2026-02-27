@@ -251,11 +251,13 @@ async fn bench_buffered_write_4k(fd: FixedFd, data: &[u8]) -> BenchResult {
         do_buffered_write(fd, data).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(BUFFERED_ITERS as usize);
     for _ in 0..BUFFERED_ITERS {
+        let t0 = Instant::now();
         do_buffered_write(fd, data).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result("buffered_write_4k", "buffered", BUFFERED_ITERS, t0.elapsed())
+    rec.finish("buffered_write_4k", "buffered", None)
 }
 
 async fn bench_buffered_read_4k(fd: FixedFd) -> BenchResult {
@@ -265,12 +267,14 @@ async fn bench_buffered_read_4k(fd: FixedFd) -> BenchResult {
         let _ = read_buf(fd, 0, buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(BUFFERED_ITERS as usize);
     for _ in 0..BUFFERED_ITERS {
+        let t0 = Instant::now();
         let buf = acquire_buf(&current_buf_pool()).expect("buf");
         let _ = read_buf(fd, 0, buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result("buffered_read_4k", "buffered", BUFFERED_ITERS, t0.elapsed())
+    rec.finish("buffered_read_4k", "buffered", None)
 }
 
 // ── Direct I/O benchmarks ───────────────────────────────────────────────────
@@ -289,16 +293,18 @@ async fn bench_direct_write_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
         }
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DIRECT_ITERS as usize);
     for _ in 0..DIRECT_ITERS {
+        let t0 = Instant::now();
         if iopoll {
             write_direct(fd, 0, &buf).await.unwrap();
         } else {
             do_direct_write_main_ring(fd, &buf).await.unwrap();
         }
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
     let label = if iopoll { "direct_write_4k" } else { "direct_write_4k_main" };
-    bench_result(label, "direct", DIRECT_ITERS, t0.elapsed())
+    rec.finish(label, "direct", None)
 }
 
 async fn bench_direct_read_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
@@ -318,21 +324,25 @@ async fn bench_direct_read_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
         drop(buf);
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(DIRECT_ITERS as usize);
     if iopoll {
         for _ in 0..DIRECT_ITERS {
+            let t0 = Instant::now();
             let buf = acquire_buf(&pool).expect("acquire buf for direct read");
             let _ref = read_direct(fd, 0, buf).await.unwrap();
+            rec.record(t0.elapsed().as_nanos() as u64);
         }
     } else {
         let mut buf = acquire_buf(&pool).expect("acquire buf for direct read");
         for _ in 0..DIRECT_ITERS {
+            let t0 = Instant::now();
             do_direct_read_main_ring(fd, &mut buf).await.unwrap();
+            rec.record(t0.elapsed().as_nanos() as u64);
         }
         drop(buf);
     }
     let label = if iopoll { "direct_read_4k" } else { "direct_read_4k_main" };
-    bench_result(label, "direct", DIRECT_ITERS, t0.elapsed())
+    rec.finish(label, "direct", None)
 }
 
 // ── Metadata benchmarks ─────────────────────────────────────────────────────
@@ -343,11 +353,13 @@ async fn bench_statx(path: &Path) -> BenchResult {
         let _ = statx(path, StatxMask::BASIC).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(METADATA_ITERS as usize);
     for _ in 0..METADATA_ITERS {
+        let t0 = Instant::now();
         let _ = statx(path, StatxMask::BASIC).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result("statx", "metadata", METADATA_ITERS, t0.elapsed())
+    rec.finish("statx", "metadata", None)
 }
 
 async fn bench_create_unlink(dir: &Path) -> BenchResult {
@@ -368,8 +380,9 @@ async fn bench_create_unlink(dir: &Path) -> BenchResult {
         unlink(&p).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(CREATE_UNLINK_ITERS as usize);
     for i in 0..CREATE_UNLINK_ITERS {
+        let t0 = Instant::now();
         let p = dir.join(format!("cu_{i}"));
         let fd = open(
             &p,
@@ -383,13 +396,9 @@ async fn bench_create_unlink(dir: &Path) -> BenchResult {
         .unwrap();
         let _ = close(fd).await;
         unlink(&p).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result(
-        "create_unlink",
-        "metadata",
-        CREATE_UNLINK_ITERS,
-        t0.elapsed(),
-    )
+    rec.finish("create_unlink", "metadata", None)
 }
 
 // ── Sync benchmarks ─────────────────────────────────────────────────────────
@@ -401,12 +410,14 @@ async fn bench_fsync(fd: FixedFd, data: &[u8]) -> BenchResult {
         fsync(fd).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(SYNC_ITERS as usize);
     for _ in 0..SYNC_ITERS {
+        let t0 = Instant::now();
         do_buffered_write(fd, data).await.unwrap();
         fsync(fd).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result("fsync", "sync", SYNC_ITERS, t0.elapsed())
+    rec.finish("fsync", "sync", None)
 }
 
 async fn bench_fdatasync(fd: FixedFd, data: &[u8]) -> BenchResult {
@@ -416,12 +427,14 @@ async fn bench_fdatasync(fd: FixedFd, data: &[u8]) -> BenchResult {
         fdatasync(fd).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(SYNC_ITERS as usize);
     for _ in 0..SYNC_ITERS {
+        let t0 = Instant::now();
         do_buffered_write(fd, data).await.unwrap();
         fdatasync(fd).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result("fdatasync", "sync", SYNC_ITERS, t0.elapsed())
+    rec.finish("fdatasync", "sync", None)
 }
 
 // ── Splice benchmarks ───────────────────────────────────────────────────────
@@ -434,13 +447,15 @@ async fn bench_pipe_create() -> BenchResult {
         let _ = close(w).await;
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(PIPE_CREATE_ITERS as usize);
     for _ in 0..PIPE_CREATE_ITERS {
+        let t0 = Instant::now();
         let (r, w) = pipe().await.unwrap();
         let _ = close(r).await;
         let _ = close(w).await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result("pipe_create", "splice", PIPE_CREATE_ITERS, t0.elapsed())
+    rec.finish("pipe_create", "splice", None)
 }
 
 async fn bench_splice_to_pipe(
@@ -461,8 +476,9 @@ async fn bench_splice_to_pipe(
             .unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(SPLICE_ITERS as usize);
     for _ in 0..SPLICE_ITERS {
+        let t0 = Instant::now();
         splice(src_fd, Some(0), pipe_w, None, 4096, flags)
             .await
             .unwrap();
@@ -470,8 +486,9 @@ async fn bench_splice_to_pipe(
         splice(pipe_r, None, src_fd, Some(0), 4096, flags)
             .await
             .unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result_with_throughput("splice_to_pipe", "splice", SPLICE_ITERS, t0.elapsed(), 4096)
+    rec.finish("splice_to_pipe", "splice", Some(4096))
 }
 
 async fn bench_splice_from_pipe(
@@ -493,8 +510,9 @@ async fn bench_splice_from_pipe(
             .unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(SPLICE_ITERS as usize);
     for _ in 0..SPLICE_ITERS {
+        let t0 = Instant::now();
         // Fill pipe (untimed overhead, but unavoidable).
         splice(src_fd, Some(0), pipe_w, None, 4096, flags)
             .await
@@ -502,8 +520,9 @@ async fn bench_splice_from_pipe(
         splice(pipe_r, None, dst_fd, Some(0), 4096, flags)
             .await
             .unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    bench_result_with_throughput("splice_from_pipe", "splice", SPLICE_ITERS, t0.elapsed(), 4096)
+    rec.finish("splice_from_pipe", "splice", Some(4096))
 }
 
 // ── Workspace helpers ────────────────────────────────────────────────────────

@@ -371,18 +371,19 @@ async fn bench_tcp_connect() -> BenchResult {
         let _ = close(server).await;
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(TCP_CONNECT_ITERS as usize);
     for _ in 0..TCP_CONNECT_ITERS {
+        let t0 = Instant::now();
         let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         let _ = close(client).await;
         let _ = close(server).await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     let _ = close(listener).await;
 
-    bench_result("tcp_connect", "connection", TCP_CONNECT_ITERS, elapsed)
+    rec.finish("tcp_connect", "connection", None)
 }
 
 async fn bench_tcp_shutdown() -> BenchResult {
@@ -400,19 +401,20 @@ async fn bench_tcp_shutdown() -> BenchResult {
         let _ = close(server).await;
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(TCP_SHUTDOWN_ITERS as usize);
     for _ in 0..TCP_SHUTDOWN_ITERS {
+        let t0 = Instant::now();
         let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         shutdown(client, Shutdown::Write).await.unwrap();
         let _ = close(client).await;
         let _ = close(server).await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     let _ = close(listener).await;
 
-    bench_result("tcp_shutdown", "connection", TCP_SHUTDOWN_ITERS, elapsed)
+    rec.finish("tcp_shutdown", "connection", None)
 }
 
 async fn bench_tcp_close() -> BenchResult {
@@ -429,18 +431,19 @@ async fn bench_tcp_close() -> BenchResult {
         let _ = close(server).await;
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(TCP_CLOSE_ITERS as usize);
     for _ in 0..TCP_CLOSE_ITERS {
+        let t0 = Instant::now();
         let client = tcp_connect(addr).await.unwrap();
         let (server, _) = accept_once(listener).await.unwrap();
         let _ = close(client).await;
         let _ = close(server).await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     let _ = close(listener).await;
 
-    bench_result("tcp_close", "connection", TCP_CLOSE_ITERS, elapsed)
+    rec.finish("tcp_close", "connection", None)
 }
 
 // ── UDP benchmarks ───────────────────────────────────────────────────────────
@@ -631,25 +634,20 @@ async fn bench_tcp_echo_latency(size: usize, iters: u64) -> BenchResult {
         let _ = read(client, 0).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(iters as usize);
     for _ in 0..iters {
+        let t0 = Instant::now();
         send(client, &client_data).await.unwrap();
         let _ = read(client, 0).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     done_rx.recv().await.ok();
     let _ = close(client).await;
     let _ = close(listener).await;
 
     let label = format_size(size);
-    bench_result_with_throughput(
-        &format!("tcp_rtt_{label}"),
-        "tcp_latency",
-        iters,
-        elapsed,
-        size,
-    )
+    rec.finish(&format!("tcp_rtt_{label}"), "tcp_latency", Some(size))
 }
 
 // ── UDP echo latency sweep ──────────────────────────────────────────────────
@@ -690,25 +688,20 @@ async fn bench_udp_echo_latency(size: usize, iters: u64) -> BenchResult {
         let _ = recv_from(client_sock, &mut client_buf).await.unwrap();
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(iters as usize);
     for _ in 0..iters {
+        let t0 = Instant::now();
         send_to(client_sock, &data, server_addr).await.unwrap();
         let _ = recv_from(client_sock, &mut client_buf).await.unwrap();
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     done_rx.recv().await.ok();
     let _ = close(client_sock).await;
     let _ = close(server_sock).await;
 
     let label = format_size(size);
-    bench_result_with_throughput(
-        &format!("udp_rtt_{label}"),
-        "udp_latency",
-        iters,
-        elapsed,
-        size,
-    )
+    rec.finish(&format!("udp_rtt_{label}"), "udp_latency", Some(size))
 }
 
 // ── Accept benchmarks ───────────────────────────────────────────────────────
@@ -737,17 +730,18 @@ async fn bench_accept_single() -> BenchResult {
         let _ = close(server).await;
     }
 
-    let t0 = Instant::now();
+    let mut rec = LatencyRecorder::with_capacity(ACCEPT_ITERS as usize);
     for _ in 0..ACCEPT_ITERS {
+        let t0 = Instant::now();
         let (server, _) = accept_once(listener).await.unwrap();
         let _ = close(server).await;
+        rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let elapsed = t0.elapsed();
 
     done_rx.recv().await.ok();
     let _ = close(listener).await;
 
-    bench_result("accept_single", "accept", ACCEPT_ITERS, elapsed)
+    rec.finish("accept_single", "accept", None)
 }
 
 /// Multishot accept via `AcceptStream`.
@@ -768,7 +762,7 @@ async fn bench_accept_multi() -> BenchResult {
         done_tx.send(()).ok();
     });
 
-    let elapsed = {
+    let rec = {
         let mut stream = accept(listener);
 
         // Warmup.
@@ -780,22 +774,24 @@ async fn bench_accept_multi() -> BenchResult {
             let _ = close(server).await;
         }
 
-        let t0 = Instant::now();
+        let mut rec = LatencyRecorder::with_capacity(ACCEPT_ITERS as usize);
         for _ in 0..ACCEPT_ITERS {
+            let t0 = Instant::now();
             let (server, _) = poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
                 .await
                 .unwrap()
                 .unwrap();
             let _ = close(server).await;
+            rec.record(t0.elapsed().as_nanos() as u64);
         }
-        t0.elapsed()
+        rec
         // stream dropped here → cancels multishot accept
     };
 
     done_rx.recv().await.ok();
     let _ = close(listener).await;
 
-    bench_result("accept_multi", "accept", ACCEPT_ITERS, elapsed)
+    rec.finish("accept_multi", "accept", None)
 }
 
 // ── TCP proxy benchmarks ────────────────────────────────────────────────────

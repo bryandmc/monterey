@@ -104,13 +104,17 @@ async fn bench_seq_read_latency(
     let total_ns: u64 = latencies_ns.iter().sum();
     print_latency_dist("Sequential 4K read latency", prefix, &latencies_ns);
 
-    bench_result_with_throughput(
+    let mut r = bench_result_with_throughput(
         &format!("{prefix}_seq_4k"),
         "nvme_latency",
         latencies_ns.len() as u64,
         Duration::from_nanos(total_ns),
         4096,
-    )
+    );
+    r.p50_ns = Some(percentile_f64(&latencies_ns, 0.50));
+    r.p99_ns = Some(percentile_f64(&latencies_ns, 0.99));
+    r.p999_ns = Some(percentile_f64(&latencies_ns, 0.999));
+    r
 }
 
 async fn bench_rand_read_latency(
@@ -151,13 +155,17 @@ async fn bench_rand_read_latency(
     let total_ns: u64 = latencies_ns.iter().sum();
     print_latency_dist("Random 4K read latency", prefix, &latencies_ns);
 
-    bench_result_with_throughput(
+    let mut r = bench_result_with_throughput(
         &format!("{prefix}_rand_4k"),
         "nvme_latency",
         latencies_ns.len() as u64,
         Duration::from_nanos(total_ns),
         4096,
-    )
+    );
+    r.p50_ns = Some(percentile_f64(&latencies_ns, 0.50));
+    r.p99_ns = Some(percentile_f64(&latencies_ns, 0.99));
+    r.p999_ns = Some(percentile_f64(&latencies_ns, 0.999));
+    r
 }
 
 async fn bench_sustained_qd1(

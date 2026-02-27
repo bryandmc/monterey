@@ -1,7 +1,7 @@
 // Shared benchmark utilities — included via `include!("bench_util.rs")`.
 //
-// Provides `BenchResult`, JSON output, and formatting helpers used by all
-// benchmark harnesses.
+// Provides `BenchResult`, `LatencyRecorder`, JSON output, and formatting
+// helpers used by all benchmark harnesses.
 
 struct BenchResult {
     name: String,
@@ -12,6 +12,9 @@ struct BenchResult {
     ops_per_sec: f64,
     bytes_per_op: Option<usize>,
     mb_per_sec: Option<f64>,
+    p50_ns: Option<f64>,
+    p99_ns: Option<f64>,
+    p999_ns: Option<f64>,
 }
 
 fn bench_result(
@@ -32,6 +35,9 @@ fn bench_result(
         ops_per_sec,
         bytes_per_op: None,
         mb_per_sec: None,
+        p50_ns: None,
+        p99_ns: None,
+        p999_ns: None,
     }
 }
 
@@ -48,6 +54,59 @@ fn bench_result_with_throughput(
     r
 }
 
+// ── LatencyRecorder ─────────────────────────────────────────────────────────
+
+struct LatencyRecorder {
+    samples: Vec<u64>,
+}
+
+impl LatencyRecorder {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            samples: Vec::with_capacity(n),
+        }
+    }
+
+    fn record(&mut self, elapsed_ns: u64) {
+        self.samples.push(elapsed_ns);
+    }
+
+    fn finish(
+        mut self,
+        name: &str,
+        category: &str,
+        bytes_per_op: Option<usize>,
+    ) -> BenchResult {
+        let n = self.samples.len() as u64;
+        let total_ns: u64 = self.samples.iter().sum();
+        let elapsed = std::time::Duration::from_nanos(total_ns);
+
+        let mut r = match bytes_per_op {
+            Some(bpo) => bench_result_with_throughput(name, category, n, elapsed, bpo),
+            None => bench_result(name, category, n, elapsed),
+        };
+
+        if !self.samples.is_empty() {
+            self.samples.sort_unstable();
+            r.p50_ns = Some(percentile_f64(&self.samples, 0.50));
+            r.p99_ns = Some(percentile_f64(&self.samples, 0.99));
+            r.p999_ns = Some(percentile_f64(&self.samples, 0.999));
+        }
+
+        r
+    }
+}
+
+fn percentile_f64(sorted: &[u64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() as f64 * p) as usize).min(sorted.len() - 1);
+    sorted[idx] as f64
+}
+
+// ── Formatting helpers ──────────────────────────────────────────────────────
+
 fn format_commas(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -60,48 +119,69 @@ fn format_commas(n: u64) -> String {
     out.chars().rev().collect()
 }
 
+fn format_latency(ns: f64) -> String {
+    if ns >= 1_000_000.0 {
+        format!("{:.2}ms", ns / 1_000_000.0)
+    } else if ns >= 1_000.0 {
+        format!("{:.1}\u{00b5}s", ns / 1_000.0)
+    } else {
+        format!("{:.1}ns", ns)
+    }
+}
+
 fn print_table(title: &str, results: &[BenchResult]) {
     let has_throughput = results.iter().any(|r| r.mb_per_sec.is_some());
-    let width = if has_throughput { 92 } else { 80 };
+    let has_p99 = results.iter().any(|r| r.p99_ns.is_some());
+    let width = match (has_throughput, has_p99) {
+        (true, true) => 106,
+        (true, false) => 92,
+        (false, true) => 94,
+        (false, false) => 80,
+    };
     println!();
     println!("{title}");
     println!("{}", "=".repeat(width));
-    if has_throughput {
-        println!(
+    match (has_throughput, has_p99) {
+        (true, true) => println!(
+            "{:<16}{:<24}{:>12}{:>12}{:>14}{:>12}{:>13}",
+            "Category", "Benchmark", "Iterations", "ns/op", "p99", "MB/s", "ops/sec"
+        ),
+        (true, false) => println!(
             "{:<16}{:<24}{:>12}{:>12}{:>12}{:>13}",
             "Category", "Benchmark", "Iterations", "ns/op", "MB/s", "ops/sec"
-        );
-    } else {
-        println!(
+        ),
+        (false, true) => println!(
+            "{:<16}{:<24}{:>12}{:>12}{:>14}{:>13}",
+            "Category", "Benchmark", "Iterations", "ns/op", "p99", "ops/sec"
+        ),
+        (false, false) => println!(
             "{:<16}{:<24}{:>12}{:>12}{:>13}",
             "Category", "Benchmark", "Iterations", "ns/op", "ops/sec"
-        );
+        ),
     }
     println!("{}", "-".repeat(width));
     for r in results {
-        if has_throughput {
-            let tp = match r.mb_per_sec {
-                Some(v) => format!("{v:>10.1}"),
-                None => format!("{:>10}", "-"),
-            };
-            println!(
-                "{:<16}{:<24}{:>12}{:>12.1}  {tp}{:>13.0}",
-                r.category,
-                r.name,
-                format_commas(r.iterations),
-                r.ns_per_op,
-                r.ops_per_sec,
-            );
+        let iters = format_commas(r.iterations);
+        let p99_col = if has_p99 {
+            match r.p99_ns {
+                Some(v) => format!("{:>14}", format_latency(v)),
+                None => format!("{:>14}", "-"),
+            }
         } else {
-            println!(
-                "{:<16}{:<24}{:>12}{:>12.1}{:>13.0}",
-                r.category,
-                r.name,
-                format_commas(r.iterations),
-                r.ns_per_op,
-                r.ops_per_sec,
-            );
-        }
+            String::new()
+        };
+        let tp_col = if has_throughput {
+            match r.mb_per_sec {
+                Some(v) => format!("  {:>10.1}", v),
+                None => format!("  {:>10}", "-"),
+            }
+        } else {
+            String::new()
+        };
+        println!(
+            "{:<16}{:<24}{:>12}{:>12.1}{p99_col}{tp_col}{:>13.0}",
+            r.category, r.name, iters, r.ns_per_op, r.ops_per_sec,
+        );
     }
     println!("{}", "=".repeat(width));
     println!();
@@ -174,6 +254,15 @@ fn write_json(filename: &str, results: &[BenchResult]) {
         if let (Some(bpo), Some(mbps)) = (r.bytes_per_op, r.mb_per_sec) {
             json.push_str(&format!(",\n      \"bytes_per_op\": {bpo}"));
             json.push_str(&format!(",\n      \"mb_per_sec\": {mbps:.1}"));
+        }
+        if let Some(p50) = r.p50_ns {
+            json.push_str(&format!(",\n      \"p50_ns\": {p50:.1}"));
+        }
+        if let Some(p99) = r.p99_ns {
+            json.push_str(&format!(",\n      \"p99_ns\": {p99:.1}"));
+        }
+        if let Some(p999) = r.p999_ns {
+            json.push_str(&format!(",\n      \"p999_ns\": {p999:.1}"));
         }
         json.push('\n');
         if i < results.len() - 1 {
