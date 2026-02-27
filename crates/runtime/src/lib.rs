@@ -108,7 +108,7 @@ pub use monterey_sync::{
 
 // Filesystem.
 pub use monterey_fs::{
-    open, read, read_buf, read_into, read_direct, readv, readv_direct, write, write_buf, write_direct, write_provided,
+    open, read, read_direct, readv, readv_direct, write, write_direct, write_provided,
     writev, writev_direct, fsync, fdatasync, OpenFlags,
     rename, mkdir, unlink, rmdir, statx, StatxMask,
     pipe, splice, tee, SpliceFlags,
@@ -353,7 +353,7 @@ pub struct RuntimeHandle {
     pub core_count: usize,
 }
 
-/// Waits for runtime core thread to exit.
+/// Waits for all runtime core threads to exit.
 pub struct RuntimeJoinHandle {
     threads: Vec<thread::JoinHandle<()>>,
 }
