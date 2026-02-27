@@ -1,11 +1,49 @@
 //! File open, read, write, and sync operations.
 
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use monterey_buffers::{OwnedBuf, BufferRef, DetachedBuf, acquire_buf_async};
 use monterey_reactor::{FixedFd, CURRENT_REACTOR};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
+
+/// Stack-allocated NUL-terminated path buffer.
+///
+/// Avoids heap-allocating a `CString` for every fs operation. Paths up to
+/// 4095 bytes (PATH_MAX - 1) are stored inline on the stack. Paths that
+/// are exactly PATH_MAX or longer, or contain interior NUL bytes, return
+/// an error.
+pub(crate) struct CPath {
+    buf: [u8; libc::PATH_MAX as usize],
+}
+
+impl CPath {
+    pub(crate) fn new(path: &Path) -> io::Result<Self> {
+        let bytes = path.as_os_str().as_bytes();
+        let needed = bytes.len() + 1; // +1 for NUL
+        if needed > libc::PATH_MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path exceeds PATH_MAX",
+            ));
+        }
+        if bytes.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path contains interior NUL byte",
+            ));
+        }
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        // buf[bytes.len()] is already 0 from zero-initialization
+        Ok(Self { buf })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const libc::c_char {
+        self.buf.as_ptr() as *const libc::c_char
+    }
+}
 
 /// Flags for opening a file.
 #[derive(Clone, Copy, Debug, Default)]
@@ -17,6 +55,10 @@ pub struct OpenFlags {
     /// Bypass the page cache (O_DIRECT). I/O will be routed to the IOPOLL ring.
     pub direct: bool,
     pub append: bool,
+    /// Synchronous I/O — writes block until data AND metadata are on disk.
+    pub sync: bool,
+    /// Data-synchronous I/O — writes block until data is on disk (metadata may lag).
+    pub dsync: bool,
 }
 
 impl OpenFlags {
@@ -52,6 +94,8 @@ impl OpenFlags {
         if self.truncate { flags |= libc::O_TRUNC; }
         if self.direct { flags |= libc::O_DIRECT; }
         if self.append { flags |= libc::O_APPEND; }
+        if self.sync { flags |= libc::O_SYNC; }
+        if self.dsync { flags |= libc::O_DSYNC; }
         flags
     }
 }
@@ -67,16 +111,16 @@ impl OpenFlags {
 /// **O_DIRECT**: Opens normally (process fd), registers on both main and
 /// IOPOLL rings, then closes the process fd to free the slot.
 pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
-    let path_cstr = std::ffi::CString::new(path.to_str().unwrap())?;
+    let cpath = CPath::new(path)?;
     let raw_flags = flags.to_libc_flags();
 
     if flags.direct {
         // O_DIRECT: needs both rings. Open normally, register on both,
         // then close the raw fd to free the process fd slot.
-        open_direct_io(path_cstr, raw_flags).await
+        open_direct_io(&cpath, raw_flags).await
     } else {
         // Non-O_DIRECT: direct fd installation on main ring only.
-        open_direct_fd(path_cstr, raw_flags).await
+        open_direct_fd(&cpath, raw_flags).await
     }
 }
 
@@ -85,7 +129,7 @@ pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
 /// The fd is installed directly into the main ring's fixed file table
 /// by the kernel — no process fd, no `register_files()` syscall.
 async fn open_direct_fd(
-    path_cstr: std::ffi::CString,
+    cpath: &CPath,
     raw_flags: i32,
 ) -> io::Result<FixedFd> {
     let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
@@ -97,7 +141,7 @@ async fn open_direct_fd(
 
         let sqe = io_uring::opcode::OpenAt::new(
             io_uring::types::Fd(libc::AT_FDCWD),
-            path_cstr.as_ptr(),
+            cpath.as_ptr(),
         )
         .flags(raw_flags)
         .mode(0o644)
@@ -129,7 +173,7 @@ async fn open_direct_fd(
 /// for both rings. The raw fd is closed afterward to free the process
 /// fd slot.
 async fn open_direct_io(
-    path_cstr: std::ffi::CString,
+    cpath: &CPath,
     raw_flags: i32,
 ) -> io::Result<FixedFd> {
     let slot_id = CURRENT_REACTOR.with(|r| {
@@ -140,7 +184,7 @@ async fn open_direct_io(
 
         let sqe = io_uring::opcode::OpenAt::new(
             io_uring::types::Fd(libc::AT_FDCWD),
-            path_cstr.as_ptr(),
+            cpath.as_ptr(),
         )
         .flags(raw_flags)
         .mode(0o644)
@@ -175,14 +219,13 @@ async fn open_direct_io(
 
 /// O_DIRECT read (bypasses page cache).
 ///
-/// Automatically submitted to the IOPOLL ring if available, falling back
-/// to the main ring if IOPOLL is disabled.
+/// Submitted to the IOPOLL ring if available, falling back to the main ring.
 pub async fn read_direct(
     fd: FixedFd,
     offset: u64,
     buf: OwnedBuf,
 ) -> io::Result<BufferRef> {
-    let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("read_direct: reactor not initialized");
 
@@ -198,14 +241,8 @@ pub async fn read_direct(
         .build()
         .user_data(ud);
 
-        // Route to IOPOLL ring if available.
-        if reactor.has_iopoll() {
-            reactor.push_sqe_iopoll(sqe);
-        } else {
-            reactor.push_sqe(sqe);
-        }
-
-        (ud, slot_id)
+        reactor.push_sqe_iopoll(sqe);
+        slot_id
     });
 
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
@@ -214,12 +251,14 @@ pub async fn read_direct(
 }
 
 /// O_DIRECT write (bypasses page cache).
+///
+/// Submitted to the IOPOLL ring if available, falling back to the main ring.
 pub async fn write_direct(
     fd: FixedFd,
     offset: u64,
     buf: &OwnedBuf,
 ) -> io::Result<usize> {
-    let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("write_direct: reactor not initialized");
 
@@ -235,13 +274,8 @@ pub async fn write_direct(
         .build()
         .user_data(ud);
 
-        if reactor.has_iopoll() {
-            reactor.push_sqe_iopoll(sqe);
-        } else {
-            reactor.push_sqe(sqe);
-        }
-
-        (ud, slot_id)
+        reactor.push_sqe_iopoll(sqe);
+        slot_id
     });
 
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
@@ -333,7 +367,7 @@ pub async fn write_buf(
     offset: u64,
     buf: &OwnedBuf,
 ) -> io::Result<usize> {
-    let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("fs::write_buf: reactor not initialized");
 
@@ -350,7 +384,7 @@ pub async fn write_buf(
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        (ud, slot_id)
+        slot_id
     });
 
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
@@ -385,7 +419,7 @@ pub async fn read_buf(
     offset: u64,
     buf: OwnedBuf,
 ) -> io::Result<BufferRef> {
-    let (_user_data, slot_id) = CURRENT_REACTOR.with(|r| {
+    let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("fs::read: reactor not initialized");
 
@@ -402,7 +436,7 @@ pub async fn read_buf(
         .user_data(ud);
 
         reactor.push_sqe(sqe);
-        (ud, slot_id)
+        slot_id
     });
 
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
@@ -435,7 +469,7 @@ pub async fn readv(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Resu
     Ok(check_io_result(result)? as usize)
 }
 
-/// O_DIRECT scatter read (IOPOLL ring if available).
+/// O_DIRECT scatter read (IOPOLL ring if available, falls back to main ring).
 pub async fn readv_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
     let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
@@ -452,12 +486,7 @@ pub async fn readv_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> i
         .build()
         .user_data(ud);
 
-        if reactor.has_iopoll() {
-            reactor.push_sqe_iopoll(sqe);
-        } else {
-            reactor.push_sqe(sqe);
-        }
-
+        reactor.push_sqe_iopoll(sqe);
         slot_id
     });
 
@@ -490,7 +519,7 @@ pub async fn writev(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Res
     Ok(check_io_result(result)? as usize)
 }
 
-/// O_DIRECT gather write (IOPOLL ring if available).
+/// O_DIRECT gather write (IOPOLL ring if available, falls back to main ring).
 pub async fn writev_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
     let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
@@ -507,12 +536,7 @@ pub async fn writev_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> 
         .build()
         .user_data(ud);
 
-        if reactor.has_iopoll() {
-            reactor.push_sqe_iopoll(sqe);
-        } else {
-            reactor.push_sqe(sqe);
-        }
-
+        reactor.push_sqe_iopoll(sqe);
         slot_id
     });
 
@@ -558,8 +582,7 @@ pub async fn write_provided(
 
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     let written = check_io_result(result)? as usize;
-    // buf drops here → DetachedBuf::drop → buffer recycled to provided ring
-    drop(buf);
+    // buf dropped here → DetachedBuf::drop → buffer recycled to provided ring
     Ok(written)
 }
 
@@ -603,6 +626,138 @@ fn submit_fsync(
         reactor.push_sqe(sqe);
         Ok(slot_id)
     })
+}
+
+/// Pre-allocate or deallocate space for a file via `IORING_OP_FALLOCATE`.
+///
+/// `mode` controls the operation:
+/// - `0` — allocate space in the range `[offset, offset+len)`.
+/// - `libc::FALLOC_FL_KEEP_SIZE` — allocate without extending file size.
+/// - `libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE` — deallocate (punch a hole).
+///
+/// Critical for databases: pre-allocating WAL segments avoids fragmentation
+/// and ensures writes don't fail with ENOSPC mid-transaction.
+pub async fn fallocate(fd: FixedFd, offset: u64, len: u64, mode: i32) -> io::Result<()> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fallocate: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Fallocate::new(
+            io_uring::types::Fixed(fd.index()),
+            len,
+        )
+        .offset(offset)
+        .mode(mode)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    check_io_result(result)?;
+    Ok(())
+}
+
+/// Truncate or extend a file to `len` bytes via `IORING_OP_FTRUNCATE`.
+///
+/// If `len` is smaller than the current size, excess data is discarded.
+/// If `len` is larger, the file is extended with zero bytes.
+pub async fn ftruncate(fd: FixedFd, len: u64) -> io::Result<()> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("ftruncate: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Ftruncate::new(
+            io_uring::types::Fixed(fd.index()),
+            len,
+        )
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    check_io_result(result)?;
+    Ok(())
+}
+
+/// Advise the kernel on file access patterns via `IORING_OP_FADVISE`.
+///
+/// Common advice values:
+/// - `libc::POSIX_FADV_SEQUENTIAL` — sequential access (aggressive readahead).
+/// - `libc::POSIX_FADV_RANDOM` — random access (disable readahead).
+/// - `libc::POSIX_FADV_DONTNEED` — drop pages from cache (useful after scan).
+/// - `libc::POSIX_FADV_WILLNEED` — prefetch pages into cache.
+pub async fn fadvise(fd: FixedFd, offset: u64, len: u64, advice: i32) -> io::Result<()> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fadvise: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Fadvise::new(
+            io_uring::types::Fixed(fd.index()),
+            len as libc::off_t,
+            advice,
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    check_io_result(result)?;
+    Ok(())
+}
+
+/// Fine-grained sync of a file range via `IORING_OP_SYNC_FILE_RANGE`.
+///
+/// Flags (combinable):
+/// - `libc::SYNC_FILE_RANGE_WAIT_BEFORE` — wait for prior writeout to complete.
+/// - `libc::SYNC_FILE_RANGE_WRITE` — start writeout of dirty pages in range.
+/// - `libc::SYNC_FILE_RANGE_WAIT_AFTER` — wait for writeout to complete.
+///
+/// Useful for databases to control exactly which pages are flushed to disk
+/// without the overhead of a full fsync.
+pub async fn sync_file_range(
+    fd: FixedFd,
+    offset: u64,
+    len: u32,
+    flags: u32,
+) -> io::Result<()> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("sync_file_range: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::SyncFileRange::new(
+            io_uring::types::Fixed(fd.index()),
+            len,
+        )
+        .offset(offset)
+        .flags(flags)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    check_io_result(result)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -661,6 +816,8 @@ mod tests {
             truncate: true,
             direct: true,
             append: true,
+            sync: false,
+            dsync: false,
         };
         let libc_flags = flags.to_libc_flags_pub();
         assert_ne!(libc_flags & libc::O_CREAT, 0);

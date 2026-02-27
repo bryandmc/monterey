@@ -460,8 +460,9 @@ async fn bench_udp_send_to_1k() -> BenchResult {
 
     // Drain task receives exactly `total` datagrams.
     spawn(async move {
+        let mut recv_buf = [0u8; MSG_SIZE];
         for _ in 0..total {
-            if recv_from(receiver, 0).await.is_err() {
+            if recv_from(receiver, &mut recv_buf).await.is_err() {
                 break;
             }
         }
@@ -502,10 +503,11 @@ async fn bench_udp_echo_roundtrip() -> BenchResult {
 
     // Server echo task: handles exactly `total` datagrams.
     spawn(async move {
+        let mut recv_buf = [0u8; MSG_SIZE];
         for _ in 0..total {
-            match recv_from(server_sock, 0).await {
-                Ok((buf, peer)) => {
-                    let _ = send_to(server_sock, buf.as_slice(), peer).await;
+            match recv_from(server_sock, &mut recv_buf).await {
+                Ok((n, peer)) => {
+                    let _ = send_to(server_sock, &recv_buf[..n], peer).await;
                 }
                 Err(_) => break,
             }
@@ -515,15 +517,16 @@ async fn bench_udp_echo_roundtrip() -> BenchResult {
 
     // Warmup.
     let warmup = UDP_ECHO_ITERS / WARMUP_FRACTION;
+    let mut client_buf = [0u8; MSG_SIZE];
     for _ in 0..warmup {
         send_to(client_sock, &data, server_addr).await.unwrap();
-        let _ = recv_from(client_sock, 0).await.unwrap();
+        let _ = recv_from(client_sock, &mut client_buf).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..UDP_ECHO_ITERS {
         send_to(client_sock, &data, server_addr).await.unwrap();
-        let _ = recv_from(client_sock, 0).await.unwrap();
+        let _ = recv_from(client_sock, &mut client_buf).await.unwrap();
     }
     let elapsed = t0.elapsed();
 
@@ -668,10 +671,11 @@ async fn bench_udp_echo_latency(size: usize, iters: u64) -> BenchResult {
 
     // Server echo task: handles exactly `total` datagrams.
     spawn(async move {
+        let mut recv_buf = vec![0u8; size];
         for _ in 0..total {
-            match recv_from(server_sock, 0).await {
-                Ok((buf, peer)) => {
-                    let _ = send_to(server_sock, buf.as_slice(), peer).await;
+            match recv_from(server_sock, &mut recv_buf).await {
+                Ok((n, peer)) => {
+                    let _ = send_to(server_sock, &recv_buf[..n], peer).await;
                 }
                 Err(_) => break,
             }
@@ -680,15 +684,16 @@ async fn bench_udp_echo_latency(size: usize, iters: u64) -> BenchResult {
     });
 
     // Warmup.
+    let mut client_buf = vec![0u8; size];
     for _ in 0..warmup {
         send_to(client_sock, &data, server_addr).await.unwrap();
-        let _ = recv_from(client_sock, 0).await.unwrap();
+        let _ = recv_from(client_sock, &mut client_buf).await.unwrap();
     }
 
     let t0 = Instant::now();
     for _ in 0..iters {
         send_to(client_sock, &data, server_addr).await.unwrap();
-        let _ = recv_from(client_sock, 0).await.unwrap();
+        let _ = recv_from(client_sock, &mut client_buf).await.unwrap();
     }
     let elapsed = t0.elapsed();
 

@@ -15,11 +15,12 @@ use crate::msg_pool::write_sockaddr;
 /// directly into the fixed file table — no process fd is allocated.
 /// Returns a fixed fd ready for `accept()` / `accept_once()`.
 pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
-    let fixed = create_tcp_socket_direct(addr.is_ipv6()).await?;
+    let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+    let fixed = create_socket_direct(domain, libc::SOCK_STREAM).await?;
 
     // Set SO_REUSEADDR via io_uring SOCKET_URING_OP_SETSOCKOPT.
     let one: libc::c_int = 1;
-    if let Err(e) = submit_setsockopt(
+    if let Err(e) = setsockopt(
         fixed,
         libc::SOL_SOCKET as u32,
         libc::SO_REUSEADDR as u32,
@@ -55,7 +56,8 @@ pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
 /// Internally: `socket()` → async `IORING_OP_CONNECT`.
 /// Uses direct fd installation — no process fd is allocated.
 pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
-    let fixed = create_tcp_socket_direct(addr.is_ipv6()).await?;
+    let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+    let fixed = create_socket_direct(domain, libc::SOCK_STREAM).await?;
 
     // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -87,17 +89,17 @@ pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
     Ok(fixed)
 }
 
-/// Create a TCP socket via io_uring with direct fd installation.
+/// Create a socket via io_uring with direct fd installation.
 ///
 /// The socket is installed directly into the fixed file table via
 /// `file_index()` — no process fd is allocated, no `register_files()`
 /// syscall is needed.
-async fn create_tcp_socket_direct(ipv6: bool) -> io::Result<FixedFd> {
-    let domain = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
-
+///
+/// Shared by TCP and UDP socket creation.
+pub(crate) async fn create_socket_direct(domain: i32, sock_type: i32) -> io::Result<FixedFd> {
     let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
         let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("create_tcp_socket_direct: reactor not initialized");
+        let reactor = guard.as_mut().expect("create_socket_direct: reactor not initialized");
 
         let (fixed, dest) = reactor.alloc_fixed_slot()?;
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
@@ -107,7 +109,7 @@ async fn create_tcp_socket_direct(ipv6: bool) -> io::Result<FixedFd> {
         // affects the socket's I/O behavior.
         let sqe = io_uring::opcode::Socket::new(
             domain,
-            libc::SOCK_STREAM | libc::SOCK_NONBLOCK,
+            sock_type | libc::SOCK_NONBLOCK,
             0,
         )
         .file_index(Some(dest))
@@ -130,7 +132,11 @@ async fn create_tcp_socket_direct(ipv6: bool) -> io::Result<FixedFd> {
 }
 
 /// Set a socket option via io_uring `SOCKET_URING_OP_SETSOCKOPT`.
-async fn submit_setsockopt(
+///
+/// # Safety
+/// The caller must ensure `optval` points to valid data of at least
+/// `optlen` bytes that remains valid until the operation completes.
+pub async fn setsockopt(
     fd: FixedFd,
     level: u32,
     optname: u32,
@@ -139,7 +145,7 @@ async fn submit_setsockopt(
 ) -> io::Result<()> {
     let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("submit_setsockopt: reactor not initialized");
+        let reactor = guard.as_mut().expect("setsockopt: reactor not initialized");
 
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -163,7 +169,7 @@ async fn submit_setsockopt(
 }
 
 /// Bind a socket via io_uring IORING_OP_BIND.
-async fn submit_bind(fd: FixedFd, sockaddr: *const libc::sockaddr, addrlen: libc::socklen_t) -> io::Result<()> {
+pub(crate) async fn submit_bind(fd: FixedFd, sockaddr: *const libc::sockaddr, addrlen: libc::socklen_t) -> io::Result<()> {
     let slot_id = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("submit_bind: reactor not initialized");
@@ -216,7 +222,7 @@ async fn submit_listen(fd: FixedFd, backlog: u32) -> io::Result<()> {
 /// Submits `IORING_OP_CLOSE` with `user_data=0` so the CQE is silently
 /// discarded. Also releases the slot from local tracking.
 /// Used for error-path cleanup.
-fn close_fixed_fd_background(fd: FixedFd) {
+pub(crate) fn close_fixed_fd_background(fd: FixedFd) {
     CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
         let reactor = guard.as_mut().expect("close_fixed_fd_background: reactor not initialized");

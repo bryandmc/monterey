@@ -106,3 +106,18 @@ pub fn sleep(duration: Duration) -> SleepFuture {
         state: SleepState::NotStarted,
     }
 }
+
+/// Suspend the current task until an absolute deadline.
+///
+/// Like [`sleep`], but takes an `Instant` instead of a `Duration`.
+/// Useful for databases that compute a deadline once and pass it around
+/// (e.g., transaction timeout, lease expiry).
+///
+/// If `deadline` is in the past, the future completes immediately on
+/// first poll (the kernel fires `-ETIME` instantly).
+pub fn sleep_until(deadline: Instant) -> SleepFuture {
+    SleepFuture {
+        deadline,
+        state: SleepState::NotStarted,
+    }
+}

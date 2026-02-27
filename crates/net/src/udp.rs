@@ -8,6 +8,7 @@ use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 use crate::accept::parse_sockaddr;
 use crate::msg_pool::{MSG_POOL, write_sockaddr};
+use crate::tcp::{create_socket_direct, submit_bind, close_fixed_fd_background};
 
 /// Create a UDP socket bound to the given address.
 ///
@@ -15,74 +16,14 @@ use crate::msg_pool::{MSG_POOL, write_sockaddr};
 /// `register_files()` syscall is needed.
 pub async fn udp_bind(addr: SocketAddr) -> io::Result<FixedFd> {
     let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
-
-    // Create socket via io_uring with direct fd installation.
-    let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("udp_bind: reactor not initialized");
-
-        let (fixed, dest) = reactor.alloc_fixed_slot()?;
-        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
-
-        // SOCK_CLOEXEC is omitted: direct fds bypass the process fd table,
-        // so close-on-exec is not applicable. SOCK_NONBLOCK is kept as it
-        // affects the socket's I/O behavior.
-        let sqe = io_uring::opcode::Socket::new(
-            domain,
-            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK,
-            0,
-        )
-        .file_index(Some(dest))
-        .build()
-        .user_data(ud);
-
-        reactor.push_sqe(sqe);
-        Ok((fixed, slot_id))
-    })?;
-
-    let (result, _) = YieldOnCompletion::new(slot_id).await;
-    if let Err(e) = check_io_result(result) {
-        // Socket creation failed — release the pre-allocated slot.
-        CURRENT_REACTOR.with(|r| {
-            r.borrow_mut().as_mut().unwrap().deregister_fixed_fd(fixed);
-        });
-        return Err(e);
-    }
+    let fixed = create_socket_direct(domain, libc::SOCK_DGRAM).await?;
 
     // Bind via io_uring IORING_OP_BIND using the direct fd.
     // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
-    let bind_slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("udp_bind: reactor not initialized");
-
-        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
-
-        let sqe = io_uring::opcode::Bind::new(
-            io_uring::types::Fixed(fixed.index()),
-            &storage as *const _ as *const libc::sockaddr,
-            addrlen,
-        )
-        .build()
-        .user_data(ud);
-
-        reactor.push_sqe(sqe);
-        slot_id
-    });
-
-    let (bind_result, _) = YieldOnCompletion::new(bind_slot_id).await;
-    if let Err(e) = check_io_result(bind_result) {
-        // Bind failed — close the direct fd and release the slot.
-        CURRENT_REACTOR.with(|r| {
-            let mut guard = r.borrow_mut();
-            let reactor = guard.as_mut().unwrap();
-            let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fixed.index()))
-                .build()
-                .user_data(0);
-            reactor.push_sqe(sqe);
-            reactor.deregister_fixed_fd(fixed);
-        });
+    if let Err(e) = submit_bind(fixed, &storage as *const _ as *const libc::sockaddr, addrlen).await {
+        close_fixed_fd_background(fixed);
         return Err(e);
     }
 
@@ -158,19 +99,16 @@ pub async fn send_to(
     Ok(check_io_result(result)? as usize)
 }
 
-/// Receive a datagram via `IORING_OP_RECVMSG`, returning the data and sender.
+/// Receive a datagram into a caller-provided buffer via `IORING_OP_RECVMSG`.
+///
+/// Returns the number of bytes received and the sender's address.
+/// The caller provides the receive buffer, avoiding per-call heap allocation.
 pub async fn recv_from(
     fd: FixedFd,
-    _buf_group: u16,
-) -> io::Result<(Vec<u8>, SocketAddr)> {
-    // Maximum UDP payload (65507 bytes) rounded up to 64 KiB.
-    const MAX_UDP: usize = 65536;
-
-    // Receive buffer still heap-allocated (Phase 5 will use FixedBufferPool).
-    let mut recv_buf: Vec<u8> = vec![0u8; MAX_UDP];
-
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr)> {
     // Allocate msghdr + iovec + sockaddr_storage from the pool (zero extra allocs).
-    let (msg_idx, msg_ptr) = MSG_POOL.with(|p| p.borrow_mut().alloc_recv(&mut recv_buf));
+    let (msg_idx, msg_ptr) = MSG_POOL.with(|p| p.borrow_mut().alloc_recv(buf));
 
     let (slot_id, user_data) = CURRENT_REACTOR.with(|r| {
         let mut guard = r.borrow_mut();
@@ -207,8 +145,7 @@ pub async fn recv_from(
     guard.disarm();
     MSG_POOL.with(|p| p.borrow_mut().release(msg_idx));
 
-    recv_buf.truncate(bytes_received);
-    Ok((recv_buf, peer_sockaddr))
+    Ok((bytes_received, peer_sockaddr))
 }
 
 // ── Cancellation guard ──────────────────────────────────────────────────────

@@ -73,13 +73,16 @@ impl<T> RwLock<T> {
             waker.wake();
             // If the first waiter is a reader, wake all consecutive readers too.
             if kind == WaiterKind::Reader {
-                let mut waiters = self.waiters.borrow_mut();
-                while let Some((WaiterKind::Reader, w)) = waiters.front() {
-                    let w = w.clone();
-                    waiters.pop_front();
-                    drop(waiters);
-                    w.wake();
-                    waiters = self.waiters.borrow_mut();
+                loop {
+                    let mut waiters = self.waiters.borrow_mut();
+                    match waiters.front() {
+                        Some((WaiterKind::Reader, _)) => {
+                            let (_, w) = waiters.pop_front().unwrap();
+                            drop(waiters);
+                            w.wake();
+                        }
+                        _ => break,
+                    }
                 }
             }
         }

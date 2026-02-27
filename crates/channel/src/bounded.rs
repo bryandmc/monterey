@@ -87,6 +87,18 @@ impl<T: 'static> Sender<T> {
     }
 }
 
+impl<T> Sender<T> {
+    /// Returns the number of messages currently in the channel.
+    pub fn len(&self) -> usize {
+        self.inner.borrow().queue.len()
+    }
+
+    /// Returns true if the channel has no pending messages.
+    pub fn is_empty(&self) -> bool {
+        self.inner.borrow().queue.is_empty()
+    }
+}
+
 struct SendFuture<T> {
     inner: Rc<RefCell<Inner<T>>>,
     value: Option<T>,
@@ -151,6 +163,18 @@ impl<T: 'static> Receiver<T> {
         } else {
             Err(TryRecvError::Empty)
         }
+    }
+}
+
+impl<T> Receiver<T> {
+    /// Returns the number of messages currently in the channel.
+    pub fn len(&self) -> usize {
+        self.inner.borrow().queue.len()
+    }
+
+    /// Returns true if the channel has no pending messages.
+    pub fn is_empty(&self) -> bool {
+        self.inner.borrow().queue.is_empty()
     }
 }
 

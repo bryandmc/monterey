@@ -29,7 +29,7 @@
 //! ```
 
 use std::io;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
 pub use monterey_buffers::current_buf_pool;
@@ -80,7 +80,7 @@ pub use monterey_nvme::{
 
 // Network I/O.
 pub use monterey_net::{
-    tcp_listen, tcp_connect,
+    tcp_listen, tcp_connect, setsockopt,
     udp_bind, udp_connect, send_to, recv_from,
     accept, accept_once, AcceptStream, LazySocketAddr,
     recv, recv_once, RecvStream,
@@ -102,20 +102,24 @@ pub use monterey_sync::{
     RwLock, ReadGuard, WriteGuard,
     Semaphore, SemaphorePermit,
     Notify,
+    Barrier, BarrierWaitResult,
     FutexMutex, FutexMutexGuard,
     FutexCondvar,
 };
 
 // Filesystem.
 pub use monterey_fs::{
-    open, read, read_direct, readv, readv_direct, write, write_direct, write_provided,
-    writev, writev_direct, fsync, fdatasync, OpenFlags,
-    rename, mkdir, unlink, rmdir, statx, StatxMask,
+    open, read, read_buf, read_into, read_direct, readv, readv_direct,
+    write, write_buf, write_direct, write_provided,
+    writev, writev_direct, fsync, fdatasync,
+    fallocate, ftruncate, fadvise, sync_file_range,
+    OpenFlags,
+    rename, rename_noreplace, mkdir, unlink, rmdir, statx, dirsync, StatxMask,
     pipe, splice, tee, SpliceFlags,
 };
 
 // Timers.
-pub use monterey_timer::{sleep, SleepFuture, timeout, Elapsed};
+pub use monterey_timer::{sleep, sleep_until, SleepFuture, timeout, Elapsed};
 
 // ── Message types (cross-core) ────────────────────────────────────────────────
 
@@ -307,7 +311,7 @@ impl Runtime {
     pub fn start(config: RuntimeConfig) -> io::Result<(RuntimeHandle, RuntimeJoinHandle)> {
         let core_count = config.core_count;
         let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(core_count));
-        let barrier = Arc::new(Barrier::new(core_count));
+        let barrier = Arc::new(StdBarrier::new(core_count));
 
         let mut threads = Vec::with_capacity(core_count);
 

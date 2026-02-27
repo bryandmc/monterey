@@ -74,6 +74,18 @@ impl<T> UnboundedSender<T> {
     }
 }
 
+impl<T> UnboundedSender<T> {
+    /// Returns the number of messages currently in the channel.
+    pub fn len(&self) -> usize {
+        self.inner.borrow().queue.len()
+    }
+
+    /// Returns true if the channel has no pending messages.
+    pub fn is_empty(&self) -> bool {
+        self.inner.borrow().queue.is_empty()
+    }
+}
+
 // ── UnboundedReceiver ─────────────────────────────────────────────────────────
 
 pub struct UnboundedReceiver<T> {
@@ -88,8 +100,27 @@ impl<T: 'static> UnboundedReceiver<T> {
     }
 
     /// Try to receive without suspending.
-    pub fn try_recv(&mut self) -> Option<T> {
-        self.inner.borrow_mut().queue.pop_front()
+    pub fn try_recv(&mut self) -> Result<T, crate::bounded::TryRecvError> {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(val) = inner.queue.pop_front() {
+            Ok(val)
+        } else if inner.closed {
+            Err(crate::bounded::TryRecvError::Closed)
+        } else {
+            Err(crate::bounded::TryRecvError::Empty)
+        }
+    }
+}
+
+impl<T> UnboundedReceiver<T> {
+    /// Returns the number of messages currently in the channel.
+    pub fn len(&self) -> usize {
+        self.inner.borrow().queue.len()
+    }
+
+    /// Returns true if the channel has no pending messages.
+    pub fn is_empty(&self) -> bool {
+        self.inner.borrow().queue.is_empty()
     }
 }
 
@@ -134,13 +165,13 @@ mod tests {
     fn unbounded_send_recv() {
         let (tx, mut rx) = unbounded::<i32>();
         tx.send(42).unwrap();
-        assert_eq!(rx.try_recv(), Some(42));
+        assert_eq!(rx.try_recv().unwrap(), 42);
     }
 
     #[test]
     fn unbounded_try_recv_empty() {
         let (_tx, mut rx) = unbounded::<i32>();
-        assert_eq!(rx.try_recv(), None);
+        assert_eq!(rx.try_recv(), Err(crate::bounded::TryRecvError::Empty));
     }
 
     #[test]
@@ -164,7 +195,7 @@ mod tests {
         let (tx, mut rx) = unbounded::<i32>();
         tx.send(1).unwrap();
         drop(tx);
-        assert_eq!(rx.try_recv(), Some(1));
+        assert_eq!(rx.try_recv().unwrap(), 1);
         // Channel drained and closed — recv returns None.
         let mut fut = rx.recv();
         assert_eq!(poll_once(&mut fut), Poll::Ready(None));
@@ -177,9 +208,9 @@ mod tests {
             tx.send(i).unwrap();
         }
         for i in 0..1000 {
-            assert_eq!(rx.try_recv(), Some(i));
+            assert_eq!(rx.try_recv().unwrap(), i);
         }
-        assert_eq!(rx.try_recv(), None);
+        assert_eq!(rx.try_recv(), Err(crate::bounded::TryRecvError::Empty));
     }
 
     #[test]
@@ -189,10 +220,10 @@ mod tests {
         tx.send(1).unwrap();
         tx2.send(2).unwrap();
         drop(tx);
-        assert_eq!(rx.try_recv(), Some(1));
-        assert_eq!(rx.try_recv(), Some(2));
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        assert_eq!(rx.try_recv().unwrap(), 2);
         // Channel still open.
-        assert_eq!(rx.try_recv(), None);
+        assert_eq!(rx.try_recv(), Err(crate::bounded::TryRecvError::Empty));
         drop(tx2);
         // Now closed.
         let mut fut = rx.recv();
