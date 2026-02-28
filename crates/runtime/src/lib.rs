@@ -80,7 +80,7 @@ pub use monterey_nvme::{
 
 // Network I/O.
 pub use monterey_net::{
-    tcp_listen, tcp_connect, setsockopt,
+    tcp_listen, tcp_listen_reuseport, tcp_connect, setsockopt,
     udp_bind, udp_connect, send_to, recv_from,
     accept, accept_once, AcceptStream, LazySocketAddr,
     recv, recv_once, RecvStream,

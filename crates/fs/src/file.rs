@@ -356,6 +356,85 @@ pub async fn read_into(
     Ok(check_io_result(result)? as usize)
 }
 
+/// Write `len` bytes from a pre-registered buffer using WRITE_FIXED.
+///
+/// Unlike [`write_buf`] which writes the full buffer capacity, this writes
+/// only the first `len` bytes. Useful when the registered buffer (e.g. 128 KiB)
+/// is larger than the data being written (e.g. a 4 KiB page).
+///
+/// # Panics
+/// Panics if `len > buf.capacity()`.
+pub async fn write_buf_n(
+    fd: FixedFd,
+    offset: u64,
+    buf: &OwnedBuf,
+    len: u32,
+) -> io::Result<usize> {
+    assert!(len as usize <= buf.capacity(), "write_buf_n: len exceeds buffer capacity");
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::write_buf_n: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::WriteFixed::new(
+            io_uring::types::Fixed(fd.index()),
+            buf.as_ptr() as *const u8,
+            len,
+            buf.index(),
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
+/// Read up to `len` bytes from a file into a pre-registered buffer using READ_FIXED.
+///
+/// Unlike [`read_buf`] which reads up to full capacity and consumes the `OwnedBuf`,
+/// this reads a specific byte count and returns the bytes read while the caller
+/// retains mutable ownership. Useful for read-modify-write patterns where the
+/// buffer is larger than the data being read (e.g. 128 KiB buffer, 4 KiB page).
+///
+/// # Panics
+/// Panics if `len > buf.capacity()`.
+pub async fn read_buf_n(
+    fd: FixedFd,
+    offset: u64,
+    buf: &mut OwnedBuf,
+    len: u32,
+) -> io::Result<usize> {
+    assert!(len as usize <= buf.capacity(), "read_buf_n: len exceeds buffer capacity");
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::read_buf_n: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::ReadFixed::new(
+            io_uring::types::Fixed(fd.index()),
+            buf.as_ptr(),
+            len,
+            buf.index(),
+        )
+        .offset(offset)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
 /// Buffered write from a pre-registered buffer (main ring).
 ///
 /// Writes `buf.capacity()` bytes from the registered `OwnedBuf` to the
@@ -599,6 +678,34 @@ pub async fn fdatasync(fd: FixedFd) -> io::Result<()> {
     let slot_id = submit_fsync(fd, true)?;
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
+    Ok(())
+}
+
+/// Close a fixed fd and deregister it from the reactor.
+pub async fn close(fd: FixedFd) -> io::Result<()> {
+    let slot_id = CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("fs::close: reactor not initialized");
+
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fd.index()))
+            .build()
+            .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    check_io_result(result)?;
+
+    CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().unwrap();
+        reactor.deregister_fixed_fd(fd);
+    });
+
     Ok(())
 }
 

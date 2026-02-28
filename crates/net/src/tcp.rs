@@ -8,6 +8,58 @@ use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 use crate::msg_pool::write_sockaddr;
 
+/// Create a TCP listener bound to the given address with `SO_REUSEPORT`.
+///
+/// Like [`tcp_listen`], but additionally sets `SO_REUSEPORT` so multiple
+/// cores can bind to the same address. The kernel distributes incoming
+/// connections among listeners by 4-tuple hash.
+pub async fn tcp_listen_reuseport(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
+    let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+    let fixed = create_socket_direct(domain, libc::SOCK_STREAM).await?;
+
+    let one: libc::c_int = 1;
+    // SO_REUSEADDR
+    if let Err(e) = setsockopt(
+        fixed,
+        libc::SOL_SOCKET as u32,
+        libc::SO_REUSEADDR as u32,
+        &one as *const _ as *const libc::c_void,
+        std::mem::size_of_val(&one) as u32,
+    )
+    .await
+    {
+        close_fixed_fd_background(fixed);
+        return Err(e);
+    }
+    // SO_REUSEPORT
+    if let Err(e) = setsockopt(
+        fixed,
+        libc::SOL_SOCKET as u32,
+        libc::SO_REUSEPORT as u32,
+        &one as *const _ as *const libc::c_void,
+        std::mem::size_of_val(&one) as u32,
+    )
+    .await
+    {
+        close_fixed_fd_background(fixed);
+        return Err(e);
+    }
+
+    // Bind + listen (shared with tcp_listen).
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let addrlen = write_sockaddr(&mut storage, addr);
+    if let Err(e) = submit_bind(fixed, &storage as *const _ as *const libc::sockaddr, addrlen).await {
+        close_fixed_fd_background(fixed);
+        return Err(e);
+    }
+    if let Err(e) = submit_listen(fixed, backlog).await {
+        close_fixed_fd_background(fixed);
+        return Err(e);
+    }
+
+    Ok(fixed)
+}
+
 /// Create a TCP listener bound to the given address.
 ///
 /// Internally performs: `socket()` → `setsockopt()` → `bind()` → `listen()`,

@@ -13,7 +13,7 @@ pub mod send;
 pub mod shutdown;
 pub mod zcrx;
 
-pub use tcp::{tcp_listen, tcp_connect, setsockopt};
+pub use tcp::{tcp_listen, tcp_listen_reuseport, tcp_connect, setsockopt};
 pub use udp::{udp_bind, udp_connect, send_to, recv_from};
 pub use accept::{accept, accept_once, AcceptStream, LazySocketAddr};
 pub use recv::{recv, recv_once, RecvStream};
