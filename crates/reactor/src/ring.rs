@@ -372,14 +372,7 @@ impl Reactor {
     /// The `user_data` encodes the slot index and generation for dispatch.
     pub fn alloc_completion(&self, op: OpType) -> (u64, SlotId) {
         let slot_id = self.slab.alloc();
-        let ud = encode_user_data(op, 0, slot_id);
-        (ud, slot_id)
-    }
-
-    /// Allocate a slab slot with a buffer index and return `(user_data, SlotId)`.
-    pub fn alloc_completion_buf(&self, op: OpType, buf_idx: u16) -> (u64, SlotId) {
-        let slot_id = self.slab.alloc();
-        let ud = encode_user_data(op, buf_idx, slot_id);
+        let ud = encode_user_data(op, slot_id);
         (ud, slot_id)
     }
 
@@ -393,7 +386,7 @@ impl Reactor {
     /// Multi-shot slots queue CQEs internally and are polled via `slab().poll_multi()`.
     pub fn alloc_multi_completion(&self, op: OpType) -> (u64, SlotId) {
         let slot_id = self.slab.alloc_multi();
-        let ud = encode_user_data(op, 0, slot_id);
+        let ud = encode_user_data(op, slot_id);
         (ud, slot_id)
     }
 
@@ -718,7 +711,7 @@ impl Reactor {
             return;
         }
 
-        let (op, _buf_idx, slot_id) = decode_user_data(raw.user_data);
+        let (op, slot_id) = decode_user_data(raw.user_data);
 
         match op {
             OpType::MsgRing => {
@@ -768,7 +761,7 @@ impl Reactor {
 
     /// Submit `IORING_OP_ASYNC_CANCEL` targeting `user_data`.
     pub fn cancel_op(&mut self, user_data: u64) {
-        let (_, _, slot_id) = decode_user_data(user_data);
+        let (_, slot_id) = decode_user_data(user_data);
         // Release the slab entry so dispatch_cqe() discards the
         // eventual -ECANCELED CQE (generation mismatch).
         // Works for both single-shot and multi-shot slots.
@@ -855,7 +848,7 @@ impl Reactor {
         // completions from I/O completions on the target core.
         const CQE_FLAG_MSG_RING: u32 = 1 << 24;
         let sqe = crate::sqe::msg_ring(target_ring_fd, msg_type as i32, payload, CQE_FLAG_MSG_RING)
-            .user_data(encode_user_data(OpType::MsgRing, 0, SlotId { index: 0, generation: 0 }));
+            .user_data(encode_user_data(OpType::MsgRing, SlotId { index: 0, generation: 0 }));
         self.push_sqe(sqe);
     }
 

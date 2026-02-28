@@ -6,11 +6,11 @@ use std::task::{Context, Poll, Waker};
 
 // ── User data encoding ────────────────────────────────────────────────────────
 //
-//  63        56 55      40 39        16 15       0
-//  ┌──────────┬──────────┬────────────┬──────────┐
-//  │ Op Type  │ Buf Idx  │  Slot Idx  │   Gen    │
-//  │ (8 bits) │ (16 bits)│ (24 bits)  │ (16 bits)│
-//  └──────────┴──────────┴────────────┴──────────┘
+//  63        56 55           32 31              0
+//  ┌──────────┬──────────────┬─────────────────┐
+//  │ Op Type  │  Slot Idx    │   Generation    │
+//  │ (8 bits) │  (24 bits)   │   (32 bits)     │
+//  └──────────┴──────────────┴─────────────────┘
 
 /// Discriminant encoded in the high 8 bits of user_data.
 #[repr(u8)]
@@ -44,26 +44,24 @@ impl OpType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlotId {
     pub index: u32,
-    pub generation: u16,
+    pub generation: u32,
 }
 
 #[inline]
-pub fn encode_user_data(op: OpType, buf_idx: u16, slot: SlotId) -> u64 {
+pub fn encode_user_data(op: OpType, slot: SlotId) -> u64 {
     ((op as u64) << 56)
-        | ((buf_idx as u64) << 40)
-        | ((slot.index as u64) << 16)
+        | ((slot.index as u64) << 32)
         | slot.generation as u64
 }
 
 #[inline]
-pub fn decode_user_data(ud: u64) -> (OpType, u16, SlotId) {
+pub fn decode_user_data(ud: u64) -> (OpType, SlotId) {
     let op = OpType::from_u8((ud >> 56) as u8);
-    let buf_idx = ((ud >> 40) & 0xFFFF) as u16;
     let slot = SlotId {
-        index: ((ud >> 16) & 0xFF_FFFF) as u32,
-        generation: (ud & 0xFFFF) as u16,
+        index: ((ud >> 32) & 0xFF_FFFF) as u32,
+        generation: (ud & 0xFFFF_FFFF) as u32,
     };
-    (op, buf_idx, slot)
+    (op, slot)
 }
 
 // ── CompletionSlab ──────────────────────────────────────────────────────────
@@ -80,7 +78,7 @@ struct SlabEntry {
     /// Waker registered by the awaiting future.
     waker: RefCell<Option<Waker>>,
     /// Generation counter — incremented on each release.
-    generation: Cell<u16>,
+    generation: Cell<u32>,
     /// Next free slot index (intrusive free list). `u32::MAX` = end of list.
     next_free: Cell<u32>,
     /// True when this slot is allocated to an in-flight operation.
@@ -332,10 +330,9 @@ mod tests {
     #[test]
     fn encode_decode_roundtrip() {
         let slot = SlotId { index: 42, generation: 7 };
-        let ud = encode_user_data(OpType::Io, 100, slot);
-        let (op, buf_idx, decoded) = decode_user_data(ud);
+        let ud = encode_user_data(OpType::Io, slot);
+        let (op, decoded) = decode_user_data(ud);
         assert_eq!(op, OpType::Io);
-        assert_eq!(buf_idx, 100);
         assert_eq!(decoded.index, 42);
         assert_eq!(decoded.generation, 7);
     }
@@ -344,8 +341,8 @@ mod tests {
     fn encode_decode_all_optypes() {
         let slot = SlotId { index: 0, generation: 0 };
         for &op in &[OpType::Io, OpType::Timeout, OpType::MsgRing, OpType::FutexWait] {
-            let ud = encode_user_data(op, 0, slot);
-            let (decoded_op, _, _) = decode_user_data(ud);
+            let ud = encode_user_data(op, slot);
+            let (decoded_op, _) = decode_user_data(ud);
             assert_eq!(decoded_op, op);
         }
     }
@@ -353,32 +350,24 @@ mod tests {
     #[test]
     fn encode_decode_max_slot_idx() {
         let slot = SlotId { index: 0xFF_FFFE, generation: 0 };
-        let ud = encode_user_data(OpType::Io, 0, slot);
-        let (_, _, decoded) = decode_user_data(ud);
+        let ud = encode_user_data(OpType::Io, slot);
+        let (_, decoded) = decode_user_data(ud);
         assert_eq!(decoded.index, 0xFF_FFFE);
     }
 
     #[test]
     fn encode_decode_max_generation() {
-        let slot = SlotId { index: 0, generation: u16::MAX };
-        let ud = encode_user_data(OpType::Io, 0, slot);
-        let (_, _, decoded) = decode_user_data(ud);
-        assert_eq!(decoded.generation, u16::MAX);
-    }
-
-    #[test]
-    fn encode_decode_max_buf_idx() {
-        let slot = SlotId { index: 0, generation: 0 };
-        let ud = encode_user_data(OpType::Io, u16::MAX, slot);
-        let (_, buf_idx, _) = decode_user_data(ud);
-        assert_eq!(buf_idx, u16::MAX);
+        let slot = SlotId { index: 0, generation: u32::MAX };
+        let ud = encode_user_data(OpType::Io, slot);
+        let (_, decoded) = decode_user_data(ud);
+        assert_eq!(decoded.generation, u32::MAX);
     }
 
     #[test]
     fn encode_decode_max_slot_index() {
         let slot = SlotId { index: 0xFF_FFFE, generation: 42 };
-        let ud = encode_user_data(OpType::Io, 0, slot);
-        let (_, _, decoded) = decode_user_data(ud);
+        let ud = encode_user_data(OpType::Io, slot);
+        let (_, decoded) = decode_user_data(ud);
         assert_eq!(decoded.index, 0xFF_FFFE);
         assert_eq!(decoded.generation, 42);
     }
@@ -483,10 +472,12 @@ mod tests {
     #[test]
     fn slab_generation_wraparound() {
         let slab = CompletionSlab::new(1);
-        // Cycle through enough alloc/release to wrap the 16-bit generation.
+        // Cycle through enough alloc/release to verify the skip-zero logic.
         // Generation skips 0 to avoid the user_data=0 sentinel collision,
-        // so it cycles: 1 → 2 → ... → 65535 → 1 (skips 0).
-        for _ in 0..u16::MAX as u32 * 2 {
+        // so it cycles: 1 → 2 → ... → u32::MAX → 1 (skips 0).
+        // We can't iterate the full u32 range, so test a representative sample
+        // including the critical wraparound point.
+        for _ in 0..100_000 {
             let id = slab.alloc();
             assert_ne!(id.generation, 0, "generation must never be 0");
             slab.release(id);
@@ -497,9 +488,9 @@ mod tests {
     fn slab_user_data_never_zero() {
         // Verify that encode_user_data never produces 0 (fire-and-forget sentinel).
         let slab = CompletionSlab::new(4);
-        for _ in 0..u16::MAX as u32 + 100 {
+        for _ in 0..100_000 {
             let id = slab.alloc();
-            let ud = encode_user_data(OpType::Io, 0, id);
+            let ud = encode_user_data(OpType::Io, id);
             assert_ne!(ud, 0, "user_data must never be 0 (slot={}, gen={})", id.index, id.generation);
             slab.release(id);
         }

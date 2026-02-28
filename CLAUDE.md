@@ -73,8 +73,8 @@ check_io_result(result)?;
 Every SQE's 64-bit `user_data` encodes operation metadata:
 ```
 Bits 63-56: OpType (Io, Timeout, MsgRing, FutexWait)
-Bits 55-40: BufIdx (registered buffer index)
-Bits 39-0:  TaskId/Token
+Bits 55-32: SlotIdx (24-bit slab index)
+Bits 31-0:  Generation (32-bit ABA guard)
 ```
 
 ### Key Invariants
