@@ -1,0 +1,104 @@
+//! High-level linked I/O chain builder.
+//!
+//! `IoChain` wraps `LinkedChain` to provide a clean API for chaining
+//! ordered file I/O operations (write → fsync → write) without exposing
+//! io_uring SQEs or reactor internals.
+
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use monterey_reactor::{
+    ChainFuture, ChainError, FixedFd, LinkedChain, submit_linked_chain,
+};
+use monterey_buffers::OwnedBuf;
+
+/// Builder for linked I/O chains.
+///
+/// Operations are submitted atomically and executed in order by the kernel
+/// via `IOSQE_IO_LINK`. If any operation fails, subsequent ones are cancelled.
+///
+/// # Example
+///
+/// ```ignore
+/// IoChain::new()
+///     .write_fixed(wal_fd, offset, &wal_buf, wal_len)
+///     .fdatasync(wal_fd)
+///     .write_fixed(data_fd, 0, &hdr_buf, HEADER_SIZE as u32)
+///     .submit()
+///     .await?;
+/// ```
+pub struct IoChain {
+    inner: LinkedChain,
+}
+
+impl IoChain {
+    pub fn new() -> Self {
+        Self {
+            inner: LinkedChain::new(),
+        }
+    }
+
+    /// Append a WRITE_FIXED operation to the chain.
+    ///
+    /// Writes `len` bytes from the registered buffer to `fd` at `offset`.
+    pub fn write_fixed(self, fd: FixedFd, offset: u64, buf: &OwnedBuf, len: u32) -> Self {
+        let sqe = io_uring::opcode::WriteFixed::new(
+            io_uring::types::Fixed(fd.index()),
+            buf.as_ptr() as *const u8,
+            len,
+            buf.index(),
+        )
+        .offset(offset)
+        .build();
+
+        Self {
+            inner: self.inner.push(sqe),
+        }
+    }
+
+    /// Append an FDATASYNC operation to the chain.
+    pub fn fdatasync(self, fd: FixedFd) -> Self {
+        let sqe = io_uring::opcode::Fsync::new(io_uring::types::Fixed(fd.index()))
+            .flags(io_uring::types::FsyncFlags::DATASYNC)
+            .build();
+
+        Self {
+            inner: self.inner.push(sqe),
+        }
+    }
+
+    /// Submit the chain and return a future that resolves when all operations complete.
+    pub fn submit(self) -> IoChainFuture {
+        IoChainFuture {
+            inner: submit_linked_chain(self.inner),
+        }
+    }
+}
+
+impl Default for IoChain {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Future returned by [`IoChain::submit()`].
+///
+/// Resolves to `Ok(())` if all operations succeeded, or the first error.
+pub struct IoChainFuture {
+    inner: ChainFuture,
+}
+
+impl Future for IoChainFuture {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll(cx) {
+            Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+            Poll::Ready(Err(ChainError { error, .. })) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}

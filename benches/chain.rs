@@ -16,7 +16,7 @@ use std::sync::Arc;
 use monterey::{
     Runtime, RuntimeConfig,
     LinkedChain,
-    CURRENT_REACTOR,
+    submit_linked_chain,
     spawn,
 };
 
@@ -55,18 +55,14 @@ async fn bench_nop_chain(chain_len: usize) -> BenchResult {
     // Warmup.
     for _ in 0..1000 {
         let chain = build_nop_chain(chain_len);
-        let _future = CURRENT_REACTOR.with(|r| {
-            chain.submit(r.borrow_mut().as_mut().unwrap())
-        });
+        let _future = submit_linked_chain(chain);
     }
 
     let mut rec = LatencyRecorder::with_capacity(ITERS as usize);
     for _ in 0..ITERS {
         let t0 = Instant::now();
         let chain = build_nop_chain(chain_len);
-        let future = CURRENT_REACTOR.with(|r| {
-            chain.submit(r.borrow_mut().as_mut().unwrap())
-        });
+        let future = submit_linked_chain(chain);
         let _ = future.await;
         rec.record(t0.elapsed().as_nanos() as u64);
     }

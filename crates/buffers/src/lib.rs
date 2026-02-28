@@ -84,7 +84,7 @@ pub struct BufferConfig {
 impl Default for BufferConfig {
     fn default() -> Self {
         Self {
-            fixed_count: 64,
+            fixed_count: 256,
             fixed_buf_size: 128 * 1024,
             alignment: 4096,
             ring_count: 256,

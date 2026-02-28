@@ -32,6 +32,8 @@ use std::io;
 use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
+use monterey_reactor::CURRENT_REACTOR;
+
 pub use monterey_buffers::current_buf_pool;
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
@@ -51,9 +53,9 @@ pub use monterey_buffers::{
 pub use monterey_reactor::{
     FixedFd,
     RingConfig, SqPollConfig, IoPollConfig,
-    LinkedChain, ChainFuture, ChainError,
+    LinkedChain, ChainFuture, ChainError, submit_linked_chain,
     submit_sqe,
-    CURRENT_REACTOR, RING_FD_TABLE,
+    RING_FD_TABLE,
 };
 
 // Executor and task system.
@@ -113,7 +115,7 @@ pub use monterey_fs::{
     write, write_buf, write_direct, write_provided,
     writev, writev_direct, fsync, fdatasync,
     fallocate, ftruncate, fadvise, sync_file_range,
-    OpenFlags,
+    OpenFlags, IoChain,
     rename, rename_noreplace, mkdir, unlink, rmdir, statx, dirsync, StatxMask,
     pipe, splice, tee, SpliceFlags,
 };

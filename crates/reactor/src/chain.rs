@@ -165,3 +165,15 @@ impl std::fmt::Display for ChainError {
 }
 
 impl std::error::Error for ChainError {}
+
+/// Submit a linked chain via the current core's reactor.
+///
+/// Wraps the CURRENT_REACTOR thread-local access so callers don't need
+/// to touch TLS directly. Used internally by `IoChain` and benchmarks.
+pub fn submit_linked_chain(chain: LinkedChain) -> ChainFuture {
+    CURRENT_REACTOR.with(|r| {
+        let mut guard = r.borrow_mut();
+        let reactor = guard.as_mut().expect("submit_linked_chain: not on monterey core");
+        chain.submit(reactor)
+    })
+}
