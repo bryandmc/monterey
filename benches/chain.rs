@@ -62,12 +62,11 @@ async fn bench_nop_chain(chain_len: usize) -> BenchResult {
 
     let mut rec = LatencyRecorder::with_capacity(ITERS as usize);
     for _ in 0..ITERS {
+        let t0 = Instant::now();
         let chain = build_nop_chain(chain_len);
         let future = CURRENT_REACTOR.with(|r| {
             chain.submit(r.borrow_mut().as_mut().unwrap())
         });
-        let t0 = Instant::now();
-        // Await the chain completion.
         let _ = future.await;
         rec.record(t0.elapsed().as_nanos() as u64);
     }
