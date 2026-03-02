@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use monterey_reactor::{CURRENT_REACTOR, RING_FD_TABLE};
+use monterey_reactor::{with_reactor, with_reactor_mut, RING_FD_TABLE};
 
 use crate::executor::SpawnPayload;
 use crate::waker::CURRENT_TASK_ID;
@@ -52,12 +52,7 @@ impl<T: Send + 'static> Future for RemoteJoinHandle<T> {
         // ring_fd: the local core's main ring fd (for MSG_RING targeting).
         // task_id: read from the CURRENT_TASK_ID thread-local set by the
         //          executor just before calling this poll().
-        let ring_fd = CURRENT_REACTOR.with(|r| {
-            r.borrow()
-                .as_ref()
-                .map(|reactor| reactor.ring_fd())
-                .unwrap_or(-1)
-        });
+        let ring_fd = with_reactor(|reactor| reactor.ring_fd());
 
         let task_id = CURRENT_TASK_ID.with(|id| id.get());
 
@@ -68,14 +63,14 @@ impl<T: Send + 'static> Future for RemoteJoinHandle<T> {
 
 // ── spawn_on ──────────────────────────────────────────────────────────────────
 
-/// Spawn a future on a specific core and return a handle to its result.
+/// Spawn a future on a specific core at the given priority.
 ///
 /// Sends an `IORING_OP_MSG_RING` SQE that posts a `SpawnRemote` CQE on the
-/// target core's ring. The target core spawns the task when it processes the
-/// message.
+/// target core's ring. The target core spawns the task at the specified priority
+/// when it processes the message.
 ///
 /// Requires `Send` because the future and its result cross a thread boundary.
-pub fn spawn_on<F, T>(core_id: usize, future: F) -> RemoteJoinHandle<T>
+pub fn spawn_on_with_priority<F, T>(core_id: usize, future: F, priority: usize) -> RemoteJoinHandle<T>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
@@ -102,16 +97,14 @@ where
                 // Send a RemoteWake MSG_RING to the spawning core so it wakes
                 // the RemoteJoinHandle's task on its next event-loop iteration.
                 if let Some((ring_fd, task_id)) = wake_info {
-                    CURRENT_REACTOR.with(|r| {
-                        let mut guard = r.borrow_mut();
-                        if let Some(reactor) = guard.as_mut() {
-                            // MsgType::RemoteWake = 1
-                            reactor.send_msg(ring_fd, 1, task_id as u64);
-                        }
+                    with_reactor_mut(|reactor| {
+                        // MsgType::RemoteWake = 1
+                        reactor.send_msg(ring_fd, 1, task_id as u64);
                     });
                 }
             }) as Pin<Box<dyn Future<Output = ()> + 'static>>
         }),
+        priority,
     }));
 
     RING_FD_TABLE.with(|table| {
@@ -121,16 +114,22 @@ where
             .expect("spawn_on called outside of a monterey runtime");
         let target_fd = table.get(core_id);
 
-        CURRENT_REACTOR.with(|reactor| {
-            let mut reactor_ref = reactor.borrow_mut();
-            let reactor = reactor_ref
-                .as_mut()
-                .expect("spawn_on: reactor not initialized");
-
+        with_reactor_mut(|reactor| {
             // MsgType::SpawnRemote = 2
             reactor.send_msg(target_fd, 2, payload as u64);
         });
     });
 
     RemoteJoinHandle { slot }
+}
+
+/// Spawn a future on a specific core at NORMAL priority.
+///
+/// Requires `Send` because the future and its result cross a thread boundary.
+pub fn spawn_on<F, T>(core_id: usize, future: F) -> RemoteJoinHandle<T>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    spawn_on_with_priority(core_id, future, crate::scheduler::PRIORITY_NORMAL)
 }

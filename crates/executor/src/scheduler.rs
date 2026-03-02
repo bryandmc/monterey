@@ -17,6 +17,14 @@ pub trait Scheduler {
     /// Enqueue a task that is now ready to be polled.
     fn enqueue(&mut self, id: TaskId);
 
+    /// Enqueue a task at a specific priority level.
+    ///
+    /// Default implementation ignores priority and delegates to `enqueue()`,
+    /// which is correct for schedulers that don't support priority (e.g., FIFO).
+    fn enqueue_at(&mut self, id: TaskId, _priority: usize) {
+        self.enqueue(id);
+    }
+
     /// Dequeue the next task to poll. Returns `None` when no tasks are ready.
     fn next(&mut self) -> Option<TaskId>;
 
@@ -81,18 +89,15 @@ pub struct PriorityScheduler {
     count: usize,
 }
 
-impl PriorityScheduler {
-    /// Enqueue a task at a specific priority level.
-    pub fn enqueue_at(&mut self, id: TaskId, priority: usize) {
-        let p = priority.min(PRIORITY_LEVELS - 1);
-        self.levels[p].push_back(id);
-        self.count += 1;
-    }
-}
-
 impl Scheduler for PriorityScheduler {
     fn enqueue(&mut self, id: TaskId) {
         self.enqueue_at(id, PRIORITY_NORMAL);
+    }
+
+    fn enqueue_at(&mut self, id: TaskId, priority: usize) {
+        let p = priority.min(PRIORITY_LEVELS - 1);
+        self.levels[p].push_back(id);
+        self.count += 1;
     }
 
     fn next(&mut self) -> Option<TaskId> {
@@ -194,5 +199,41 @@ mod tests {
         assert_eq!(sched.next(), Some(TaskId(1)));
         assert_eq!(sched.next(), Some(TaskId(2)));
         assert_eq!(sched.next(), Some(TaskId(3)));
+    }
+
+    #[test]
+    fn fifo_enqueue_at_ignores_priority() {
+        // FifoScheduler's default enqueue_at delegates to enqueue (FIFO order).
+        let mut sched = FifoScheduler::default();
+        sched.enqueue_at(TaskId(1), PRIORITY_IDLE);
+        sched.enqueue_at(TaskId(2), PRIORITY_HIGH);
+        sched.enqueue_at(TaskId(3), PRIORITY_NORMAL);
+        assert_eq!(sched.next(), Some(TaskId(1)));
+        assert_eq!(sched.next(), Some(TaskId(2)));
+        assert_eq!(sched.next(), Some(TaskId(3)));
+    }
+
+    #[test]
+    fn priority_idle_runs_after_all_others() {
+        let mut sched = PriorityScheduler::default();
+        sched.enqueue_at(TaskId(1), PRIORITY_IDLE);
+        sched.enqueue_at(TaskId(2), PRIORITY_LOW);
+        sched.enqueue_at(TaskId(3), PRIORITY_NORMAL);
+        sched.enqueue_at(TaskId(4), PRIORITY_HIGH);
+        assert_eq!(sched.next(), Some(TaskId(4))); // HIGH
+        assert_eq!(sched.next(), Some(TaskId(3))); // NORMAL
+        assert_eq!(sched.next(), Some(TaskId(2))); // LOW
+        assert_eq!(sched.next(), Some(TaskId(1))); // IDLE
+        assert!(sched.is_empty());
+    }
+
+    #[test]
+    fn priority_clamps_out_of_range() {
+        // Priority values beyond PRIORITY_LEVELS-1 should be clamped to IDLE.
+        let mut sched = PriorityScheduler::default();
+        sched.enqueue_at(TaskId(1), 999);
+        sched.enqueue_at(TaskId(2), PRIORITY_NORMAL);
+        assert_eq!(sched.next(), Some(TaskId(2))); // NORMAL before clamped-to-IDLE
+        assert_eq!(sched.next(), Some(TaskId(1)));
     }
 }

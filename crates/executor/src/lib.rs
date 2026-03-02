@@ -18,8 +18,8 @@ pub use task::{Task, TaskId, TaskState};
 pub use scheduler::{Scheduler, FifoScheduler, PriorityScheduler, PRIORITY_LEVELS,
                     PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW, PRIORITY_IDLE};
 pub use executor::Executor;
-pub use spawn::{JoinHandle, spawn};
-pub use spawn_on::{RemoteJoinHandle, spawn_on};
+pub use spawn::{JoinHandle, spawn, spawn_with_priority, spawn_background, yield_now};
+pub use spawn_on::{RemoteJoinHandle, spawn_on, spawn_on_with_priority};
 pub use core_thread::{CoreConfig, core_main};
 pub use waker::{create_waker, CURRENT_TASK_ID};
 
@@ -36,7 +36,8 @@ thread_local! {
 thread_local! {
     // Futures pushed by `spawn()` during task execution.
     // Drained into the executor between event-loop turns.
-    pub static SPAWN_QUEUE: std::cell::RefCell<Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>>> =
+    // Each entry is (future, priority).
+    pub static SPAWN_QUEUE: std::cell::RefCell<Vec<(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 

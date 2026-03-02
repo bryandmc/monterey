@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use crate::SPAWN_QUEUE;
+use crate::scheduler::{PRIORITY_NORMAL, PRIORITY_IDLE};
 
 // ── JoinState ─────────────────────────────────────────────────────────────────
 
@@ -83,10 +84,10 @@ where
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Spawn a task on the current core and return a handle to its result.
+/// Spawn a task on the current core at the given priority.
 ///
 /// Requires `'static` but NOT `Send` — a key advantage of thread-per-core.
-pub fn spawn<F, T>(future: F) -> JoinHandle<T>
+pub fn spawn_with_priority<F, T>(future: F, priority: usize) -> JoinHandle<T>
 where
     F: Future<Output = T> + 'static,
     T: 'static,
@@ -96,8 +97,49 @@ where
     let wrapper = JoinableTask { inner: future, state };
 
     SPAWN_QUEUE.with(|q| {
-        q.borrow_mut().push(Box::pin(wrapper));
+        let boxed: Pin<Box<dyn Future<Output = ()> + 'static>> = Box::pin(wrapper);
+        q.borrow_mut().push((boxed, priority));
     });
 
     handle
+}
+
+/// Spawn a task on the current core at NORMAL priority.
+///
+/// Requires `'static` but NOT `Send` — a key advantage of thread-per-core.
+pub fn spawn<F, T>(future: F) -> JoinHandle<T>
+where
+    F: Future<Output = T> + 'static,
+    T: 'static,
+{
+    spawn_with_priority(future, PRIORITY_NORMAL)
+}
+
+/// Spawn a background task that only runs when no higher-priority tasks are ready.
+///
+/// Equivalent to `spawn_with_priority(future, PRIORITY_IDLE)`.
+pub fn spawn_background<F, T>(future: F) -> JoinHandle<T>
+where
+    F: Future<Output = T> + 'static,
+    T: 'static,
+{
+    spawn_with_priority(future, PRIORITY_IDLE)
+}
+
+/// Yield execution, re-enqueueing the current task at its original priority.
+///
+/// An IDLE task remains IDLE after yielding. Useful for long-running
+/// background work that wants to cooperatively yield to higher-priority tasks.
+pub async fn yield_now() {
+    let mut yielded = false;
+    std::future::poll_fn(|cx| {
+        if yielded {
+            Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }

@@ -23,4 +23,6 @@ pub struct Task {
     pub id: TaskId,
     pub future: Pin<Box<dyn Future<Output = ()> + 'static>>,
     pub state: TaskState,
+    /// Scheduling priority (sticky — preserved across wake cycles).
+    pub priority: usize,
 }

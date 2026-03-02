@@ -4,7 +4,7 @@ use slab::Slab;
 use std::task::Context;
 
 use crate::task::{Task, TaskId, TaskState};
-use crate::scheduler::Scheduler;
+use crate::scheduler::{Scheduler, PRIORITY_NORMAL};
 use crate::typed_msg::TypedEnvelope;
 use crate::waker::{create_waker, PENDING_WAKES, CURRENT_TASK_ID};
 
@@ -38,8 +38,8 @@ impl Executor {
         }
     }
 
-    /// Spawn a task on this core. Returns its `TaskId`.
-    pub fn spawn<F>(&mut self, future: F) -> TaskId
+    /// Spawn a task on this core at the given priority. Returns its `TaskId`.
+    pub fn spawn_at<F>(&mut self, future: F, priority: usize) -> TaskId
     where
         F: std::future::Future<Output = ()> + 'static,
     {
@@ -48,19 +48,30 @@ impl Executor {
             id,
             future: Box::pin(future),
             state: TaskState::Ready,
+            priority,
         };
         self.tasks.insert(task);
-        self.scheduler.enqueue(id);
+        self.scheduler.enqueue_at(id, priority);
         self.task_count += 1;
         id
     }
 
+    /// Spawn a task on this core at NORMAL priority. Returns its `TaskId`.
+    pub fn spawn<F>(&mut self, future: F) -> TaskId
+    where
+        F: std::future::Future<Output = ()> + 'static,
+    {
+        self.spawn_at(future, PRIORITY_NORMAL)
+    }
+
     /// Wake a task by `TaskId` — called from the reactor's CQE dispatch path.
+    ///
+    /// Re-enqueues at the task's stored priority (sticky scheduling).
     pub fn wake(&mut self, task_id: TaskId) {
         if let Some(task) = self.tasks.get_mut(task_id.0) {
             if task.state == TaskState::Waiting {
                 task.state = TaskState::Ready;
-                self.scheduler.enqueue(task_id);
+                self.scheduler.enqueue_at(task_id, task.priority);
             }
             // Already Ready or Complete — no action needed.
         }
@@ -82,7 +93,7 @@ impl Executor {
                 let spawn_fn: Box<SpawnPayload> = unsafe {
                     Box::from_raw(payload as *mut SpawnPayload)
                 };
-                self.spawn((spawn_fn.make_future)());
+                self.spawn_at((spawn_fn.make_future)(), spawn_fn.priority);
             }
             3 => {
                 // AppMessage
@@ -155,15 +166,16 @@ impl Executor {
     /// enqueues them for scheduling.
     pub fn drain_spawn_queue(&mut self) {
         crate::SPAWN_QUEUE.with(|q| {
-            for future in q.borrow_mut().drain(..) {
+            for (future, priority) in q.borrow_mut().drain(..) {
                 let id = TaskId(self.tasks.vacant_key());
                 let task = Task {
                     id,
                     future,
                     state: TaskState::Ready,
+                    priority,
                 };
                 self.tasks.insert(task);
-                self.scheduler.enqueue(id);
+                self.scheduler.enqueue_at(id, priority);
                 self.task_count += 1;
             }
         });
@@ -181,7 +193,7 @@ impl Executor {
                 if let Some(task) = self.tasks.get_mut(task_id.0) {
                     if task.state == TaskState::Waiting {
                         task.state = TaskState::Ready;
-                        self.scheduler.enqueue(task_id);
+                        self.scheduler.enqueue_at(task_id, task.priority);
                     }
                     // Ready or Complete → no action.
                 }
@@ -241,6 +253,8 @@ impl Executor {
 pub struct SpawnPayload {
     pub make_future:
         Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> + Send>,
+    /// Scheduling priority for the spawned task.
+    pub priority: usize,
 }
 
 #[cfg(test)]

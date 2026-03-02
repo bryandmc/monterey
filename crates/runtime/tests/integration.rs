@@ -20,6 +20,8 @@ use monterey::{
     acquire_buf, acquire_buf_async, current_buf_pool,
     BufferConfig,
     send_typed, on_typed_message,
+    spawn_with_priority, spawn_background, yield_now,
+    PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_IDLE,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -1291,5 +1293,97 @@ fn buffer_pool_exhaustion_waits() {
             close(fd).await.ok();
             std::fs::remove_file(&path).ok();
         }
+    });
+}
+
+// ── Priority scheduling tests ────────────────────────────────────────────────
+
+#[test]
+fn priority_ordering() {
+    // HIGH tasks should run before NORMAL, which should run before IDLE.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    run_test(|| {
+        let order = Rc::new(RefCell::new(Vec::new()));
+
+        let o = order.clone();
+        spawn_with_priority(async move { o.borrow_mut().push("idle"); }, PRIORITY_IDLE);
+
+        let o = order.clone();
+        spawn_with_priority(async move { o.borrow_mut().push("normal"); }, PRIORITY_NORMAL);
+
+        let o = order.clone();
+        spawn_with_priority(async move { o.borrow_mut().push("high"); }, PRIORITY_HIGH);
+
+        let o = order.clone();
+        monterey::spawn(async move {
+            // Yield to let the above tasks run first — they were all enqueued
+            // before this task runs.
+            yield_now().await;
+
+            let result = o.borrow();
+            assert_eq!(&*result, &["high", "normal", "idle"]);
+        });
+    });
+}
+
+#[test]
+fn spawn_background_runs_at_idle() {
+    // spawn_background should only run after all NORMAL tasks complete.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    run_test(|| {
+        let order = Rc::new(RefCell::new(Vec::new()));
+
+        let o = order.clone();
+        spawn_background(async move { o.borrow_mut().push("bg"); });
+
+        let o = order.clone();
+        monterey::spawn(async move { o.borrow_mut().push("normal"); });
+
+        let o = order.clone();
+        monterey::spawn(async move {
+            yield_now().await;
+
+            let result = o.borrow();
+            assert_eq!(&*result, &["normal", "bg"]);
+        });
+    });
+}
+
+#[test]
+fn yield_now_preserves_priority() {
+    // An IDLE task that yields should still run after NORMAL tasks.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    run_test(|| {
+        let order = Rc::new(RefCell::new(Vec::new()));
+
+        let o = order.clone();
+        spawn_background(async move {
+            yield_now().await;
+            o.borrow_mut().push("bg_after_yield");
+        });
+
+        let o = order.clone();
+        monterey::spawn(async move {
+            // Yield once to let the background task run and yield.
+            yield_now().await;
+            o.borrow_mut().push("normal_after_yield");
+        });
+
+        let o = order.clone();
+        monterey::spawn(async move {
+            // Wait for two rounds of yielding.
+            yield_now().await;
+            yield_now().await;
+
+            let result = o.borrow();
+            // NORMAL should have run before IDLE even though both yielded.
+            assert_eq!(&*result, &["normal_after_yield", "bg_after_yield"]);
+        });
     });
 }

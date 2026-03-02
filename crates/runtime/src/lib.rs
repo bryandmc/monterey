@@ -32,9 +32,7 @@ use std::io;
 use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
-use monterey_reactor::CURRENT_REACTOR;
-
-pub use monterey_buffers::current_buf_pool;
+use monterey_reactor::with_reactor_mut;
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
@@ -44,9 +42,16 @@ pub use monterey_buffers::{
     BufferConfig, BufferPool, BufferRef, FixedBufSlice, OwnedBuf,
     FixedBufferPool,
     ProvidedBufRef, ProvidedBufRing, DetachedBuf,
-    SharedBufferPool, acquire_buf, acquire_buf_async,
+    SharedBufferPool, acquire_buf,
     WaitingBufferPool, SharedWaitingPool, AcquireFuture,
-    current_waiting_pool, CURRENT_WAITING_POOL,
+};
+
+// Re-export from reactor (new consolidated API).
+pub use monterey_reactor::{
+    acquire_buf_async,
+    current_buf_pool,
+    current_provided_ring,
+    current_waiting_pool,
 };
 
 // Reactor / io_uring layer (low-level; most apps don't need these directly).
@@ -72,7 +77,11 @@ pub use monterey_executor::{
 
 // High-level spawn API.
 pub use monterey_executor::spawn;
+pub use monterey_executor::spawn_with_priority;
+pub use monterey_executor::spawn_background;
+pub use monterey_executor::yield_now;
 pub use monterey_executor::spawn_on;
+pub use monterey_executor::spawn_on_with_priority;
 
 // NVMe passthrough.
 pub use monterey_nvme::{
@@ -111,8 +120,8 @@ pub use monterey_sync::{
 
 // Filesystem.
 pub use monterey_fs::{
-    open, read, read_buf, read_into, read_direct, readv, readv_direct,
-    write, write_buf, write_direct, write_provided,
+    open, read, read_buf, read_buf_n, read_into, read_direct, readv, readv_direct,
+    write, write_buf, write_buf_n, write_direct, write_provided,
     writev, writev_direct, fsync, fdatasync,
     fallocate, ftruncate, fadvise, sync_file_range,
     OpenFlags, IoChain,
@@ -150,9 +159,7 @@ pub enum MsgType {
 /// # Panics
 /// Panics if called outside a monterey runtime thread.
 pub fn send_to_core(core_id: usize, message: u64) {
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send_to_core: not on a monterey core");
+    with_reactor_mut(|reactor| {
         RING_FD_TABLE.with(|t| {
             let table_guard = t.borrow();
             let table = table_guard.as_ref().expect("send_to_core: ring fd table not set");
@@ -193,9 +200,7 @@ pub fn send_typed<T: Send + 'static>(core_id: usize, message: T) {
     let envelope = make_envelope(message);
     let ptr = Box::into_raw(Box::new(envelope)) as u64;
 
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send_typed: not on a monterey core");
+    with_reactor_mut(|reactor| {
         RING_FD_TABLE.with(|t| {
             let table_guard = t.borrow();
             let table = table_guard.as_ref().expect("send_typed: ring fd table not set");
@@ -334,7 +339,7 @@ impl Runtime {
                 physical_core: core_id,
                 ring,
                 buffers,
-                scheduler: Box::new(|| Box::new(FifoScheduler::default())),
+                scheduler: Box::new(|| Box::new(PriorityScheduler::default())),
                 init_fn,
             };
 
