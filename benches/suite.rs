@@ -111,28 +111,14 @@ async fn bench_spawn_batch() -> BenchResult {
 async fn bench_yield_once() -> BenchResult {
     const ITERS: u64 = 1_000_000;
 
-    async fn yield_once() {
-        let mut polled = false;
-        std::future::poll_fn(|cx| {
-            if polled {
-                std::task::Poll::Ready(())
-            } else {
-                polled = true;
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
-            }
-        })
-        .await;
-    }
-
     // Warmup.
     for _ in 0..WARMUP_ITERS {
-        spawn(yield_once()).await;
+        spawn(monterey::yield_now()).await;
     }
 
     let t0 = Instant::now();
     for _ in 0..ITERS {
-        spawn(yield_once()).await;
+        spawn(monterey::yield_now()).await;
     }
     bench_result("yield_once", "executor", ITERS, t0.elapsed())
 }

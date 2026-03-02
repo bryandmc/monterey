@@ -285,20 +285,7 @@ async fn bench_futex_mutex_contended(n_tasks: u64) -> BenchResult {
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-/// Yield once so the executor can run other ready tasks.
-async fn yield_now() {
-    let mut yielded = false;
-    std::future::poll_fn(|cx| {
-        if yielded {
-            std::task::Poll::Ready(())
-        } else {
-            yielded = true;
-            cx.waker().wake_by_ref();
-            std::task::Poll::Pending
-        }
-    })
-    .await;
-}
+use monterey::yield_now;
 
 // ── Signal benchmarks ────────────────────────────────────────────────────────
 

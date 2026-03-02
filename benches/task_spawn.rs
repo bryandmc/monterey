@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
-use monterey::{Runtime, RuntimeConfig, spawn};
+use monterey::{Runtime, RuntimeConfig, spawn, yield_now};
 
 const WARMUP_ITERS: u64 = 10_000;
 const BENCH_ITERS: u64 = 1_000_000;
@@ -78,28 +78,14 @@ async fn run_task_spawn_bench() {
     // Measures the cost of a single task re-schedule.
 
     {
-        async fn yield_once() {
-            let mut polled = false;
-            std::future::poll_fn(|cx| {
-                if polled {
-                    std::task::Poll::Ready(())
-                } else {
-                    polled = true;
-                    cx.waker().wake_by_ref();
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-        }
-
         // Warmup.
         for _ in 0..WARMUP_ITERS {
-            spawn(yield_once()).await;
+            spawn(yield_now()).await;
         }
 
         let t0 = Instant::now();
         for _ in 0..BENCH_ITERS {
-            spawn(yield_once()).await;
+            spawn(yield_now()).await;
         }
         results.push(bench_result("yield_once", "task_spawn", BENCH_ITERS, t0.elapsed()));
     }

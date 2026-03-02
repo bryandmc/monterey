@@ -166,16 +166,16 @@ impl Executor {
     /// enqueues them for scheduling.
     pub fn drain_spawn_queue(&mut self) {
         crate::SPAWN_QUEUE.with(|q| {
-            for (future, priority) in q.borrow_mut().drain(..) {
+            for entry in q.borrow_mut().drain(..) {
                 let id = TaskId(self.tasks.vacant_key());
                 let task = Task {
                     id,
-                    future,
+                    future: entry.future,
                     state: TaskState::Ready,
-                    priority,
+                    priority: entry.priority,
                 };
                 self.tasks.insert(task);
-                self.scheduler.enqueue_at(id, priority);
+                self.scheduler.enqueue_at(id, entry.priority);
                 self.task_count += 1;
             }
         });

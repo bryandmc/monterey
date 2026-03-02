@@ -33,11 +33,16 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Entry in the thread-local spawn queue: a future paired with its scheduling priority.
+pub struct SpawnEntry {
+    pub future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
+    pub priority: usize,
+}
+
 thread_local! {
     // Futures pushed by `spawn()` during task execution.
     // Drained into the executor between event-loop turns.
-    // Each entry is (future, priority).
-    pub static SPAWN_QUEUE: std::cell::RefCell<Vec<(std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>, usize)>> =
+    pub static SPAWN_QUEUE: std::cell::RefCell<Vec<SpawnEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 

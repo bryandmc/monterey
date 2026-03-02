@@ -97,8 +97,10 @@ where
     let wrapper = JoinableTask { inner: future, state };
 
     SPAWN_QUEUE.with(|q| {
-        let boxed: Pin<Box<dyn Future<Output = ()> + 'static>> = Box::pin(wrapper);
-        q.borrow_mut().push((boxed, priority));
+        q.borrow_mut().push(crate::SpawnEntry {
+            future: Box::pin(wrapper),
+            priority,
+        });
     });
 
     handle
