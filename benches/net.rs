@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    FixedFd, OwnedBuf, Runtime, RuntimeConfig,
+    FixedFd, OwnedBuf, Runtime, RuntimeConfig, RingConfig, IoStrategy,
     accept, accept_once, close, read, send, send_fixed, send_zc, shutdown,
     spawn, tcp_connect, tcp_listen,
     udp_bind, send_to, recv_from,
@@ -94,6 +94,10 @@ include!("bench_util.rs");
 fn main() {
     let config = RuntimeConfig {
         core_count: 1,
+        ring: RingConfig {
+            io_strategy: IoStrategy::LowLatency,
+            ..RingConfig::default()
+        },
         init_fn: Some(Arc::new(|| {
             spawn(run_net_bench());
         })),
@@ -197,7 +201,6 @@ fn free_udp_port() -> u16 {
 async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> BenchResult {
     let (listener, client, server) = loopback_pair().await;
     let data = vec![0xABu8; size];
-    let zc_buf = OwnedBuf::from_slice(&data);
 
     let (done_tx, done_rx) = oneshot::<()>();
 
@@ -218,7 +221,7 @@ async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> Ben
     let warmup = iters / WARMUP_FRACTION;
     for _ in 0..warmup {
         if zero_copy {
-            send_zc(client, &zc_buf).await.unwrap();
+            send_zc(client, OwnedBuf::from_slice(&data)).await.unwrap();
         } else {
             send(client, &data).await.unwrap();
         }
@@ -227,7 +230,7 @@ async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> Ben
     let t0 = Instant::now();
     for _ in 0..iters {
         if zero_copy {
-            send_zc(client, &zc_buf).await.unwrap();
+            send_zc(client, OwnedBuf::from_slice(&data)).await.unwrap();
         } else {
             send(client, &data).await.unwrap();
         }

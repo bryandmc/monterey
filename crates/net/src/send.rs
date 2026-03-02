@@ -3,11 +3,10 @@
 use std::io;
 
 use monterey_buffers::{BufferRef, OwnedBuf};
-use monterey_reactor::{FixedFd, with_reactor_mut};
+use monterey_reactor::{FixedFd, with_reactor, with_reactor_mut};
 use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_result};
 
 const IORING_CQE_F_MORE: u32 = 1 << 1;
-const IORING_CQE_F_NOTIF: u32 = 1 << 3;
 
 /// Set in the notification CQE's `result` field when
 /// `IORING_SEND_ZC_REPORT_USAGE` was requested and the kernel fell back to
@@ -71,13 +70,24 @@ pub async fn send(fd: FixedFd, data: &[u8]) -> io::Result<usize> {
 
 /// Zero-copy send from a registered fixed buffer.
 ///
-/// The buffer must remain valid until the NIC releases it — this future
-/// awaits both the completion CQE and the notification CQE before returning.
-/// Returns the number of bytes sent.
+/// Takes ownership of the buffer so it remains valid while the NIC DMA
+/// engine may still reference the pages. The buffer is dropped after the
+/// notification CQE arrives (or immediately if the kernel copies the data).
 ///
 /// Uses a multi-shot slab slot so both CQEs (completion + notification) are
 /// correctly captured even when they arrive in the same CQE batch.
-pub async fn send_zc(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
+///
+/// # IoStrategy behavior
+///
+/// - **`LowLatency`**: Returns after the send-complete CQE (#1) and spawns a
+///   background task to hold the buffer alive until the notification CQE (#2).
+///   This works because `submit_and_flush()` flushes deferred task_work every
+///   event loop turn, so the notification arrives promptly.
+///
+/// - **`Throughput`**: Awaits the notification CQE inline, since plain
+///   `submit()` does not flush deferred task_work and the notification may
+///   not arrive until the next blocking `submit_and_wait(1)`.
+pub async fn send_zc(fd: FixedFd, data: OwnedBuf) -> io::Result<usize> {
     let multi = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
@@ -99,13 +109,18 @@ pub async fn send_zc(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
     let bytes_sent = check_io_result(cqe.result)? as usize;
 
     if cqe.flags & IORING_CQE_F_MORE != 0 {
-        // Await the notification CQE (buffer released by NIC).
-        let notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await
-            .expect("send_zc: notification CQE missing");
-        debug_assert!(
-            notif.flags & IORING_CQE_F_NOTIF != 0,
-            "expected notification CQE after send_zc"
-        );
+        let strategy = with_reactor(|r| r.io_strategy());
+        if strategy == monterey_reactor::IoStrategy::LowLatency {
+            // Background task holds buffer alive until notification CQE.
+            monterey_executor::spawn_background(async move {
+                let _notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await;
+                drop(data); // OwnedBuf returned to pool
+            });
+        } else {
+            // Throughput mode: await inline (notification may not flush otherwise).
+            let _notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await
+                .expect("send_zc: notification CQE missing");
+        }
     }
 
     Ok(bytes_sent)

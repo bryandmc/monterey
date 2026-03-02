@@ -245,6 +245,7 @@ dependencies = [
  "io-uring",
  "libc",
  "monterey-buffers",
+ "monterey-executor",
  "monterey-reactor",
 ]
 

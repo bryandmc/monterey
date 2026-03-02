@@ -57,7 +57,7 @@ pub use monterey_reactor::{
 // Reactor / io_uring layer (low-level; most apps don't need these directly).
 pub use monterey_reactor::{
     FixedFd,
-    RingConfig, SqPollConfig, IoPollConfig,
+    RingConfig, SqPollConfig, IoPollConfig, IoStrategy,
     LinkedChain, ChainFuture, ChainError, submit_linked_chain,
     submit_sqe,
     RING_FD_TABLE,

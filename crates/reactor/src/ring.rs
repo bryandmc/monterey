@@ -28,6 +28,21 @@ const CQE_BATCH: usize = 256;
 
 // ── Ring configuration ────────────────────────────────────────────────────────
 
+/// Controls the latency-vs-throughput tradeoff in the event loop's submit step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IoStrategy {
+    /// Flush deferred task_work every turn via `submit_and_wait(0)`.
+    /// Ensures CQEs from deferred kernel work (send_zc notifications,
+    /// timer completions) are available immediately. ~1 extra syscall
+    /// arg per turn when SQEs are pending.
+    LowLatency,
+    /// Use plain `submit()` — deferred task_work only flushed when
+    /// the event loop blocks in `submit_and_wait(1)`. Lower syscall
+    /// overhead when throughput matters more than tail latency.
+    #[default]
+    Throughput,
+}
+
 /// Configuration for one core's io_uring rings.
 #[derive(Clone, Debug)]
 pub struct RingConfig {
@@ -56,6 +71,9 @@ pub struct RingConfig {
 
     /// Maximum number of fixed file slots. Default: 1024.
     pub max_fixed_files: usize,
+
+    /// I/O strategy controlling the submit step. Default: `Throughput`.
+    pub io_strategy: IoStrategy,
 }
 
 impl Default for RingConfig {
@@ -66,6 +84,7 @@ impl Default for RingConfig {
             iopoll: Some(IoPollConfig::default()),
             submit_threshold: 64,
             max_fixed_files: 1024,
+            io_strategy: IoStrategy::default(),
         }
     }
 }
@@ -168,6 +187,9 @@ pub struct Reactor {
 
     /// Pre-allocated pool of `Timespec` values for timer SQEs.
     timespec_pool: TimespecPool,
+
+    /// I/O strategy for the event loop's submit step.
+    io_strategy: IoStrategy,
 }
 
 impl Reactor {
@@ -214,6 +236,7 @@ impl Reactor {
             iopoll_inflight: 0,
             sqpoll: config.sqpoll.is_some(),
             timespec_pool: TimespecPool::new(256),
+            io_strategy: config.io_strategy,
         })
     }
 
@@ -486,6 +509,32 @@ impl Reactor {
         }
     }
 
+    /// Submit pending SQEs and flush deferred task_work without blocking.
+    ///
+    /// Calls `io_uring_enter(to_submit, 0, IORING_ENTER_GETEVENTS)`.
+    /// With `IORING_SETUP_DEFER_TASKRUN`, the `GETEVENTS` flag forces
+    /// the kernel to run pending task_work (which generates deferred CQEs
+    /// like send_zc notifications). `min_complete=0` ensures we return
+    /// immediately rather than blocking.
+    ///
+    /// Note: the io-uring crate's `submit_and_wait(0)` does NOT set
+    /// `GETEVENTS` when `want==0`, so we call `enter()` directly.
+    pub fn submit_and_flush(&mut self) -> io::Result<usize> {
+        let to_submit = self.pending_sqes as u32;
+        // SAFETY: parameters are correct — GETEVENTS with min_complete=0
+        // is a non-blocking task_work flush.
+        let n = unsafe {
+            self.ring.submitter().enter::<libc::sigset_t>(
+                to_submit,
+                0,
+                io_uring::EnterFlags::GETEVENTS.bits(),
+                None,
+            )?
+        };
+        self.pending_sqes = 0;
+        Ok(n)
+    }
+
     /// Submit and block until at least `min` completions arrive on the main ring.
     pub fn submit_and_wait(&mut self, min: usize) -> io::Result<usize> {
         self.ring.submit_and_wait(min)
@@ -552,6 +601,11 @@ impl Reactor {
     /// Whether SQPOLL mode is active (kernel thread polls the SQ ring).
     pub fn is_sqpoll(&self) -> bool {
         self.sqpoll
+    }
+
+    /// The I/O strategy for this reactor's event loop submit step.
+    pub fn io_strategy(&self) -> IoStrategy {
+        self.io_strategy
     }
 
     /// Non-blocking peek at the CQ ring for available completions.
@@ -719,9 +773,6 @@ impl Reactor {
                 // No task to wake.
             }
             OpType::Timeout | OpType::Io | OpType::FutexWait => {
-                // Unified path: both single-shot and multi-shot go through the slab.
-                // The slab entry's `multi` flag determines dispatch behavior internally.
-                // The generation check inside store_cqe() rejects stale CQEs.
                 self.slab.store_cqe(slot_id, raw, cqueue::more(raw.flags));
             }
         }

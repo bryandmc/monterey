@@ -162,9 +162,19 @@ pub fn core_main(
             // SAFETY: single-threaded, tasks have returned from run_ready.
             let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
 
-            // Always flush main ring SQEs (MSG_RING, timers, network).
-            if reactor.has_pending() {
-                reactor.submit().expect("submit failed");
+            // Flush main ring SQEs (MSG_RING, timers, network).
+            match reactor.io_strategy() {
+                monterey_reactor::IoStrategy::LowLatency => {
+                    // submit_and_wait(0) flushes deferred task_work (GETEVENTS)
+                    // without blocking, ensuring deferred CQEs (e.g. send_zc
+                    // notifications) are available on the next poll.
+                    reactor.submit_and_flush().expect("submit_and_flush failed");
+                }
+                monterey_reactor::IoStrategy::Throughput => {
+                    if reactor.has_pending() {
+                        reactor.submit().expect("submit failed");
+                    }
+                }
             }
 
             // SQPOLL fast-path: the kernel thread may have already processed

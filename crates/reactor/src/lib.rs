@@ -13,7 +13,7 @@ pub mod sqe;
 pub mod submit;
 pub mod chain;
 
-pub use ring::{Reactor, RingConfig, SqPollConfig, IoPollConfig, RingFdTable, instant_to_timespec};
+pub use ring::{Reactor, RingConfig, SqPollConfig, IoPollConfig, IoStrategy, RingFdTable, instant_to_timespec};
 pub use io_uring::types::Timespec;
 pub use cqe::{OpType, CompletionSlab, SlotId, RawCqe, TimespecIdx, encode_user_data, decode_user_data};
 pub use chain::{LinkedChain, ChainFuture, ChainError, submit_linked_chain};
