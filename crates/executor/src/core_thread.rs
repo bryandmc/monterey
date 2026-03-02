@@ -2,9 +2,10 @@
 
 use std::sync::{Arc, Barrier};
 
-use monterey_reactor::{Reactor, RingConfig, RingFdTable, CURRENT_REACTOR, RING_FD_TABLE};
-use monterey_buffers::{FixedBufferPool, BufferConfig, BufferPool, ProvidedBufRing, CURRENT_PROVIDED_RING,
-                       WaitingBufferPool, CURRENT_WAITING_POOL, HugePages};
+use monterey_reactor::{RingConfig, RingFdTable, RING_FD_TABLE,
+                       CoreContext, install_core_context, take_core_context};
+use monterey_buffers::{FixedBufferPool, BufferConfig, BufferPool, ProvidedBufRing,
+                       WaitingBufferPool, HugePages};
 
 use crate::executor::Executor;
 use crate::{CURRENT_EXECUTOR, CORE_ID, Scheduler};
@@ -63,7 +64,7 @@ pub fn core_main(
     let mut combined_iovecs = provided_ring.as_iovecs();
     combined_iovecs.extend(fixed_pool.borrow().as_iovecs());
 
-    let mut reactor = Reactor::new(config.core_id, &config.ring)
+    let mut reactor = monterey_reactor::Reactor::new(config.core_id, &config.ring)
         .expect("io_uring init failed");
     reactor
         .register_buffers_raw(&combined_iovecs)
@@ -91,17 +92,12 @@ pub fn core_main(
     // 7. Wrap fixed pool in WaitingBufferPool (adds async wait-on-exhaustion).
     let waiting_pool = WaitingBufferPool::new(fixed_pool);
 
-    // 8. Install thread-locals.
-    CURRENT_REACTOR.with(|r| *r.borrow_mut() = Some(reactor));
-    RING_FD_TABLE.with(|t| *t.borrow_mut() = Some(ring_fd_table));
-    CURRENT_WAITING_POOL.with(|p| {
-        *p.borrow_mut() = Some(waiting_pool.clone());
-    });
-    CURRENT_PROVIDED_RING.with(|r| {
-        *r.borrow_mut() = Some(provided_ring);
-    });
+    // 8. Install consolidated CoreContext (replaces 3 separate TLS vars).
+    let ctx = Box::new(CoreContext::new(reactor, provided_ring, waiting_pool));
+    let ctx_ptr = install_core_context(ctx);
 
-    // 8. Set CORE_ID thread-local (read by current_core_id()).
+    // Also install ring fd table and core ID.
+    RING_FD_TABLE.with(|t| *t.borrow_mut() = Some(ring_fd_table));
     CORE_ID.with(|id| id.set(config.core_id));
 
     // 9. Initialize executor.
@@ -125,9 +121,11 @@ pub fn core_main(
     executor.drain_spawn_queue();
 
     // Cache SQPOLL mode flag — constant for this core's lifetime.
-    let is_sqpoll = CURRENT_REACTOR.with(|r| {
-        r.borrow().as_ref().unwrap().is_sqpoll()
-    });
+    let is_sqpoll = {
+        // SAFETY: ctx_ptr is valid, single-threaded.
+        let reactor = unsafe { monterey_reactor::reactor_ref_from_ptr(ctx_ptr) };
+        reactor.is_sqpoll()
+    };
 
     // Pre-allocate scratch buffer for MSG_RING events — reused each turn.
     let mut msg_events: Vec<(i32, u64)> = Vec::new();
@@ -135,19 +133,16 @@ pub fn core_main(
     // 11. Event loop.
     loop {
         // a. Poll completions from both rings → wake tasks.
-        //    Hold the reactor borrow only for completion polling,
-        //    then release it before running tasks (tasks re-borrow
-        //    CURRENT_REACTOR to submit new SQEs).
-        CURRENT_REACTOR.with(|r| {
-            let mut reactor_ref = r.borrow_mut();
-            let reactor = reactor_ref.as_mut().unwrap();
-
+        //    Access reactor via cached pointer (zero TLS lookups).
+        {
+            // SAFETY: single-threaded, no aliased &mut during this block.
+            let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
             let _ = reactor.poll_completions(
                 |result, payload| {
                     msg_events.push((result, payload));
                 },
             );
-        });
+        }
         for (result, payload) in msg_events.drain(..) {
             executor.handle_msg_ring_cqe(result, payload);
         }
@@ -155,17 +150,17 @@ pub fn core_main(
         // b. Drain spawn queue (picks up tasks spawned between turns).
         executor.drain_spawn_queue();
 
-        // c. Run all ready tasks.  The reactor borrow is NOT held here,
-        //    so tasks can freely access CURRENT_REACTOR to submit SQEs.
+        // c. Run all ready tasks. Reactor is NOT held here,
+        //    so tasks can freely access the reactor via with_reactor_mut.
         executor.run_ready();
 
         // d. Drain again (picks up tasks spawned during run_ready).
         executor.drain_spawn_queue();
 
         // e. Flush pending SQEs and compute idle/iopoll status.
-        let (idle, has_iopoll) = CURRENT_REACTOR.with(|r| {
-            let mut reactor_ref = r.borrow_mut();
-            let reactor = reactor_ref.as_mut().unwrap();
+        let (idle, has_iopoll) = {
+            // SAFETY: single-threaded, tasks have returned from run_ready.
+            let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
 
             // Always flush main ring SQEs (MSG_RING, timers, network).
             if reactor.has_pending() {
@@ -188,7 +183,7 @@ pub fn core_main(
             }
 
             (idle, has_iopoll)
-        });
+        };
 
         // f. Check shutdown before blocking — the shutdown MSG_RING CQE
         //    was already consumed above, so no further CQEs will arrive.
@@ -198,67 +193,46 @@ pub fn core_main(
 
         // g. If idle, wait for a CQE to arrive (timer, I/O, or MSG_RING).
         if idle {
-            CURRENT_REACTOR.with(|r| {
-                let mut reactor_ref = r.borrow_mut();
-                let reactor = reactor_ref.as_mut().unwrap();
-                if has_iopoll {
-                    // IOPOLL ring has in-flight ops — spin-poll the device CQ.
-                    // The kernel polls the NVMe/block-device completion queue
-                    // directly, returning in microseconds (not milliseconds).
-                    let _ = reactor.submit_and_wait_iopoll(1);
-                } else {
-                    let _ = reactor.submit_and_wait(1);
-                }
-            });
+            // SAFETY: single-threaded.
+            let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
+            if has_iopoll {
+                // IOPOLL ring has in-flight ops — spin-poll the device CQ.
+                let _ = reactor.submit_and_wait_iopoll(1);
+            } else {
+                let _ = reactor.submit_and_wait(1);
+            }
         }
     }
 
     // ── Explicit teardown ────────────────────────────────────────────────
     //
-    // Thread-local destructors run in unspecified order when the thread
-    // exits.  If CURRENT_PROVIDED_RING or CURRENT_WAITING_POOL is destroyed
-    // before CURRENT_REACTOR, we free/munmap buffer memory while the
-    // kernel's io_uring ring still holds references to it (registered
-    // buffers / provided buffer ring) — a use-after-free.
-    //
-    // Fix: take everything out of thread-locals and drop in a safe order.
-    //
+    // Drop order matters:
     //   1. Executor   — drops all tasks → releases OwnedBuf / ProvidedBufRef
     //   2. Reactor    — ring fd closed → kernel unregisters all resources
     //   3. Buffers    — memory freed (mmap / heap), now safe
-    //
-    // The kernel automatically unregisters fixed buffers and provided
-    // buffer rings when the ring fd is closed, so explicit
-    // IORING_UNREGISTER calls are not strictly necessary.  We call
-    // unregister_buf_ring anyway for defense-in-depth (makes the
-    // unregistration visible, avoids relying on implicit cleanup).
 
     // 1. Drop executor — all in-flight futures release their buffer handles.
     drop(executor);
 
-    // 2. Take resources out of thread-locals so their destructors don't
-    //    fire in an arbitrary order when the thread exits.
-    let provided_ring = CURRENT_PROVIDED_RING.with(|r| r.borrow_mut().take());
-    let waiting_pool_tl = CURRENT_WAITING_POOL.with(|p| p.borrow_mut().take());
-    let mut reactor = CURRENT_REACTOR.with(|r| r.borrow_mut().take());
+    // 2. Take the CoreContext back from TLS for controlled teardown.
+    let ctx = take_core_context().expect("core context missing at teardown");
 
-    // 3. Unregister buffers while the reactor is still alive.
-    if let Some(ref mut r) = reactor {
-        let _ = r.unregister_buffers();
-        if let Some(ref ring) = provided_ring {
-            let _ = r.unregister_buf_ring(ring.group_id());
-        }
-    }
+    // 3. Decompose CoreContext for ordered dropping.
+    let CoreContext { reactor, provided_ring, waiting_pool } = *ctx;
+    let reactor = reactor.into_inner();
 
-    // 4. Drop reactor — closes ring fd.
+    // 4. Unregister buffers while the reactor is still alive.
+    let _ = reactor.unregister_buffers();
+    let _ = reactor.unregister_buf_ring(provided_ring.group_id());
+
+    // 5. Drop reactor — closes ring fd.
     drop(reactor);
 
-    // 5. Now safe to free buffer memory.
+    // 6. Now safe to free buffer memory.
     drop(provided_ring);   // ProvidedBufRing::drop → munmap
-    drop(waiting_pool_tl); // WaitingBufferPool Rc from thread-local
-    drop(waiting_pool);    // local Rc — may be the last ref
+    drop(waiting_pool);    // WaitingBufferPool Rc
 
-    // 6. Clear remaining thread-locals (no ordering constraints).
+    // 7. Clear remaining thread-locals (no ordering constraints).
     RING_FD_TABLE.with(|t| *t.borrow_mut() = None);
 }
 

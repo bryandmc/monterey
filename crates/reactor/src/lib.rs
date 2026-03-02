@@ -20,17 +20,203 @@ pub use chain::{LinkedChain, ChainFuture, ChainError, submit_linked_chain};
 pub use registered::{FixedFd, FixedFileTable};
 pub use submit::{YieldOnCompletion, MultiCompletion, check_io_result, submit_sqe};
 
+use std::cell::{Cell, UnsafeCell};
+use std::rc::Rc;
+
+use monterey_buffers::{
+    ProvidedBufRing, WaitingBufferPool, SharedWaitingPool, SharedBufferPool,
+    fixed::FixedBufferPool,
+};
+
+// ── CoreContext ──────────────────────────────────────────────────────────────
+
+/// Per-core context holding the reactor, provided ring, and waiting pool.
+///
+/// Replaces three separate thread-locals (`CURRENT_REACTOR`,
+/// `CURRENT_PROVIDED_RING`, `CURRENT_WAITING_POOL`) with a single raw
+/// pointer, eliminating ~10-20 ns of RefCell+Option overhead per I/O op
+/// (3 TLS lookups + 3 RefCell borrows → 1 TLS lookup + raw pointer deref).
+///
+/// # Safety
+///
+/// Single-threaded per core (!Send). The event loop releases the reactor
+/// before `run_ready()`, and tasks complete before the next event loop
+/// iteration, so no aliased &mut can occur.
+pub struct CoreContext {
+    pub reactor: UnsafeCell<Reactor>,
+    pub provided_ring: Rc<ProvidedBufRing>,
+    pub waiting_pool: SharedWaitingPool,
+}
+
+impl CoreContext {
+    /// Create a new CoreContext from its components.
+    pub fn new(
+        reactor: Reactor,
+        provided_ring: Rc<ProvidedBufRing>,
+        waiting_pool: SharedWaitingPool,
+    ) -> Self {
+        Self {
+            reactor: UnsafeCell::new(reactor),
+            provided_ring,
+            waiting_pool,
+        }
+    }
+
+}
+
 thread_local! {
-    // Thread-local reference to the current core's reactor.
-    // Set by the core thread before entering the event loop.
-    //
-    // Uses `Option` so the thread-local exists but is unset until the core initializes.
-    pub static CURRENT_REACTOR: std::cell::RefCell<Option<Reactor>> =
-        const { std::cell::RefCell::new(None) };
+    /// Single consolidated thread-local for per-core context.
+    /// Set via `install_core_context()`, cleared via `take_core_context()`.
+    static CORE_CTX: Cell<*mut CoreContext> = const { Cell::new(std::ptr::null_mut()) };
 }
 
 thread_local! {
     // Thread-local reference to the ring fd table (for cross-core messaging).
     pub static RING_FD_TABLE: std::cell::RefCell<Option<std::sync::Arc<RingFdTable>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+// ── Install / Take ──────────────────────────────────────────────────────────
+
+/// Install a `CoreContext` into the thread-local. Called once during core init.
+///
+/// Returns a raw pointer for direct event-loop use (avoids TLS lookups in
+/// the hot loop).
+pub fn install_core_context(ctx: Box<CoreContext>) -> *mut CoreContext {
+    let ptr = Box::into_raw(ctx);
+    CORE_CTX.with(|c| c.set(ptr));
+    ptr
+}
+
+/// Take the `CoreContext` back from the thread-local for controlled teardown.
+///
+/// Returns `None` if the context was never installed or already taken.
+pub fn take_core_context() -> Option<Box<CoreContext>> {
+    CORE_CTX.with(|c| {
+        let ptr = c.replace(std::ptr::null_mut());
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: ptr was created by Box::into_raw in install_core_context.
+            Some(unsafe { Box::from_raw(ptr) })
+        }
+    })
+}
+
+// ── Accessor functions ──────────────────────────────────────────────────────
+
+/// Access the reactor mutably. Replaces `CURRENT_REACTOR.with(|r| r.borrow_mut()...)`.
+///
+/// # Panics
+/// Panics if called outside a monterey core thread.
+#[inline]
+pub fn with_reactor_mut<R>(f: impl FnOnce(&mut Reactor) -> R) -> R {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        assert!(!ptr.is_null(), "with_reactor_mut: not on a monterey core thread");
+        // SAFETY: single-threaded, no aliased &mut — event loop releases before run_ready().
+        let reactor = unsafe { &mut *(*ptr).reactor.get() };
+        f(reactor)
+    })
+}
+
+/// Access the reactor immutably. Replaces `CURRENT_REACTOR.with(|r| r.borrow()...)`.
+///
+/// # Panics
+/// Panics if called outside a monterey core thread.
+#[inline]
+pub fn with_reactor<R>(f: impl FnOnce(&Reactor) -> R) -> R {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        assert!(!ptr.is_null(), "with_reactor: not on a monterey core thread");
+        // SAFETY: single-threaded.
+        let reactor = unsafe { &*(*ptr).reactor.get() };
+        f(reactor)
+    })
+}
+
+/// Try to access the reactor mutably, returning `None` if the context is not
+/// installed. Used in Drop impls where the runtime may be shutting down.
+#[inline]
+pub fn try_with_reactor_mut<R>(f: impl FnOnce(&mut Reactor) -> R) -> Option<R> {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: single-threaded.
+            let reactor = unsafe { &mut *(*ptr).reactor.get() };
+            Some(f(reactor))
+        }
+    })
+}
+
+/// Get the current core's provided buffer ring.
+///
+/// # Panics
+/// Panics if called outside a monterey core thread.
+#[inline]
+pub fn current_provided_ring() -> Rc<ProvidedBufRing> {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        assert!(!ptr.is_null(), "current_provided_ring: not on a monterey core thread");
+        // SAFETY: single-threaded, ptr is valid.
+        unsafe { (*ptr).provided_ring.clone() }
+    })
+}
+
+/// Get the current core's waiting buffer pool.
+///
+/// # Panics
+/// Panics if called outside a monterey core thread.
+#[inline]
+pub fn current_waiting_pool() -> SharedWaitingPool {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        assert!(!ptr.is_null(), "current_waiting_pool: not on a monterey core thread");
+        // SAFETY: single-threaded, ptr is valid.
+        unsafe { (*ptr).waiting_pool.clone() }
+    })
+}
+
+/// Acquire a buffer from the current core's waiting pool, suspending if
+/// the pool is exhausted until another task releases a buffer.
+#[inline]
+pub fn acquire_buf_async() -> monterey_buffers::AcquireFuture<FixedBufferPool> {
+    let pool = current_waiting_pool();
+    WaitingBufferPool::acquire_async(pool)
+}
+
+/// Get the current core's buffer pool as a type-erased `SharedBufferPool`.
+///
+/// This coerces `current_waiting_pool()` to `Rc<RefCell<dyn BufferPool>>`,
+/// sharing the same refcount so that `OwnedBuf::drop` dispatches through
+/// `WaitingBufferPool::release` and wakes waiters.
+///
+/// # Panics
+/// Panics if called outside a monterey core thread.
+#[inline]
+pub fn current_buf_pool() -> SharedBufferPool {
+    current_waiting_pool() as SharedBufferPool
+}
+
+/// Access the reactor mutably via a raw pointer (for the event loop hot path).
+///
+/// Skips the TLS lookup entirely when the pointer is already cached.
+///
+/// # Safety
+/// `ptr` must be a valid `*mut CoreContext` from `install_core_context()`.
+/// Caller must ensure no aliased &mut exists.
+#[inline]
+pub unsafe fn reactor_from_ptr(ptr: *mut CoreContext) -> &'static mut Reactor {
+    &mut *(*ptr).reactor.get()
+}
+
+/// Access the reactor immutably via a raw pointer.
+///
+/// # Safety
+/// `ptr` must be a valid `*mut CoreContext` from `install_core_context()`.
+#[inline]
+pub unsafe fn reactor_ref_from_ptr(ptr: *mut CoreContext) -> &'static Reactor {
+    &*(*ptr).reactor.get()
 }
