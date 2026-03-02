@@ -128,7 +128,7 @@ pub fn core_main(
     };
 
     // Pre-allocate scratch buffer for MSG_RING events — reused each turn.
-    let mut msg_events: Vec<(i32, u64)> = Vec::new();
+    let mut msg_events: Vec<(i32, u64)> = Vec::with_capacity(8);
 
     // 11. Event loop.
     loop {

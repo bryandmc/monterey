@@ -1,6 +1,6 @@
 //! CQE decoding, user_data encoding, and completion slot management.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::task::{Context, Poll, Waker};
 
@@ -68,15 +68,22 @@ pub fn decode_user_data(ud: u64) -> (OpType, SlotId) {
 
 /// A single entry in the completion slab.
 ///
-/// All fields use interior mutability (`Cell`/`RefCell`) so the slab can be
-/// accessed through `&self` — this avoids borrow conflicts between the reactor
-/// (which writes results during `dispatch_cqe`) and futures (which poll during
+/// All fields use interior mutability (`Cell`) so the slab can be accessed
+/// through `&self` — this avoids borrow conflicts between the reactor (which
+/// writes results during `dispatch_cqe`) and futures (which poll during
 /// `run_ready`).
+///
+/// The waker field uses `Cell<Option<Waker>>` instead of `RefCell` to eliminate
+/// runtime borrow-check overhead on the hot CQE dispatch path.  `Cell::take()`
+/// and `Cell::set()` compile to plain moves with no bookkeeping.
+///
+/// The pending queue uses `UnsafeCell` (safe: single-threaded, never re-entered)
+/// to avoid RefCell borrow overhead on the multi-shot CQE path.
 struct SlabEntry {
     /// CQE result, filled by `store_cqe()` (single-shot only).
     result: Cell<Option<(i32, u32)>>,
     /// Waker registered by the awaiting future.
-    waker: RefCell<Option<Waker>>,
+    waker: Cell<Option<Waker>>,
     /// Generation counter — incremented on each release.
     generation: Cell<u32>,
     /// Next free slot index (intrusive free list). `u32::MAX` = end of list.
@@ -86,7 +93,10 @@ struct SlabEntry {
     /// True = multi-shot mode (CQE queue); false = single-shot (inline result).
     multi: Cell<bool>,
     /// CQE queue for multi-shot operations. Only heap-allocates on first push.
-    pending: RefCell<VecDeque<RawCqe>>,
+    ///
+    /// SAFETY: accessed only from the owning core thread (single-threaded).
+    /// Never re-entered: store_cqe and poll_multi never call each other.
+    pending: std::cell::UnsafeCell<VecDeque<RawCqe>>,
     /// No more CQEs expected (multi-shot only). Set when `IORING_CQE_F_MORE` is absent.
     done: Cell<bool>,
 }
@@ -111,7 +121,7 @@ impl CompletionSlab {
         for i in 0..capacity {
             entries.push(SlabEntry {
                 result: Cell::new(None),
-                waker: RefCell::new(None),
+                waker: Cell::new(None),
                 generation: Cell::new(1), // Start at 1 so (index=0, gen=0) is never valid.
                 next_free: Cell::new(if i + 1 < capacity {
                     (i + 1) as u32
@@ -120,7 +130,7 @@ impl CompletionSlab {
                 }),
                 occupied: Cell::new(false),
                 multi: Cell::new(false),
-                pending: RefCell::new(VecDeque::new()),
+                pending: std::cell::UnsafeCell::new(VecDeque::new()),
                 done: Cell::new(false),
             });
         }
@@ -140,7 +150,7 @@ impl CompletionSlab {
         let entry = &self.entries[head as usize];
         self.free_head.set(entry.next_free.get());
         entry.result.set(None);
-        *entry.waker.borrow_mut() = None;
+        entry.waker.set(None);
         entry.occupied.set(true);
         entry.multi.set(false);
         entry.done.set(false);
@@ -159,7 +169,7 @@ impl CompletionSlab {
         let entry = &self.entries[head as usize];
         self.free_head.set(entry.next_free.get());
         entry.result.set(None);
-        *entry.waker.borrow_mut() = None;
+        entry.waker.set(None);
         entry.occupied.set(true);
         entry.multi.set(true);
         entry.done.set(false);
@@ -185,10 +195,11 @@ impl CompletionSlab {
         let next = entry.generation.get().wrapping_add(1);
         entry.generation.set(if next == 0 { 1 } else { next });
         entry.result.set(None);
-        entry.waker.borrow_mut().take();
+        entry.waker.set(None);
         entry.multi.set(false);
         entry.done.set(false);
-        entry.pending.borrow_mut().clear();
+        // SAFETY: single-threaded, not re-entered during release.
+        unsafe { (*entry.pending.get()).clear() };
         entry.next_free.set(self.free_head.get());
         self.free_head.set(id.index);
     }
@@ -208,14 +219,15 @@ impl CompletionSlab {
             return false;
         }
         if entry.multi.get() {
-            entry.pending.borrow_mut().push_back(*raw);
+            // SAFETY: single-threaded, store_cqe is never called re-entrantly.
+            unsafe { (*entry.pending.get()).push_back(*raw) };
             if !more {
                 entry.done.set(true);
             }
         } else {
             entry.result.set(Some((raw.result, raw.flags)));
         }
-        if let Some(w) = entry.waker.borrow_mut().take() {
+        if let Some(w) = entry.waker.take() {
             w.wake();
         }
         true
@@ -230,7 +242,7 @@ impl CompletionSlab {
         if let Some(r) = entry.result.get() {
             Poll::Ready(r)
         } else {
-            *entry.waker.borrow_mut() = Some(cx.waker().clone());
+            entry.waker.set(Some(cx.waker().clone()));
             Poll::Pending
         }
     }
@@ -243,19 +255,21 @@ impl CompletionSlab {
     pub fn poll_multi(&self, id: SlotId, cx: &mut Context<'_>) -> Poll<Option<RawCqe>> {
         let entry = &self.entries[id.index as usize];
         debug_assert!(entry.multi.get(), "poll_multi called on single-shot slot");
-        if let Some(cqe) = entry.pending.borrow_mut().pop_front() {
+        // SAFETY: single-threaded, poll_multi is never called re-entrantly.
+        let cqe = unsafe { (*entry.pending.get()).pop_front() };
+        if let Some(cqe) = cqe {
             return Poll::Ready(Some(cqe));
         }
         if entry.done.get() {
             return Poll::Ready(None);
         }
-        *entry.waker.borrow_mut() = Some(cx.waker().clone());
+        entry.waker.set(Some(cx.waker().clone()));
         Poll::Pending
     }
 
     /// Pre-register a waker without polling (used by timer submission).
     pub fn register_waker(&self, id: SlotId, waker: &Waker) {
-        *self.entries[id.index as usize].waker.borrow_mut() = Some(waker.clone());
+        self.entries[id.index as usize].waker.set(Some(waker.clone()));
     }
 }
 
