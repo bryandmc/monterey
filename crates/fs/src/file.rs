@@ -4,8 +4,8 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use monterey_buffers::{OwnedBuf, BufferRef, DetachedBuf, acquire_buf_async};
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_buffers::{OwnedBuf, BufferRef, DetachedBuf};
+use monterey_reactor::{FixedFd, with_reactor_mut, acquire_buf_async};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 /// Stack-allocated NUL-terminated path buffer.
@@ -132,10 +132,7 @@ async fn open_direct_fd(
     cpath: &CPath,
     raw_flags: i32,
 ) -> io::Result<FixedFd> {
-    let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::open: reactor not initialized");
-
+    let (fixed, slot_id) = with_reactor_mut(|reactor| -> io::Result<_> {
         let (fixed, dest) = reactor.alloc_fixed_slot()?;
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -156,8 +153,8 @@ async fn open_direct_fd(
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     if let Err(e) = check_io_result(result) {
         // Open failed — release the pre-allocated slot.
-        CURRENT_REACTOR.with(|r| {
-            r.borrow_mut().as_mut().unwrap().deregister_fixed_fd(fixed);
+        with_reactor_mut(|reactor| {
+            reactor.deregister_fixed_fd(fixed);
         });
         return Err(e);
     }
@@ -176,10 +173,7 @@ async fn open_direct_io(
     cpath: &CPath,
     raw_flags: i32,
 ) -> io::Result<FixedFd> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::open: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::OpenAt::new(
@@ -198,10 +192,7 @@ async fn open_direct_io(
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     let raw_fd = check_io_result(result)?;
 
-    let fixed = CURRENT_REACTOR.with(|r| -> io::Result<_> {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::open: reactor not initialized");
-
+    let fixed = with_reactor_mut(|reactor| -> io::Result<_> {
         let fixed = reactor.register_files_all(&[raw_fd])?[0];
 
         // Close the raw fd to free the process fd slot.
@@ -225,10 +216,7 @@ pub async fn read_direct(
     offset: u64,
     buf: OwnedBuf,
 ) -> io::Result<BufferRef> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("read_direct: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::ReadFixed::new(
@@ -258,10 +246,7 @@ pub async fn write_direct(
     offset: u64,
     buf: &OwnedBuf,
 ) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("write_direct: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::WriteFixed::new(
@@ -295,10 +280,7 @@ pub async fn write(
     offset: u64,
     data: &[u8],
 ) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::write: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Write::new(
@@ -333,10 +315,7 @@ pub async fn read_into(
     offset: u64,
     buf: &mut [u8],
 ) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::read_into: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Read::new(
@@ -371,10 +350,7 @@ pub async fn write_buf_n(
     len: u32,
 ) -> io::Result<usize> {
     assert!(len as usize <= buf.capacity(), "write_buf_n: len exceeds buffer capacity");
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::write_buf_n: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::WriteFixed::new(
@@ -411,10 +387,7 @@ pub async fn read_buf_n(
     len: u32,
 ) -> io::Result<usize> {
     assert!(len as usize <= buf.capacity(), "read_buf_n: len exceeds buffer capacity");
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::read_buf_n: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::ReadFixed::new(
@@ -446,10 +419,7 @@ pub async fn write_buf(
     offset: u64,
     buf: &OwnedBuf,
 ) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::write_buf: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::WriteFixed::new(
@@ -498,10 +468,7 @@ pub async fn read_buf(
     offset: u64,
     buf: OwnedBuf,
 ) -> io::Result<BufferRef> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::read: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::ReadFixed::new(
@@ -525,10 +492,7 @@ pub async fn read_buf(
 
 /// Buffered scatter read into multiple buffers (main ring).
 pub async fn readv(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::readv: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Readv::new(
@@ -550,10 +514,7 @@ pub async fn readv(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Resu
 
 /// O_DIRECT scatter read (IOPOLL ring if available, falls back to main ring).
 pub async fn readv_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::readv_direct: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Readv::new(
@@ -575,10 +536,7 @@ pub async fn readv_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> i
 
 /// Buffered gather write from multiple buffers (main ring).
 pub async fn writev(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::writev: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Writev::new(
@@ -600,10 +558,7 @@ pub async fn writev(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Res
 
 /// O_DIRECT gather write (IOPOLL ring if available, falls back to main ring).
 pub async fn writev_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::writev_direct: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Writev::new(
@@ -639,10 +594,7 @@ pub async fn write_provided(
     offset: u64,
     buf: DetachedBuf,
 ) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("write_provided: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::WriteFixed::new(
@@ -683,10 +635,7 @@ pub async fn fdatasync(fd: FixedFd) -> io::Result<()> {
 
 /// Close a fixed fd and deregister it from the reactor.
 pub async fn close(fd: FixedFd) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fs::close: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fd.index()))
@@ -700,9 +649,7 @@ pub async fn close(fd: FixedFd) -> io::Result<()> {
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
 
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().unwrap();
+    with_reactor_mut(|reactor| {
         reactor.deregister_fixed_fd(fd);
     });
 
@@ -713,10 +660,7 @@ fn submit_fsync(
     fd: FixedFd,
     datasync: bool,
 ) -> io::Result<monterey_reactor::SlotId> {
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fsync: reactor not initialized");
-
+    Ok(with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let flags = if datasync {
@@ -731,8 +675,8 @@ fn submit_fsync(
             .user_data(ud);
 
         reactor.push_sqe(sqe);
-        Ok(slot_id)
-    })
+        slot_id
+    }))
 }
 
 /// Pre-allocate or deallocate space for a file via `IORING_OP_FALLOCATE`.
@@ -745,10 +689,7 @@ fn submit_fsync(
 /// Critical for databases: pre-allocating WAL segments avoids fragmentation
 /// and ensures writes don't fail with ENOSPC mid-transaction.
 pub async fn fallocate(fd: FixedFd, offset: u64, len: u64, mode: i32) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fallocate: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Fallocate::new(
@@ -774,10 +715,7 @@ pub async fn fallocate(fd: FixedFd, offset: u64, len: u64, mode: i32) -> io::Res
 /// If `len` is smaller than the current size, excess data is discarded.
 /// If `len` is larger, the file is extended with zero bytes.
 pub async fn ftruncate(fd: FixedFd, len: u64) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("ftruncate: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Ftruncate::new(
@@ -804,10 +742,7 @@ pub async fn ftruncate(fd: FixedFd, len: u64) -> io::Result<()> {
 /// - `libc::POSIX_FADV_DONTNEED` — drop pages from cache (useful after scan).
 /// - `libc::POSIX_FADV_WILLNEED` — prefetch pages into cache.
 pub async fn fadvise(fd: FixedFd, offset: u64, len: u64, advice: i32) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("fadvise: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Fadvise::new(
@@ -843,10 +778,7 @@ pub async fn sync_file_range(
     len: u32,
     flags: u32,
 ) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("sync_file_range: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::SyncFileRange::new(

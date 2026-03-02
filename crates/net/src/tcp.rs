@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, with_reactor_mut};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 use crate::msg_pool::write_sockaddr;
@@ -115,10 +115,7 @@ pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
 
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("tcp_connect: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Connect::new(
@@ -149,10 +146,7 @@ pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
 ///
 /// Shared by TCP and UDP socket creation.
 pub(crate) async fn create_socket_direct(domain: i32, sock_type: i32) -> io::Result<FixedFd> {
-    let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("create_socket_direct: reactor not initialized");
-
+    let (fixed, slot_id) = with_reactor_mut(|reactor| -> io::Result<_> {
         let (fixed, dest) = reactor.alloc_fixed_slot()?;
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -175,8 +169,8 @@ pub(crate) async fn create_socket_direct(domain: i32, sock_type: i32) -> io::Res
     let (result, _) = YieldOnCompletion::new(slot_id).await;
     if let Err(e) = check_io_result(result) {
         // Socket creation failed — release the pre-allocated slot.
-        CURRENT_REACTOR.with(|r| {
-            r.borrow_mut().as_mut().unwrap().deregister_fixed_fd(fixed);
+        with_reactor_mut(|reactor| {
+            reactor.deregister_fixed_fd(fixed);
         });
         return Err(e);
     }
@@ -195,10 +189,7 @@ pub async fn setsockopt(
     optval: *const libc::c_void,
     optlen: u32,
 ) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("setsockopt: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::SetSockOpt::new(
@@ -222,10 +213,7 @@ pub async fn setsockopt(
 
 /// Bind a socket via io_uring IORING_OP_BIND.
 pub(crate) async fn submit_bind(fd: FixedFd, sockaddr: *const libc::sockaddr, addrlen: libc::socklen_t) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("submit_bind: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Bind::new(
@@ -247,10 +235,7 @@ pub(crate) async fn submit_bind(fd: FixedFd, sockaddr: *const libc::sockaddr, ad
 
 /// Listen on a socket via io_uring IORING_OP_LISTEN.
 async fn submit_listen(fd: FixedFd, backlog: u32) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("submit_listen: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Listen::new(
@@ -275,10 +260,7 @@ async fn submit_listen(fd: FixedFd, backlog: u32) -> io::Result<()> {
 /// discarded. Also releases the slot from local tracking.
 /// Used for error-path cleanup.
 pub(crate) fn close_fixed_fd_background(fd: FixedFd) {
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("close_fixed_fd_background: reactor not initialized");
-
+    with_reactor_mut(|reactor| {
         let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fd.index()))
             .build()
             .user_data(0);

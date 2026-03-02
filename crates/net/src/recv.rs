@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use monterey_buffers::ProvidedBufRef;
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, with_reactor_mut};
 use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_result};
 
 /// Start a multishot recv on a socket using the provided buffer ring.
@@ -13,10 +13,7 @@ use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_resu
 /// Returns a stream that yields a `ProvidedBufRef` per incoming message.
 /// Cancelled automatically when the `RecvStream` is dropped.
 pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
-    let (user_data, slot_id) = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("recv: reactor not initialized");
-
+    let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::RecvMulti::new(
@@ -39,10 +36,7 @@ pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
 
 /// Receive exactly one message (not multishot).
 pub async fn recv_once(fd: FixedFd, buf_group: u16) -> io::Result<ProvidedBufRef> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("recv_once: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Recv::new(
@@ -65,7 +59,7 @@ pub async fn recv_once(fd: FixedFd, buf_group: u16) -> io::Result<ProvidedBufRef
     // Extract the buffer ID from the CQE flags.
     let buf_id = (flags >> 16) as u16;
 
-    let ring = monterey_buffers::current_provided_ring();
+    let ring = monterey_reactor::current_provided_ring();
     Ok(ProvidedBufRef::from_cqe(ring, len, buf_id))
 }
 
@@ -96,7 +90,7 @@ impl RecvStream {
                 // The kernel puts the selected buffer ID in CQE flags bits 31..16.
                 let buf_id = (raw.flags >> 16) as u16;
 
-                let ring = monterey_buffers::current_provided_ring();
+                let ring = monterey_reactor::current_provided_ring();
                 Poll::Ready(Some(Ok(
                     ProvidedBufRef::from_cqe(ring, len, buf_id),
                 )))

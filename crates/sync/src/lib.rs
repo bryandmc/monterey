@@ -6,7 +6,7 @@
 //! - **Futex-backed primitives** (`FutexMutex`, `FutexCondvar`):
 //!   `Send + Sync`, kernel-mediated via `IORING_OP_FUTEX_WAIT`/`IORING_OP_FUTEX_WAKE`.
 
-use monterey_reactor::CURRENT_REACTOR;
+use monterey_reactor::with_reactor_mut;
 
 pub mod mutex;
 pub mod rwlock;
@@ -30,10 +30,7 @@ pub use futex_condvar::FutexCondvar;
 /// discarded by the reactor (fire-and-forget sentinel). This is used by
 /// `FutexMutex::unlock()` and `FutexCondvar::notify_one/all()`.
 fn futex_wake_io_uring(addr: *const u32, count: u64) {
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("futex_wake: not on a monterey core");
-
+    with_reactor_mut(|reactor| {
         let sqe = io_uring::opcode::FutexWake::new(
             addr,
             count,

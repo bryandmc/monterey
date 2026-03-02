@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use monterey_reactor::CURRENT_REACTOR;
+use monterey_reactor::with_reactor_mut;
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 use crate::file::CPath;
@@ -45,10 +45,7 @@ async fn rename_flags(old_path: &Path, new_path: &Path, flags: u32) -> io::Resul
     let old = CPath::new(old_path)?;
     let new = CPath::new(new_path)?;
 
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("rename: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::RenameAt::new(
@@ -74,10 +71,7 @@ async fn rename_flags(old_path: &Path, new_path: &Path, flags: u32) -> io::Resul
 pub async fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
     let p = CPath::new(path)?;
 
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("mkdir: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::MkDirAt::new(
@@ -110,10 +104,7 @@ pub async fn rmdir(path: &Path) -> io::Result<()> {
 }
 
 async fn submit_unlinkat(path: &CPath, flags: i32) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("unlinkat: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::UnlinkAt::new(
@@ -138,10 +129,7 @@ pub async fn statx(path: &Path, mask: StatxMask) -> io::Result<libc::statx> {
     let p = CPath::new(path)?;
     let mut stat: libc::statx = unsafe { std::mem::zeroed() };
 
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("statx: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Statx::new(
@@ -174,9 +162,7 @@ pub async fn dirsync(path: &Path) -> io::Result<()> {
     crate::file::fsync(fd).await?;
 
     // Close the directory fd.
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("dirsync: reactor not initialized");
+    with_reactor_mut(|reactor| {
         let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fd.index()))
             .build()
             .user_data(0);

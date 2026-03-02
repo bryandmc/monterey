@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use monterey_reactor::{CURRENT_REACTOR, OpType};
+use monterey_reactor::{with_reactor_mut, OpType};
 use monterey_reactor::submit::YieldOnCompletion;
 
 use crate::futex_mutex::FutexMutexGuard;
@@ -37,10 +37,7 @@ impl FutexCondvar {
         // `futex_word` and calls FUTEX_WAKE. If the word already differs from
         // `seq` (signal came before we slept), the SQE completes immediately
         // with -EAGAIN — the re-lock below handles that correctly.
-        let slot_id = CURRENT_REACTOR.with(|r| {
-            let mut guard = r.borrow_mut();
-            let reactor = guard.as_mut().expect("FutexCondvar::wait: not on a monterey core");
-
+        let slot_id = with_reactor_mut(|reactor| {
             let (ud, slot_id) = reactor.alloc_completion(OpType::FutexWait);
 
             let sqe = io_uring::opcode::FutexWait::new(

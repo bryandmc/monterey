@@ -2,7 +2,7 @@
 
 use std::io;
 
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, with_reactor_mut};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 /// How to shut down a socket.
@@ -25,10 +25,7 @@ impl Shutdown {
 
 /// Gracefully shut down a socket via `IORING_OP_SHUTDOWN`.
 pub async fn shutdown(fd: FixedFd, how: Shutdown) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("shutdown: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Shutdown::new(
@@ -49,10 +46,7 @@ pub async fn shutdown(fd: FixedFd, how: Shutdown) -> io::Result<()> {
 
 /// Close a fixed fd and deregister it from the reactor.
 pub async fn close(fd: FixedFd) -> io::Result<()> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("close: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fd.index()))
@@ -68,9 +62,7 @@ pub async fn close(fd: FixedFd) -> io::Result<()> {
 
     // Release the slot from our local tracking table. The kernel has already
     // removed the fd from its fixed file table as part of the close.
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().unwrap();
+    with_reactor_mut(|reactor| {
         reactor.deregister_fixed_fd(fd);
     });
 

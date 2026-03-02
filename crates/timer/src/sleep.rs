@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use monterey_reactor::{SlotId, TimespecIdx, instant_to_timespec, CURRENT_REACTOR};
+use monterey_reactor::{SlotId, TimespecIdx, instant_to_timespec, with_reactor_mut, with_reactor, try_with_reactor_mut};
 
 /// State machine for a sleep future.
 enum SleepState {
@@ -42,29 +42,22 @@ impl Future for SleepFuture {
             SleepState::NotStarted => {
                 let deadline = self.deadline;
                 let ts = instant_to_timespec(deadline);
-                let (user_data, slot_id, ts_idx) = CURRENT_REACTOR.with(|r| {
-                    r.borrow_mut()
-                        .as_mut()
-                        .expect("sleep called outside of a monterey runtime")
-                        .submit_timeout(ts, cx.waker())
+                let (user_data, slot_id, ts_idx) = with_reactor_mut(|reactor| {
+                    reactor.submit_timeout(ts, cx.waker())
                 });
                 self.state = SleepState::Waiting { user_data, slot_id, ts_idx };
                 Poll::Pending
             }
 
             SleepState::Waiting { slot_id, ts_idx, .. } => {
-                let result = CURRENT_REACTOR.with(|r| {
-                    let guard = r.borrow();
-                    let reactor = guard.as_ref().unwrap();
+                let result = with_reactor(|reactor| {
                     reactor.slab().poll(*slot_id, cx)
                 });
                 match result {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(_) => {
                         let ts_idx = *ts_idx;
-                        CURRENT_REACTOR.with(|r| {
-                            let mut guard = r.borrow_mut();
-                            let reactor = guard.as_mut().unwrap();
+                        with_reactor_mut(|reactor| {
                             reactor.slab().release(*slot_id);
                             reactor.release_timespec(ts_idx);
                         });
@@ -84,13 +77,9 @@ impl Drop for SleepFuture {
         // If a timer SQE is in flight, cancel it so the kernel doesn't post
         // a spurious CQE for a slot that no longer exists.
         if let SleepState::Waiting { user_data, ts_idx, .. } = self.state {
-            CURRENT_REACTOR.with(|r| {
-                if let Ok(mut guard) = r.try_borrow_mut() {
-                    if let Some(reactor) = guard.as_mut() {
-                        reactor.cancel_op(user_data);
-                        reactor.release_timespec(ts_idx);
-                    }
-                }
+            try_with_reactor_mut(|reactor| {
+                reactor.cancel_op(user_data);
+                reactor.release_timespec(ts_idx);
             });
         }
     }

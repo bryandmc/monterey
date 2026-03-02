@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use monterey_buffers::{SharedBufferPool, current_buf_pool};
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_buffers::SharedBufferPool;
+use monterey_reactor::{FixedFd, with_reactor_mut, current_buf_pool};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 use crate::command::{NvmeCommand, NVME_IOCTL_ADMIN_CMD};
@@ -42,10 +42,7 @@ impl NvmeDevice {
         let path_cstr = std::ffi::CString::new(path.to_str().unwrap())
             .map_err(|e| NvmeError::KernelError(std::io::Error::other(e)))?;
 
-        let slot_id = CURRENT_REACTOR.with(|r| {
-            let mut guard = r.borrow_mut();
-            let reactor = guard.as_mut().expect("NvmeDevice::open: reactor not initialized");
-
+        let slot_id = with_reactor_mut(|reactor| {
             let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
             let sqe = io_uring::opcode::OpenAt::new(
@@ -65,11 +62,8 @@ impl NvmeDevice {
             .map_err(NvmeError::KernelError)?;
 
         // Register as a fixed fd with the reactor.
-        let fixed_fd = CURRENT_REACTOR.with(|r| {
-            r.borrow_mut()
-                .as_mut()
-                .expect("NvmeDevice::open: reactor not initialized")
-                .register_files_all(&[raw_fd])
+        let fixed_fd = with_reactor_mut(|reactor| {
+            reactor.register_files_all(&[raw_fd])
         })
         .map_err(NvmeError::KernelError)?[0];
 

@@ -14,7 +14,7 @@ use io_uring::squeue;
 
 use crate::cqe::SlotId;
 use crate::ring::Reactor;
-use crate::CURRENT_REACTOR;
+use crate::{with_reactor, with_reactor_mut, try_with_reactor_mut};
 
 /// Accumulated SQE data for a linked chain.
 /// Holds no reference to the Reactor — safe to build across any scope.
@@ -93,9 +93,7 @@ impl Future for ChainFuture {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        CURRENT_REACTOR.with(|r| {
-            let guard = r.borrow();
-            let reactor = guard.as_ref().expect("ChainFuture polled outside monterey runtime");
+        with_reactor(|reactor| {
             let slab = reactor.slab();
 
             let mut results = Vec::with_capacity(this.slots.len());
@@ -138,13 +136,9 @@ impl Drop for ChainFuture {
             return;
         }
         // Cancel in-flight operations and release slab slots.
-        CURRENT_REACTOR.with(|r| {
-            if let Ok(mut guard) = r.try_borrow_mut() {
-                if let Some(ref mut reactor) = *guard {
-                    for &ud in &self.user_datas {
-                        reactor.cancel_op(ud);
-                    }
-                }
+        try_with_reactor_mut(|reactor| {
+            for &ud in &self.user_datas {
+                reactor.cancel_op(ud);
             }
         });
     }
@@ -168,12 +162,10 @@ impl std::error::Error for ChainError {}
 
 /// Submit a linked chain via the current core's reactor.
 ///
-/// Wraps the CURRENT_REACTOR thread-local access so callers don't need
+/// Wraps the with_reactor_mut access so callers don't need
 /// to touch TLS directly. Used internally by `IoChain` and benchmarks.
 pub fn submit_linked_chain(chain: LinkedChain) -> ChainFuture {
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("submit_linked_chain: not on monterey core");
+    with_reactor_mut(|reactor| {
         chain.submit(reactor)
     })
 }

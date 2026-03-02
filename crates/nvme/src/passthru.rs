@@ -1,7 +1,7 @@
 //! NVMe passthrough submission via `IORING_OP_URING_CMD`.
 
-use monterey_buffers::{OwnedBuf, BufferRef, acquire_buf_async};
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_buffers::{OwnedBuf, BufferRef};
+use monterey_reactor::{FixedFd, with_reactor_mut, acquire_buf_async};
 use monterey_reactor::submit::YieldOnCompletion;
 
 use crate::command::{NvmeCommand, NVME_URING_CMD_IO, NVME_URING_CMD_ADMIN};
@@ -29,10 +29,7 @@ async fn nvme_passthru_inner(
         cmd.data_len = b.capacity() as u32;
     }
 
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("nvme_passthru: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         // Copy the NvmeCommand into a fixed 80-byte array for UringCmd80.

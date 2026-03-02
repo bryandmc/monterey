@@ -14,7 +14,7 @@ use io_uring::types::{
 };
 
 use monterey_buffers::{aligned::mmap_anonymous, HugePages};
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, with_reactor_mut};
 use monterey_reactor::submit::MultiCompletion;
 
 /// Configuration for zero-copy receive.
@@ -329,10 +329,7 @@ impl ZcRxStream {
 /// Returns a stream that yields `ZcRxBuf` per incoming data chunk.
 /// The socket must be connected to a flow steered to the IFQ's Rx queue.
 pub fn recv_zc(fd: FixedFd, ifq: &ZcRxIfq) -> ZcRxStream {
-    let (user_data, slot_id) = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("recv_zc: reactor not initialized");
-
+    let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::RecvZc::new(

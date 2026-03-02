@@ -3,7 +3,7 @@
 use std::io;
 use std::net::SocketAddr;
 
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, with_reactor_mut, try_with_reactor_mut};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 use crate::accept::parse_sockaddr;
@@ -36,10 +36,7 @@ pub async fn udp_connect(fd: FixedFd, addr: SocketAddr) -> io::Result<()> {
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
 
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("udp_connect: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Connect::new(
@@ -68,10 +65,7 @@ pub async fn send_to(
     // Allocate msghdr + iovec + sockaddr from the pre-allocated pool (zero heap allocs).
     let (msg_idx, msg_ptr) = MSG_POOL.with(|p| p.borrow_mut().alloc_send(data, addr));
 
-    let (slot_id, user_data) = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send_to: reactor not initialized");
-
+    let (slot_id, user_data) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::SendMsg::new(
@@ -110,10 +104,7 @@ pub async fn recv_from(
     // Allocate msghdr + iovec + sockaddr_storage from the pool (zero extra allocs).
     let (msg_idx, msg_ptr) = MSG_POOL.with(|p| p.borrow_mut().alloc_recv(buf));
 
-    let (slot_id, user_data) = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("recv_from: reactor not initialized");
-
+    let (slot_id, user_data) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::RecvMsg::new(
@@ -184,12 +175,8 @@ impl Drop for MsgGuard {
             return;
         }
         // Cancel the in-flight SQE.
-        CURRENT_REACTOR.with(|r| {
-            if let Ok(mut guard) = r.try_borrow_mut() {
-                if let Some(reactor) = guard.as_mut() {
-                    reactor.cancel_op(self.user_data);
-                }
-            }
+        try_with_reactor_mut(|reactor| {
+            reactor.cancel_op(self.user_data);
         });
         // Pool entry is intentionally NOT released — leaked to prevent
         // the kernel from accessing recycled memory during async cancel.

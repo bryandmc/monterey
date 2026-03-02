@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::cqe::SlotId;
-use crate::CURRENT_REACTOR;
+use crate::{with_reactor, try_with_reactor_mut, with_reactor_mut};
 
 /// A future that yields once and resolves when the associated CQE arrives.
 ///
@@ -31,9 +31,7 @@ impl Future for YieldOnCompletion {
     type Output = (i32, u32); // (cqe.result, cqe.flags)
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        CURRENT_REACTOR.with(|r| {
-            let guard = r.borrow();
-            let reactor = guard.as_ref().expect("YieldOnCompletion polled outside monterey runtime");
+        with_reactor(|reactor| {
             let result = reactor.slab().poll(self.slot_id, cx);
             if result.is_ready() {
                 reactor.slab().release(self.slot_id);
@@ -49,16 +47,12 @@ impl Drop for YieldOnCompletion {
         // future was dropped before completion). The generation check inside
         // `release()` makes this a no-op if already released (by poll or
         // cancel_op).
-        CURRENT_REACTOR.with(|r| {
-            if let Ok(guard) = r.try_borrow() {
-                if let Some(reactor) = guard.as_ref() {
-                    reactor.slab().release(self.slot_id);
-                }
-            }
-            // If try_borrow fails (reactor mutably borrowed during shutdown),
-            // the slot will be orphaned — acceptable since the runtime is
-            // shutting down and the slab is about to be dropped.
-        });
+        //
+        // If the context is gone (runtime shutting down), the slot will be
+        // orphaned — acceptable since the slab is about to be dropped.
+        if let Some(()) = try_with_reactor_mut(|reactor| {
+            reactor.slab().release(self.slot_id);
+        }) {}
     }
 }
 
@@ -82,9 +76,7 @@ impl MultiCompletion {
     /// Returns `Ready(Some(cqe))` if a CQE is available, `Ready(None)` if the
     /// operation is complete, or `Pending` if waiting for more CQEs.
     pub fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<crate::cqe::RawCqe>> {
-        CURRENT_REACTOR.with(|r| {
-            let guard = r.borrow();
-            let reactor = guard.as_ref().expect("MultiCompletion polled outside monterey runtime");
+        with_reactor(|reactor| {
             reactor.slab().poll_multi(self.slot_id, cx)
         })
     }
@@ -97,12 +89,8 @@ impl MultiCompletion {
 
 impl Drop for MultiCompletion {
     fn drop(&mut self) {
-        CURRENT_REACTOR.with(|r| {
-            if let Ok(mut guard) = r.try_borrow_mut() {
-                if let Some(reactor) = guard.as_mut() {
-                    reactor.cancel_op(self.user_data);
-                }
-            }
+        try_with_reactor_mut(|reactor| {
+            reactor.cancel_op(self.user_data);
         });
     }
 }
@@ -113,9 +101,7 @@ impl Drop for MultiCompletion {
 /// the CQE. Returns `(result, flags)` on success. For linked chains of
 /// multiple SQEs, use [`LinkedChain`](crate::LinkedChain) instead.
 pub async fn submit_sqe(sqe: io_uring::squeue::Entry) -> std::io::Result<(i32, u32)> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("submit_sqe: not on monterey core");
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(crate::cqe::OpType::Io);
         reactor.push_sqe(sqe.user_data(ud));
         slot_id

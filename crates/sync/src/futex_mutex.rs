@@ -8,7 +8,7 @@ use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use monterey_reactor::{CURRENT_REACTOR, OpType};
+use monterey_reactor::{with_reactor_mut, OpType};
 use monterey_reactor::submit::YieldOnCompletion;
 
 use crate::futex_wake_io_uring;
@@ -87,10 +87,7 @@ impl<T> FutexMutex<T> {
 /// wakes the SQE (via FUTEX_WAKE) when the futex word changes from `expected`.
 /// A spurious wake-up (result = -EAGAIN) is normal — callers must re-check.
 async fn futex_wait_io_uring(addr: *const u32, expected: u32) {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("futex_wait: not on a monterey core");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(OpType::FutexWait);
 
         let sqe = io_uring::opcode::FutexWait::new(

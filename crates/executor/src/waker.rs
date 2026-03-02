@@ -16,7 +16,7 @@ use std::task::{RawWaker, RawWakerVTable, Waker};
 use crate::task::TaskId;
 use crate::CORE_ID;
 
-use monterey_reactor::{CURRENT_REACTOR, RING_FD_TABLE};
+use monterey_reactor::{try_with_reactor_mut, RING_FD_TABLE};
 
 // ── Thread-local wake queue ───────────────────────────────────────────────────
 
@@ -95,11 +95,8 @@ fn do_wake(ptr: *const ()) {
             let table_ref = table.borrow();
             if let Some(table) = table_ref.as_ref() {
                 let target_fd = table.get(home_core);
-                CURRENT_REACTOR.with(|reactor| {
-                    let mut reactor_ref = reactor.borrow_mut();
-                    if let Some(reactor) = reactor_ref.as_mut() {
-                        reactor.send_msg(target_fd, 1, task_id.0 as u64);
-                    }
+                try_with_reactor_mut(|reactor| {
+                    reactor.send_msg(target_fd, 1, task_id.0 as u64);
                 });
             }
         });

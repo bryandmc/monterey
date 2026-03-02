@@ -8,19 +8,6 @@ use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
-/// Get the current core's shared buffer pool (type-erased).
-///
-/// Clones the `Rc` from [`CURRENT_WAITING_POOL`](crate::waiting::CURRENT_WAITING_POOL)
-/// and coerces it to `dyn BufferPool`. The coerced fat-pointer `Rc` shares
-/// the same refcount, so `OwnedBuf::drop` dispatches through
-/// `WaitingBufferPool::release` and wakes waiters.
-///
-/// # Panics
-/// Panics if called outside a monterey core thread.
-pub fn current_buf_pool() -> SharedBufferPool {
-    crate::waiting::current_waiting_pool() as SharedBufferPool
-}
-
 /// Type-erased, ref-counted pool handle.
 /// Used throughout the runtime to share a pool between the reactor and I/O handles.
 pub type SharedBufferPool = Rc<RefCell<dyn BufferPool>>;

@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, with_reactor_mut};
 use monterey_reactor::submit::{MultiCompletion, check_io_result};
 
 use crate::msg_pool::MSG_POOL;
@@ -70,10 +70,7 @@ impl fmt::Debug for LazySocketAddr {
 /// into the fixed file table — no `register_files()` syscall per connection.
 /// Cancelled automatically when the `AcceptStream` is dropped.
 pub fn accept(listener: FixedFd) -> AcceptStream {
-    let (user_data, slot_id) = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("accept: reactor not initialized");
-
+    let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::AcceptMulti::new(
@@ -102,10 +99,7 @@ pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAd
     let (msg_idx, addr_ptr, len_ptr) =
         MSG_POOL.with(|p| p.borrow_mut().alloc_accept());
 
-    let (fixed, slot_id) = CURRENT_REACTOR.with(|r| -> io::Result<_> {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("accept_once: reactor not initialized");
-
+    let (fixed, slot_id) = with_reactor_mut(|reactor| -> io::Result<_> {
         let (fixed, dest) = reactor.alloc_fixed_slot()?;
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -125,8 +119,8 @@ pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAd
     let (result, _flags) = monterey_reactor::submit::YieldOnCompletion::new(slot_id).await;
     if let Err(e) = check_io_result(result) {
         // Accept failed — release the pre-allocated slot.
-        CURRENT_REACTOR.with(|r| {
-            r.borrow_mut().as_mut().unwrap().deregister_fixed_fd(fixed);
+        with_reactor_mut(|reactor| {
+            reactor.deregister_fixed_fd(fixed);
         });
         MSG_POOL.with(|p| p.borrow_mut().release(msg_idx));
         return Err(e);
@@ -204,11 +198,8 @@ impl AcceptStream {
                 let slot_index = raw.result as u32;
 
                 // Sync our local tracking with the kernel's allocation.
-                CURRENT_REACTOR.with(|r| {
-                    r.borrow_mut()
-                        .as_mut()
-                        .unwrap()
-                        .mark_slot_occupied(slot_index);
+                with_reactor_mut(|reactor| {
+                    reactor.mark_slot_occupied(slot_index);
                 });
 
                 let fixed = FixedFd(slot_index);

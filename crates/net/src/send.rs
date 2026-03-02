@@ -3,7 +3,7 @@
 use std::io;
 
 use monterey_buffers::{BufferRef, OwnedBuf};
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, with_reactor_mut};
 use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_result};
 
 const IORING_CQE_F_MORE: u32 = 1 << 1;
@@ -24,10 +24,7 @@ const IORING_SEND_ZC_REPORT_USAGE: u16 = 1;
 /// pinned via `IORING_REGISTER_BUFFERS`. Use this when sending data that
 /// is already in a registered buffer (e.g. from [`monterey_fs::read`]).
 pub async fn send_fixed(fd: FixedFd, data: &BufferRef) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send_fixed: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::WriteFixed::new(
@@ -53,10 +50,7 @@ pub async fn send_fixed(fd: FixedFd, data: &BufferRef) -> io::Result<usize> {
 /// from [`monterey_fs::read`]), use [`send_fixed`] instead to avoid
 /// `copy_from_user` overhead.
 pub async fn send(fd: FixedFd, data: &[u8]) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Send::new(
@@ -84,10 +78,7 @@ pub async fn send(fd: FixedFd, data: &[u8]) -> io::Result<usize> {
 /// Uses a multi-shot slab slot so both CQEs (completion + notification) are
 /// correctly captured even when they arrive in the same CQE batch.
 pub async fn send_zc(fd: FixedFd, data: &OwnedBuf) -> io::Result<usize> {
-    let multi = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send_zc: reactor not initialized");
-
+    let multi = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::SendZc::new(
@@ -136,10 +127,7 @@ pub struct ZcSendResult {
 /// Uses a multi-shot slab slot so both CQEs (completion + notification) are
 /// correctly captured even when they arrive in the same CQE batch.
 pub async fn send_zc_report(fd: FixedFd, data: &OwnedBuf) -> io::Result<ZcSendResult> {
-    let multi = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("send_zc_report: reactor not initialized");
-
+    let multi = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         // IORING_SEND_ZC_REPORT_USAGE is encoded in the SQE's `ioprio` field.

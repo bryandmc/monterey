@@ -2,7 +2,7 @@
 
 use std::io;
 
-use monterey_reactor::{FixedFd, CURRENT_REACTOR};
+use monterey_reactor::{FixedFd, with_reactor_mut};
 use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 /// Flags for splice and tee operations.
@@ -33,10 +33,7 @@ pub async fn pipe() -> io::Result<(FixedFd, FixedFd)> {
     let mut fds = [0i32; 2];
 
     // Create pipe via io_uring IORING_OP_PIPE with direct fd installation.
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("pipe: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         // O_CLOEXEC is omitted: direct fds bypass the process fd table,
@@ -55,9 +52,7 @@ pub async fn pipe() -> io::Result<(FixedFd, FixedFd)> {
 
     // With auto_target(), the kernel wrote the fixed file table indices
     // into the fds array. Sync our local tracking.
-    CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("pipe: reactor not initialized");
+    with_reactor_mut(|reactor| {
         reactor.mark_slot_occupied(fds[0] as u32);
         reactor.mark_slot_occupied(fds[1] as u32);
     });
@@ -79,10 +74,7 @@ pub async fn splice(
     let off_in_val = off_in.map(|v| v as i64).unwrap_or(-1);
     let off_out_val = off_out.map(|v| v as i64).unwrap_or(-1);
 
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("splice: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Splice::new(
@@ -113,10 +105,7 @@ pub async fn tee(
     len: usize,
     flags: SpliceFlags,
 ) -> io::Result<usize> {
-    let slot_id = CURRENT_REACTOR.with(|r| {
-        let mut guard = r.borrow_mut();
-        let reactor = guard.as_mut().expect("tee: reactor not initialized");
-
+    let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::Tee::new(
