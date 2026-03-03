@@ -12,6 +12,18 @@ use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_resu
 ///
 /// Returns a stream that yields a `ProvidedBufRef` per incoming message.
 /// Cancelled automatically when the `RecvStream` is dropped.
+///
+/// # Examples
+///
+/// ```ignore
+/// let mut stream = recv(fd, 0);
+/// while let Some(Ok(buf)) = futures::future::poll_fn(|cx| {
+///     Pin::new(&mut stream).poll_next(cx)
+/// }).await {
+///     let data: &[u8] = buf.as_slice();
+///     // buf recycled to provided ring on drop
+/// }
+/// ```
 pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
     let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);

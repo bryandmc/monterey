@@ -18,6 +18,14 @@ struct Inner<T> {
 }
 
 /// Create a oneshot channel. The sender can send exactly one value.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (tx, rx) = oneshot::<u64>();
+/// tx.send(42).unwrap();
+/// let val = rx.await.unwrap();
+/// ```
 pub fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
     let inner = Rc::new(Inner {
         value: Cell::new(None),

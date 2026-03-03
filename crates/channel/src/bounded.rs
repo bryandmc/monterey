@@ -22,6 +22,14 @@ struct Inner<T> {
 
 /// Create a bounded MPSC channel with the given capacity.
 /// Both halves are `!Send` — they can only be used on the core that created them.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (tx, rx) = bounded::<u64>(16);
+/// tx.send(42).await.unwrap();
+/// let val = rx.recv().await.unwrap();
+/// ```
 pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let inner = Rc::new(RefCell::new(Inner {
         queue: VecDeque::with_capacity(capacity.min(64)),

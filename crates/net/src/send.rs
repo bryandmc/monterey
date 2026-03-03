@@ -48,6 +48,12 @@ pub async fn send_fixed(fd: FixedFd, data: &BufferRef) -> io::Result<usize> {
 /// Takes a plain byte slice. For data already in a registered buffer (e.g.
 /// from [`monterey_fs::read`]), use [`send_fixed`] instead to avoid
 /// `copy_from_user` overhead.
+///
+/// # Examples
+///
+/// ```ignore
+/// send(fd, b"hello").await?;
+/// ```
 pub async fn send(fd: FixedFd, data: &[u8]) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);

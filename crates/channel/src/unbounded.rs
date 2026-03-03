@@ -20,6 +20,14 @@ struct Inner<T> {
 }
 
 /// Create an unbounded MPSC channel. Both halves are `!Send`.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (tx, rx) = unbounded::<String>();
+/// tx.send("hello".into()).unwrap();
+/// let msg = rx.recv().await.unwrap();
+/// ```
 pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
     let inner = Rc::new(RefCell::new(Inner {
         queue: VecDeque::new(),

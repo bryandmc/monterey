@@ -89,6 +89,12 @@ impl Drop for SleepFuture {
 ///
 /// Submits an `IORING_OP_TIMEOUT` SQE with an absolute `CLOCK_MONOTONIC`
 /// deadline. The task is woken when the kernel fires the timer.
+///
+/// # Examples
+///
+/// ```ignore
+/// sleep(Duration::from_millis(100)).await;
+/// ```
 pub fn sleep(duration: Duration) -> SleepFuture {
     SleepFuture {
         deadline: Instant::now() + duration,

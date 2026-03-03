@@ -66,6 +66,13 @@ pub async fn tcp_listen_reuseport(addr: SocketAddr, backlog: u32) -> io::Result<
 /// all via io_uring with direct file descriptors. The socket is installed
 /// directly into the fixed file table — no process fd is allocated.
 /// Returns a fixed fd ready for `accept()` / `accept_once()`.
+///
+/// # Examples
+///
+/// ```ignore
+/// let listener = tcp_listen("127.0.0.1:8080".parse()?, 1024).await?;
+/// let (conn, peer) = accept_once(listener).await?;
+/// ```
 pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
     let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
     let fixed = create_socket_direct(domain, libc::SOCK_STREAM).await?;
@@ -107,6 +114,13 @@ pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
 ///
 /// Internally: `socket()` → async `IORING_OP_CONNECT`.
 /// Uses direct fd installation — no process fd is allocated.
+///
+/// # Examples
+///
+/// ```ignore
+/// let fd = tcp_connect("10.0.0.1:9090".parse()?).await?;
+/// send(fd, b"hello").await?;
+/// ```
 pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
     let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
     let fixed = create_socket_direct(domain, libc::SOCK_STREAM).await?;

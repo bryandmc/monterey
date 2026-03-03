@@ -126,6 +126,13 @@ where
 /// Spawn a future on a specific core at NORMAL priority.
 ///
 /// Requires `Send` because the future and its result cross a thread boundary.
+///
+/// # Examples
+///
+/// ```ignore
+/// let handle = spawn_on(1, async { "computed on core 1" });
+/// let result = handle.await;  // Some("computed on core 1")
+/// ```
 pub fn spawn_on<F, T>(core_id: usize, future: F) -> RemoteJoinHandle<T>
 where
     F: Future<Output = T> + Send + 'static,

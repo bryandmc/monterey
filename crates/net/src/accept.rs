@@ -69,6 +69,17 @@ impl fmt::Debug for LazySocketAddr {
 /// Uses `allocate_file_index(true)` so accepted fds are installed directly
 /// into the fixed file table — no `register_files()` syscall per connection.
 /// Cancelled automatically when the `AcceptStream` is dropped.
+///
+/// # Examples
+///
+/// ```ignore
+/// let mut stream = accept(listener);
+/// while let Some(Ok((fd, peer))) = futures::future::poll_fn(|cx| {
+///     Pin::new(&mut stream).poll_next(cx)
+/// }).await {
+///     spawn(handle_connection(fd));
+/// }
+/// ```
 pub fn accept(listener: FixedFd) -> AcceptStream {
     let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
@@ -95,6 +106,13 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
 /// Uses direct fd installation — the accepted socket is installed directly
 /// into the fixed file table. The peer address is filled by the kernel via
 /// the Accept SQE's addr/addrlen parameters at zero extra cost.
+///
+/// # Examples
+///
+/// ```ignore
+/// let (conn_fd, peer) = accept_once(listener).await?;
+/// println!("connection from {peer}");
+/// ```
 pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAddr)> {
     let (msg_idx, addr_ptr, len_ptr) =
         MSG_POOL.with(|p| p.borrow_mut().alloc_accept());

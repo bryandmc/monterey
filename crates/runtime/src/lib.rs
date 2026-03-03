@@ -156,6 +156,13 @@ pub enum MsgType {
 /// The message is delivered via `IORING_OP_MSG_RING` and dispatched to the
 /// handler registered with [`on_app_message`] on the target core.
 ///
+/// # Examples
+///
+/// ```ignore
+/// // Send a counter value to core 0
+/// send_to_core(0, 42);
+/// ```
+///
 /// # Panics
 /// Panics if called outside a monterey runtime thread.
 pub fn send_to_core(core_id: usize, message: u64) {
@@ -174,6 +181,15 @@ pub fn send_to_core(core_id: usize, message: u64) {
 /// Called during core initialization. The handler receives 64-bit payloads
 /// sent via [`send_to_core`].
 ///
+/// # Examples
+///
+/// ```ignore
+/// // In init_fn:
+/// on_app_message(|msg| {
+///     println!("core {} received: {msg}", current_core_id());
+/// });
+/// ```
+///
 /// # Panics
 /// Panics if called outside a monterey runtime thread.
 pub fn on_app_message(handler: impl Fn(u64) + 'static) {
@@ -191,6 +207,12 @@ pub fn on_app_message(handler: impl Fn(u64) + 'static) {
 /// If no handler is registered, the message is dropped without leaking.
 ///
 /// For multiple message types, use an enum as `T`.
+///
+/// # Examples
+///
+/// ```ignore
+/// send_typed::<String>(1, "hello from core 0".into());
+/// ```
 ///
 /// # Panics
 /// Panics if called outside a monterey runtime thread.
@@ -243,6 +265,13 @@ pub fn on_typed_message<T: Send + 'static>(handler: impl Fn(T) + 'static) {
 // ── Utility ───────────────────────────────────────────────────────────────────
 
 /// Returns the current core's 0-based index within the runtime.
+///
+/// # Examples
+///
+/// ```ignore
+/// let id = current_core_id();
+/// println!("running on core {id}");
+/// ```
 pub fn current_core_id() -> usize {
     monterey_executor::CORE_ID.with(|id| id.get())
 }
@@ -250,6 +279,14 @@ pub fn current_core_id() -> usize {
 /// Returns the number of cores in the running runtime.
 ///
 /// Returns 1 if called outside a runtime thread (e.g., during startup).
+///
+/// # Examples
+///
+/// ```ignore
+/// for target in 0..core_count() {
+///     send_to_core(target, 0xDEAD);
+/// }
+/// ```
 pub fn core_count() -> usize {
     RING_FD_TABLE.with(|t| {
         t.borrow()
@@ -262,10 +299,31 @@ pub fn core_count() -> usize {
 // ── Runtime lifecycle ─────────────────────────────────────────────────────────
 
 /// Configuration for the monterey runtime.
+///
+/// # Examples
+///
+/// ```ignore
+/// use monterey::{Runtime, RuntimeConfig, spawn, current_core_id};
+/// use std::sync::Arc;
+///
+/// let config = RuntimeConfig {
+///     core_count: 4,
+///     init_fn: Some(Arc::new(|| {
+///         if current_core_id() == 0 {
+///             spawn(async { /* accept connections */ });
+///         }
+///     })),
+///     ..RuntimeConfig::default()
+/// };
+/// let (_handle, join) = Runtime::start(config)?;
+/// join.join()?;
+/// ```
 pub struct RuntimeConfig {
     /// Number of core threads to start.
     ///
-    /// Defaults to the number of available logical CPUs.
+    /// Defaults to the number of available logical CPUs. Set to `1` for
+    /// single-threaded workloads. Each core gets its own thread, io_uring
+    /// instance, buffer pool, and scheduler pinned to a CPU.
     pub core_count: usize,
 
     /// io_uring configuration applied to each core's main ring.
@@ -278,7 +336,8 @@ pub struct RuntimeConfig {
     ///
     /// Called once per core after the reactor, buffer pool, and executor are
     /// all set up. Use [`monterey_executor::spawn`] inside to queue initial
-    /// async tasks.
+    /// async tasks. Use [`current_core_id()`] to run different logic on
+    /// different cores.
     pub init_fn: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 

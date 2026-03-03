@@ -110,6 +110,22 @@ impl OpenFlags {
 ///
 /// **O_DIRECT**: Opens normally (process fd), registers on both main and
 /// IOPOLL rings, then closes the process fd to free the slot.
+///
+/// # Examples
+///
+/// ```ignore
+/// use monterey::{open, OpenFlags};
+/// use std::path::Path;
+///
+/// // Read-only
+/// let fd = open(Path::new("/data/file.dat"), OpenFlags::read_only()).await?;
+///
+/// // Read-write, create if missing
+/// let fd = open(Path::new("/data/new.dat"), OpenFlags {
+///     read: true, write: true, create: true,
+///     ..Default::default()
+/// }).await?;
+/// ```
 pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
     let cpath = CPath::new(path)?;
     let raw_flags = flags.to_libc_flags();
@@ -275,6 +291,12 @@ pub async fn write_direct(
 ///
 /// For writes using pre-registered (kernel-pinned) buffers, use
 /// [`write_buf`] instead.
+///
+/// # Examples
+///
+/// ```ignore
+/// let n = write(fd, 0, b"hello world").await?;
+/// ```
 pub async fn write(
     fd: FixedFd,
     offset: u64,
@@ -447,6 +469,13 @@ pub async fn write_buf(
 /// and returns a `BufferRef` with the valid bytes.
 ///
 /// For callers that manage their own buffers, use [`read_buf`] instead.
+///
+/// # Examples
+///
+/// ```ignore
+/// let buf_ref = read(fd, 0).await?;
+/// let data: &[u8] = buf_ref.as_slice();
+/// ```
 pub async fn read(
     fd: FixedFd,
     offset: u64,
@@ -618,6 +647,15 @@ pub async fn write_provided(
 }
 
 /// fsync via io_uring.
+///
+/// Flushes all modified data and metadata to the underlying storage device.
+///
+/// # Examples
+///
+/// ```ignore
+/// write(fd, 0, b"important data").await?;
+/// fsync(fd).await?;  // data + metadata now durable
+/// ```
 pub async fn fsync(fd: FixedFd) -> io::Result<()> {
     let slot_id = submit_fsync(fd, false)?;
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
@@ -626,6 +664,17 @@ pub async fn fsync(fd: FixedFd) -> io::Result<()> {
 }
 
 /// fdatasync via io_uring.
+///
+/// Flushes modified data to storage. Metadata is only flushed if needed
+/// for subsequent data reads (e.g., file size changes). Faster than
+/// [`fsync`] when metadata durability is not required.
+///
+/// # Examples
+///
+/// ```ignore
+/// write(fd, 0, b"data").await?;
+/// fdatasync(fd).await?;  // data now durable, metadata may lag
+/// ```
 pub async fn fdatasync(fd: FixedFd) -> io::Result<()> {
     let slot_id = submit_fsync(fd, true)?;
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;

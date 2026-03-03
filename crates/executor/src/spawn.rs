@@ -87,6 +87,16 @@ where
 /// Spawn a task on the current core at the given priority.
 ///
 /// Requires `'static` but NOT `Send` — a key advantage of thread-per-core.
+///
+/// # Examples
+///
+/// ```ignore
+/// use monterey::{spawn_with_priority, PRIORITY_HIGH};
+///
+/// spawn_with_priority(async {
+///     // high-priority request handling
+/// }, PRIORITY_HIGH);
+/// ```
 pub fn spawn_with_priority<F, T>(future: F, priority: usize) -> JoinHandle<T>
 where
     F: Future<Output = T> + 'static,
@@ -109,6 +119,13 @@ where
 /// Spawn a task on the current core at NORMAL priority.
 ///
 /// Requires `'static` but NOT `Send` — a key advantage of thread-per-core.
+///
+/// # Examples
+///
+/// ```ignore
+/// let handle = spawn(async { 42 });
+/// let result = handle.await;  // 42
+/// ```
 pub fn spawn<F, T>(future: F) -> JoinHandle<T>
 where
     F: Future<Output = T> + 'static,

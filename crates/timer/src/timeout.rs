@@ -30,6 +30,16 @@ impl std::error::Error for Elapsed {}
 ///
 /// When the timer wins, the inner future is dropped — any in-flight I/O it
 /// holds is cancelled by its own `Drop` impls.
+///
+/// # Examples
+///
+/// ```ignore
+/// match timeout(Duration::from_secs(5), recv_once(fd, 0)).await {
+///     Ok(Ok(buf)) => { /* received data */ }
+///     Ok(Err(e)) => { /* I/O error */ }
+///     Err(_elapsed) => { /* timed out */ }
+/// }
+/// ```
 pub async fn timeout<F, T>(duration: Duration, future: F) -> Result<T, Elapsed>
 where
     F: Future<Output = T>,
