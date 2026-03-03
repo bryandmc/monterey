@@ -58,11 +58,52 @@ impl IoChain {
         }
     }
 
+    /// Append a WRITE operation from a raw pointer to the chain.
+    ///
+    /// Writes `len` bytes from `ptr` to `fd` at `offset`.
+    /// Caller must guarantee the data lives until `.submit().await` completes.
+    pub fn write(self, fd: FixedFd, offset: u64, ptr: *const u8, len: u32) -> Self {
+        let sqe = io_uring::opcode::Write::new(
+            io_uring::types::Fixed(fd.index()),
+            ptr,
+            len,
+        )
+        .offset(offset)
+        .build();
+
+        Self {
+            inner: self.inner.push(sqe),
+        }
+    }
+
     /// Append an FDATASYNC operation to the chain.
     pub fn fdatasync(self, fd: FixedFd) -> Self {
         let sqe = io_uring::opcode::Fsync::new(io_uring::types::Fixed(fd.index()))
             .flags(io_uring::types::FsyncFlags::DATASYNC)
             .build();
+
+        Self {
+            inner: self.inner.push(sqe),
+        }
+    }
+
+    /// Append an FSYNC operation to the chain.
+    pub fn fsync(self, fd: FixedFd) -> Self {
+        let sqe = io_uring::opcode::Fsync::new(io_uring::types::Fixed(fd.index()))
+            .build();
+
+        Self {
+            inner: self.inner.push(sqe),
+        }
+    }
+
+    /// Append an FTRUNCATE operation to the chain.
+    pub fn ftruncate(self, fd: FixedFd, len: u64) -> Self {
+        let sqe = io_uring::opcode::Ftruncate::new(
+            io_uring::types::Fixed(fd.index()),
+            len,
+        )
+        .build();
 
         Self {
             inner: self.inner.push(sqe),
