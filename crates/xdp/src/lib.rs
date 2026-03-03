@@ -6,7 +6,7 @@
 //!
 //! # Quick Start
 //!
-//! ```rust,no_run
+//! ```rust,ignore
 //! use monterey_xdp::{XdpConfig, XdpSocket, XdpRxStream, XdpTx, XdpPollMode};
 //! use std::cell::RefCell;
 //! use std::rc::Rc;
@@ -18,8 +18,8 @@
 //!     ..Default::default()
 //! };
 //!
-//! // Open socket (call from init_fn for NUMA-local UMEM)
-//! let socket = Rc::new(RefCell::new(XdpSocket::open(&config).unwrap()));
+//! // Open socket (async — must be called from a monterey task)
+//! let socket = Rc::new(RefCell::new(XdpSocket::open(&config).await.unwrap()));
 //!
 //! // Create Rx stream and Tx handle
 //! let mut rx = XdpRxStream::new(socket.clone(), config.poll_mode);
@@ -40,6 +40,7 @@ pub mod umem;
 // Public API re-exports.
 pub use config::{UmemConfig, XdpBindFlags, XdpConfig, XdpPollMode};
 pub use frame::{XdpFrame, XdpTxFrame};
+pub use monterey_reactor::FixedFd;
 pub use program::XdpProgram;
 pub use ring::{CompletionRing, FillRing, RxRing, TxRing, XdpDesc};
 pub use rx::{RecvFuture, XdpRxStream};

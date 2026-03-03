@@ -4,7 +4,6 @@
 //! ring draining for packet transmission.
 
 use std::cell::RefCell;
-use std::io;
 use std::rc::Rc;
 
 use crate::frame::XdpTxFrame;
@@ -54,7 +53,7 @@ impl XdpTx {
     /// Kick the kernel to process pending Tx ring entries.
     ///
     /// Call after one or more `send()` calls.
-    pub fn flush(&self) -> io::Result<()> {
+    pub fn flush(&self) {
         self.socket.borrow().kick_tx()
     }
 

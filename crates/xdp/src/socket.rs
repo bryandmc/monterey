@@ -1,11 +1,15 @@
 //! AF_XDP socket setup and lifecycle.
 //!
-//! `XdpSocket::open()` performs all synchronous setup: socket creation,
-//! UMEM registration, ring mmap, BPF program loading, and bind.
+//! `XdpSocket::open()` performs async setup via io_uring: socket creation,
+//! UMEM registration (setsockopt), ring mmap, BPF program loading, and bind.
+//! After bind, the raw fd is registered into the io_uring fixed file table
+//! and the process fd is closed. All subsequent I/O uses the `FixedFd`.
 
 use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
+
+use monterey_reactor::{FixedFd, submit_sqe, with_reactor_mut, try_with_reactor_mut};
 
 use crate::config::{XdpBindFlags, XdpConfig};
 use crate::program::XdpProgram;
@@ -57,7 +61,7 @@ struct SockaddrXdp {
 
 /// An open AF_XDP socket with all rings ready for I/O.
 pub struct XdpSocket {
-    fd: RawFd,
+    fd: FixedFd,
     umem: Umem,
     fill: FillRing,
     rx: RxRing,
@@ -78,15 +82,15 @@ unsafe impl Send for XdpSocket {}
 impl XdpSocket {
     /// Open an AF_XDP socket with the given configuration.
     ///
-    /// This is a synchronous setup function (same pattern as `NvmeDevice::open`).
-    /// Call from `init_fn` for NUMA-local UMEM allocation.
-    pub fn open(config: &XdpConfig) -> io::Result<Self> {
+    /// All I/O operations (socket creation, setsockopt, bind) go through
+    /// io_uring. Call from a monterey task for NUMA-local UMEM allocation.
+    pub async fn open(config: &XdpConfig) -> io::Result<Self> {
         assert!(
             !config.interface.is_empty(),
             "XdpConfig.interface must be set"
         );
 
-        // 1. Resolve interface name → ifindex
+        // 1. Resolve interface name → ifindex (no io_uring opcode).
         let ifname = CString::new(config.interface.as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
         let ifindex = unsafe { libc::if_nametoindex(ifname.as_ptr()) };
@@ -94,25 +98,50 @@ impl XdpSocket {
             return Err(io::Error::last_os_error());
         }
 
-        // 2. Create AF_XDP socket
-        let fd = unsafe { libc::socket(AF_XDP, libc::SOCK_RAW, 0) };
-        if fd < 0 {
+        // 2. Create AF_XDP socket via IORING_OP_SOCKET (raw fd — needed for
+        //    getsockopt/mmap/bpf steps that have no io_uring opcodes).
+        let raw_fd = create_xdp_socket().await?;
+
+        // All subsequent errors must close raw_fd.
+        match Self::setup(raw_fd, config, ifindex).await {
+            Ok(sock) => Ok(sock),
+            Err(e) => {
+                unsafe { libc::close(raw_fd); }
+                Err(e)
+            }
+        }
+    }
+
+    /// Open with a pre-loaded BPF program (custom programs).
+    pub async fn open_with_program(config: &XdpConfig, program: XdpProgram) -> io::Result<Self> {
+        assert!(
+            !config.interface.is_empty(),
+            "XdpConfig.interface must be set"
+        );
+
+        let ifname = CString::new(config.interface.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
+        let ifindex = unsafe { libc::if_nametoindex(ifname.as_ptr()) };
+        if ifindex == 0 {
             return Err(io::Error::last_os_error());
         }
 
-        // All subsequent errors must close fd.
-        let result = Self::setup(fd, config, ifindex);
-        if result.is_err() {
-            unsafe { libc::close(fd) };
+        let raw_fd = create_xdp_socket().await?;
+
+        match Self::setup_with_program(raw_fd, config, ifindex, program).await {
+            Ok(sock) => Ok(sock),
+            Err(e) => {
+                unsafe { libc::close(raw_fd); }
+                Err(e)
+            }
         }
-        result
     }
 
-    fn setup(fd: RawFd, config: &XdpConfig, ifindex: u32) -> io::Result<Self> {
+    async fn setup(raw_fd: RawFd, config: &XdpConfig, ifindex: u32) -> io::Result<Self> {
         // 3. Allocate UMEM
         let mut umem = Umem::new(&config.umem)?;
 
-        // 4. Register UMEM with the socket
+        // 4. Register UMEM with the socket via SOCKET_URING_OP_SETSOCKOPT.
         let umem_reg = XdpUmemReg {
             addr: umem.as_ptr() as u64,
             len: umem.len() as u64,
@@ -120,24 +149,24 @@ impl XdpSocket {
             headroom: umem.frame_headroom(),
             flags: 0,
         };
-        setsockopt_raw(fd, SOL_XDP, XDP_UMEM_REG, &umem_reg)?;
+        setsockopt_uring(raw_fd, SOL_XDP as u32, XDP_UMEM_REG as u32, &umem_reg).await?;
 
-        // 5. Set ring sizes
-        setsockopt_u32(fd, SOL_XDP, XDP_UMEM_FILL_RING, config.fill_ring_size)?;
-        setsockopt_u32(fd, SOL_XDP, XDP_UMEM_COMPLETION_RING, config.completion_ring_size)?;
-        setsockopt_u32(fd, SOL_XDP, XDP_RX_RING, config.rx_ring_size)?;
-        setsockopt_u32(fd, SOL_XDP, XDP_TX_RING, config.tx_ring_size)?;
+        // 5. Set ring sizes via SOCKET_URING_OP_SETSOCKOPT.
+        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_UMEM_FILL_RING as u32, config.fill_ring_size).await?;
+        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_UMEM_COMPLETION_RING as u32, config.completion_ring_size).await?;
+        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_RX_RING as u32, config.rx_ring_size).await?;
+        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_TX_RING as u32, config.tx_ring_size).await?;
 
-        // 6. Get mmap offsets
-        let offsets = getsockopt_mmap_offsets(fd)?;
+        // 6. Get mmap offsets (no io_uring opcode — uses raw fd).
+        let offsets = getsockopt_mmap_offsets(raw_fd)?;
 
-        // 7. mmap all four rings
-        let fill_ring_mmap = mmap_ring(fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, config.fill_ring_size)?;
-        let comp_ring_mmap = mmap_ring(fd, XDP_UMEM_PGOFF_COMPLETION_RING, &offsets.cr, config.completion_ring_size)?;
-        let rx_ring_mmap = mmap_ring(fd, XDP_PGOFF_RX_RING, &offsets.rx, config.rx_ring_size)?;
-        let tx_ring_mmap = mmap_ring(fd, XDP_PGOFF_TX_RING, &offsets.tx, config.tx_ring_size)?;
+        // 7. mmap all four rings (no io_uring opcode — uses raw fd).
+        let fill_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, config.fill_ring_size)?;
+        let comp_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_COMPLETION_RING, &offsets.cr, config.completion_ring_size)?;
+        let rx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_RX_RING, &offsets.rx, config.rx_ring_size)?;
+        let tx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_TX_RING, &offsets.tx, config.tx_ring_size)?;
 
-        // 8. Construct ring wrappers from mmap'd memory
+        // 8. Construct ring wrappers from mmap'd memory.
         let fill = unsafe {
             FillRing::new(
                 ring_producer(fill_ring_mmap.0, &offsets.fr),
@@ -171,7 +200,7 @@ impl XdpSocket {
             )
         };
 
-        // 9. Load BPF program + create XSKMAP + attach
+        // 9. Load BPF program + create XSKMAP + attach (bpf syscall — uses raw fd).
         let program = if config.custom_program.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -181,32 +210,10 @@ impl XdpSocket {
             XdpProgram::load_default(ifindex, 256)?
         };
 
-        // 10. Register this socket in the XSKMAP
-        program.register_socket(config.queue_id, fd)?;
+        // 10. Register this socket in the XSKMAP (bpf syscall — uses raw fd).
+        program.register_socket(config.queue_id, raw_fd)?;
 
-        // 11. Bind the socket
-        let sxdp = SockaddrXdp {
-            sxdp_family: AF_XDP as u16,
-            sxdp_flags: match config.bind_flags {
-                XdpBindFlags::Copy => XDP_COPY,
-                XdpBindFlags::ZeroCopy => XDP_ZEROCOPY,
-            },
-            sxdp_ifindex: ifindex,
-            sxdp_queue_id: config.queue_id,
-            sxdp_shared_umem_fd: 0,
-        };
-        let ret = unsafe {
-            libc::bind(
-                fd,
-                &sxdp as *const SockaddrXdp as *const libc::sockaddr,
-                std::mem::size_of::<SockaddrXdp>() as libc::socklen_t,
-            )
-        };
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        // 12. Pre-fill the fill ring with all free frames
+        // 11. Pre-fill the fill ring so the kernel has buffers immediately after bind.
         let batch_size = config.fill_ring_size.min(umem.frame_count());
         let mut addrs = Vec::with_capacity(batch_size as usize);
         for _ in 0..batch_size {
@@ -217,6 +224,28 @@ impl XdpSocket {
             }
         }
         fill.submit_batch(&addrs);
+
+        // 12. Bind the socket via IORING_OP_BIND (uses raw fd).
+        let sxdp = SockaddrXdp {
+            sxdp_family: AF_XDP as u16,
+            sxdp_flags: match config.bind_flags {
+                XdpBindFlags::Copy => XDP_COPY,
+                XdpBindFlags::ZeroCopy => XDP_ZEROCOPY,
+            },
+            sxdp_ifindex: ifindex,
+            sxdp_queue_id: config.queue_id,
+            sxdp_shared_umem_fd: 0,
+        };
+        bind_xdp(raw_fd, &sxdp).await?;
+
+        // 13. Register raw fd into io_uring fixed file table → FixedFd.
+        let fd = with_reactor_mut(|reactor| {
+            reactor.register_files(&[raw_fd])
+        })?.pop().unwrap();
+
+        // 14. Close the raw process fd — kernel holds a ref via the fixed file
+        //     table and the mmap'd ring regions.
+        unsafe { libc::close(raw_fd); }
 
         Ok(Self {
             fd,
@@ -234,34 +263,8 @@ impl XdpSocket {
         })
     }
 
-    /// Open with a pre-loaded BPF program (custom programs).
-    pub fn open_with_program(config: &XdpConfig, program: XdpProgram) -> io::Result<Self> {
-        assert!(
-            !config.interface.is_empty(),
-            "XdpConfig.interface must be set"
-        );
-
-        let ifname = CString::new(config.interface.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid interface name"))?;
-        let ifindex = unsafe { libc::if_nametoindex(ifname.as_ptr()) };
-        if ifindex == 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let fd = unsafe { libc::socket(AF_XDP, libc::SOCK_RAW, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
-        let result = Self::setup_with_program(fd, config, ifindex, program);
-        if result.is_err() {
-            unsafe { libc::close(fd) };
-        }
-        result
-    }
-
-    fn setup_with_program(
-        fd: RawFd,
+    async fn setup_with_program(
+        raw_fd: RawFd,
         config: &XdpConfig,
         ifindex: u32,
         program: XdpProgram,
@@ -275,19 +278,19 @@ impl XdpSocket {
             headroom: umem.frame_headroom(),
             flags: 0,
         };
-        setsockopt_raw(fd, SOL_XDP, XDP_UMEM_REG, &umem_reg)?;
+        setsockopt_uring(raw_fd, SOL_XDP as u32, XDP_UMEM_REG as u32, &umem_reg).await?;
 
-        setsockopt_u32(fd, SOL_XDP, XDP_UMEM_FILL_RING, config.fill_ring_size)?;
-        setsockopt_u32(fd, SOL_XDP, XDP_UMEM_COMPLETION_RING, config.completion_ring_size)?;
-        setsockopt_u32(fd, SOL_XDP, XDP_RX_RING, config.rx_ring_size)?;
-        setsockopt_u32(fd, SOL_XDP, XDP_TX_RING, config.tx_ring_size)?;
+        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_UMEM_FILL_RING as u32, config.fill_ring_size).await?;
+        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_UMEM_COMPLETION_RING as u32, config.completion_ring_size).await?;
+        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_RX_RING as u32, config.rx_ring_size).await?;
+        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_TX_RING as u32, config.tx_ring_size).await?;
 
-        let offsets = getsockopt_mmap_offsets(fd)?;
+        let offsets = getsockopt_mmap_offsets(raw_fd)?;
 
-        let fill_ring_mmap = mmap_ring(fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, config.fill_ring_size)?;
-        let comp_ring_mmap = mmap_ring(fd, XDP_UMEM_PGOFF_COMPLETION_RING, &offsets.cr, config.completion_ring_size)?;
-        let rx_ring_mmap = mmap_ring(fd, XDP_PGOFF_RX_RING, &offsets.rx, config.rx_ring_size)?;
-        let tx_ring_mmap = mmap_ring(fd, XDP_PGOFF_TX_RING, &offsets.tx, config.tx_ring_size)?;
+        let fill_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, config.fill_ring_size)?;
+        let comp_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_COMPLETION_RING, &offsets.cr, config.completion_ring_size)?;
+        let rx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_RX_RING, &offsets.rx, config.rx_ring_size)?;
+        let tx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_TX_RING, &offsets.tx, config.tx_ring_size)?;
 
         let fill = unsafe {
             FillRing::new(
@@ -322,7 +325,19 @@ impl XdpSocket {
             )
         };
 
-        program.register_socket(config.queue_id, fd)?;
+        program.register_socket(config.queue_id, raw_fd)?;
+
+        // Pre-fill the fill ring before bind so the kernel has buffers immediately.
+        let batch_size = config.fill_ring_size.min(umem.frame_count());
+        let mut addrs = Vec::with_capacity(batch_size as usize);
+        for _ in 0..batch_size {
+            if let Some(idx) = umem.alloc_frame() {
+                addrs.push(umem.frame_addr(idx));
+            } else {
+                break;
+            }
+        }
+        fill.submit_batch(&addrs);
 
         let sxdp = SockaddrXdp {
             sxdp_family: AF_XDP as u16,
@@ -334,27 +349,13 @@ impl XdpSocket {
             sxdp_queue_id: config.queue_id,
             sxdp_shared_umem_fd: 0,
         };
-        let ret = unsafe {
-            libc::bind(
-                fd,
-                &sxdp as *const SockaddrXdp as *const libc::sockaddr,
-                std::mem::size_of::<SockaddrXdp>() as libc::socklen_t,
-            )
-        };
-        if ret < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        bind_xdp(raw_fd, &sxdp).await?;
 
-        let batch_size = config.fill_ring_size.min(umem.frame_count());
-        let mut addrs = Vec::with_capacity(batch_size as usize);
-        for _ in 0..batch_size {
-            if let Some(idx) = umem.alloc_frame() {
-                addrs.push(umem.frame_addr(idx));
-            } else {
-                break;
-            }
-        }
-        fill.submit_batch(&addrs);
+        let fd = with_reactor_mut(|reactor| {
+            reactor.register_files(&[raw_fd])
+        })?.pop().unwrap();
+
+        unsafe { libc::close(raw_fd); }
 
         Ok(Self {
             fd,
@@ -372,8 +373,8 @@ impl XdpSocket {
         })
     }
 
-    /// Raw socket file descriptor.
-    pub fn fd(&self) -> RawFd {
+    /// Fixed file descriptor for this socket.
+    pub fn fd(&self) -> FixedFd {
         self.fd
     }
 
@@ -419,29 +420,21 @@ impl XdpSocket {
 
     /// Kick the kernel to process pending Tx ring entries.
     ///
+    /// Submits a zero-length `IORING_OP_SEND` as fire-and-forget (`user_data=0`).
     /// Call after submitting frames to the Tx ring.
-    pub fn kick_tx(&self) -> io::Result<()> {
-        let ret = unsafe {
-            libc::sendto(
-                self.fd,
-                std::ptr::null(),
-                0,
-                libc::MSG_DONTWAIT,
+    pub fn kick_tx(&self) {
+        with_reactor_mut(|reactor| {
+            let sqe = io_uring::opcode::Send::new(
+                io_uring::types::Fixed(self.fd.index()),
                 std::ptr::null(),
                 0,
             )
-        };
-        if ret < 0 {
-            let err = io::Error::last_os_error();
-            // EAGAIN/ENOBUFS are expected when the Tx ring is being processed.
-            if err.raw_os_error() == Some(libc::EAGAIN)
-                || err.raw_os_error() == Some(libc::ENOBUFS)
-            {
-                return Ok(());
-            }
-            return Err(err);
-        }
-        Ok(())
+            .flags(libc::MSG_DONTWAIT)
+            .build()
+            .user_data(0);
+
+            reactor.push_sqe(sqe);
+        });
     }
 }
 
@@ -453,36 +446,69 @@ impl Drop for XdpSocket {
             munmap_if_valid(self.rx_ring_mmap);
             munmap_if_valid(self.tx_ring_mmap);
             munmap_if_valid(self.comp_ring_mmap);
-
-            // Close socket fd.
-            libc::close(self.fd);
-
-            // `program` and `umem` are dropped automatically.
         }
+
+        // Close the fixed fd via io_uring (fire-and-forget).
+        try_with_reactor_mut(|reactor| {
+            let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(self.fd.index()))
+                .build()
+                .user_data(0);
+            reactor.push_sqe(sqe);
+            reactor.deregister_fixed_fd(self.fd);
+        });
+
+        // `program` and `umem` are dropped automatically.
     }
 }
 
-// ── Helpers ─────────────────────────────────────────────────────────────────
+// ── io_uring helpers ────────────────────────────────────────────────────────
 
-fn setsockopt_raw<T>(fd: RawFd, level: libc::c_int, optname: libc::c_int, val: &T) -> io::Result<()> {
-    let ret = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            optname,
-            val as *const T as *const libc::c_void,
-            std::mem::size_of::<T>() as libc::socklen_t,
-        )
-    };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
-    }
+/// Create an AF_XDP socket via `IORING_OP_SOCKET`.
+///
+/// Returns a raw fd (not direct-installed) because subsequent setup steps
+/// (getsockopt, mmap, bpf) require a process fd.
+async fn create_xdp_socket() -> io::Result<RawFd> {
+    let sqe = io_uring::opcode::Socket::new(AF_XDP, libc::SOCK_RAW, 0).build();
+    let (raw_fd, _) = submit_sqe(sqe).await?;
+    Ok(raw_fd)
+}
+
+/// Set a socket option via `SOCKET_URING_OP_SETSOCKOPT` on a raw fd.
+///
+/// # Safety
+/// `val` must remain valid until the operation completes (caller holds
+/// the reference across the `.await` point — safe because the async
+/// frame is pinned).
+async fn setsockopt_uring<T>(raw_fd: RawFd, level: u32, optname: u32, val: &T) -> io::Result<()> {
+    let sqe = io_uring::opcode::SetSockOpt::new(
+        io_uring::types::Fd(raw_fd),
+        level,
+        optname,
+        val as *const T as *const libc::c_void,
+        std::mem::size_of::<T>() as u32,
+    )
+    .build();
+    submit_sqe(sqe).await?;
     Ok(())
 }
 
-fn setsockopt_u32(fd: RawFd, level: libc::c_int, optname: libc::c_int, val: u32) -> io::Result<()> {
-    setsockopt_raw(fd, level, optname, &val)
+async fn setsockopt_uring_u32(raw_fd: RawFd, level: u32, optname: u32, val: u32) -> io::Result<()> {
+    setsockopt_uring(raw_fd, level, optname, &val).await
 }
+
+/// Bind an AF_XDP socket via `IORING_OP_BIND` on a raw fd.
+async fn bind_xdp(raw_fd: RawFd, sxdp: &SockaddrXdp) -> io::Result<()> {
+    let sqe = io_uring::opcode::Bind::new(
+        io_uring::types::Fd(raw_fd),
+        sxdp as *const SockaddrXdp as *const libc::sockaddr,
+        std::mem::size_of::<SockaddrXdp>() as u32,
+    )
+    .build();
+    submit_sqe(sqe).await?;
+    Ok(())
+}
+
+// ── libc helpers (no io_uring opcode) ───────────────────────────────────────
 
 fn getsockopt_mmap_offsets(fd: RawFd) -> io::Result<XdpMmapOffsets> {
     let mut offsets = XdpMmapOffsets::default();
