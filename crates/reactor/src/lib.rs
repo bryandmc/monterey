@@ -23,6 +23,9 @@ pub use submit::{YieldOnCompletion, MultiCompletion, check_io_result, submit_sqe
 use std::cell::{Cell, UnsafeCell};
 use std::rc::Rc;
 
+/// Callback for XDP busy-poll mode. Returns `true` if work was done.
+pub type XdpPollFn = Box<dyn FnMut() -> bool>;
+
 use monterey_buffers::{
     ProvidedBufRing, WaitingBufferPool, SharedWaitingPool, SharedBufferPool,
     fixed::FixedBufferPool,
@@ -46,6 +49,8 @@ pub struct CoreContext {
     pub reactor: UnsafeCell<Reactor>,
     pub provided_ring: Rc<ProvidedBufRing>,
     pub waiting_pool: SharedWaitingPool,
+    /// XDP busy-poll callbacks — drained every event loop turn.
+    pub xdp_poll_fns: UnsafeCell<Vec<XdpPollFn>>,
 }
 
 impl CoreContext {
@@ -59,9 +64,9 @@ impl CoreContext {
             reactor: UnsafeCell::new(reactor),
             provided_ring,
             waiting_pool,
+            xdp_poll_fns: UnsafeCell::new(Vec::new()),
         }
     }
-
 }
 
 thread_local! {
@@ -219,4 +224,38 @@ pub unsafe fn reactor_from_ptr(ptr: *mut CoreContext) -> &'static mut Reactor {
 #[inline]
 pub unsafe fn reactor_ref_from_ptr(ptr: *mut CoreContext) -> &'static Reactor {
     &*(*ptr).reactor.get()
+}
+
+/// Register an XDP busy-poll callback on the current core.
+///
+/// The callback is invoked every event loop turn and should return `true`
+/// if it performed any work (used to avoid blocking when XDP is active).
+pub fn register_xdp_poll_fn(f: XdpPollFn) {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        assert!(!ptr.is_null(), "register_xdp_poll_fn: not on a monterey core thread");
+        // SAFETY: single-threaded, no concurrent access.
+        unsafe { (*(*ptr).xdp_poll_fns.get()).push(f) };
+    })
+}
+
+/// Check whether any XDP busy-poll callbacks are registered on the current core.
+pub fn has_xdp_pollers() -> bool {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: single-threaded.
+        unsafe { !(*(*ptr).xdp_poll_fns.get()).is_empty() }
+    })
+}
+
+/// Access XDP poll functions via a raw CoreContext pointer.
+///
+/// # Safety
+/// `ptr` must be a valid `*mut CoreContext`.
+#[inline]
+pub unsafe fn xdp_poll_fns_from_ptr(ptr: *mut CoreContext) -> &'static mut Vec<XdpPollFn> {
+    &mut *(*ptr).xdp_poll_fns.get()
 }

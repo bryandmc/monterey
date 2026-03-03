@@ -147,6 +147,14 @@ pub fn core_main(
             executor.handle_msg_ring_cqe(result, payload);
         }
 
+        // a2. BusyPoll XDP: drain Rx/Completion rings, refill Fill, kick Tx.
+        {
+            let poll_fns = unsafe { monterey_reactor::xdp_poll_fns_from_ptr(ctx_ptr) };
+            for f in poll_fns.iter_mut() {
+                f();
+            }
+        }
+
         // b. Drain spawn queue (picks up tasks spawned between turns).
         executor.drain_spawn_queue();
 
@@ -202,12 +210,19 @@ pub fn core_main(
         }
 
         // g. If idle, wait for a CQE to arrive (timer, I/O, or MSG_RING).
+        //    With XDP busy-poll active, never block — spin back to poll rings.
         if idle {
             // SAFETY: single-threaded.
             let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
+            let has_xdp = unsafe { !monterey_reactor::xdp_poll_fns_from_ptr(ctx_ptr).is_empty() };
             if has_iopoll {
                 // IOPOLL ring has in-flight ops — spin-poll the device CQ.
                 let _ = reactor.submit_and_wait_iopoll(1);
+            } else if has_xdp {
+                // XDP busy-poll: non-blocking submit, then loop back.
+                if reactor.has_pending() {
+                    let _ = reactor.submit();
+                }
             } else {
                 let _ = reactor.submit_and_wait(1);
             }
@@ -228,7 +243,7 @@ pub fn core_main(
     let ctx = take_core_context().expect("core context missing at teardown");
 
     // 3. Decompose CoreContext for ordered dropping.
-    let CoreContext { reactor, provided_ring, waiting_pool } = *ctx;
+    let CoreContext { reactor, provided_ring, waiting_pool, .. } = *ctx;
     let reactor = reactor.into_inner();
 
     // 4. Unregister buffers while the reactor is still alive.

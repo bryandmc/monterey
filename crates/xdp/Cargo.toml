@@ -1,0 +1,13 @@
+[package]
+name = "monterey-xdp"
+description = "AF_XDP raw socket support for the monterey runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+io-uring.workspace = true
+monterey-reactor.workspace = true
+monterey-buffers.workspace = true
+monterey-executor.workspace = true

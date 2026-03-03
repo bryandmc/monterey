@@ -132,6 +132,14 @@ pub use monterey_fs::{
 // Timers.
 pub use monterey_timer::{sleep, sleep_until, SleepFuture, timeout, Elapsed};
 
+// AF_XDP raw sockets.
+pub use monterey_xdp::{
+    XdpConfig, XdpPollMode, XdpBindFlags, UmemConfig,
+    XdpSocket, XdpProgram,
+    XdpFrame, XdpTxFrame, XdpRxStream, XdpTx, RecvFuture,
+    XdpDesc, Umem,
+};
+
 // ── Message types (cross-core) ────────────────────────────────────────────────
 
 /// Message type discriminants encoded in the MSG_RING CQE `res` field.

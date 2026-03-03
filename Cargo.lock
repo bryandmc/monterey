@@ -198,6 +198,7 @@ dependencies = [
  "monterey-reactor",
  "monterey-sync",
  "monterey-timer",
+ "monterey-xdp",
  "nix",
  "slab",
  "tokio",
@@ -285,6 +286,17 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "libc",
+ "monterey-reactor",
+]
+
+[[package]]
+name = "monterey-xdp"
+version = "0.1.0"
+dependencies = [
+ "io-uring",
+ "libc",
+ "monterey-buffers",
+ "monterey-executor",
  "monterey-reactor",
 ]
 
