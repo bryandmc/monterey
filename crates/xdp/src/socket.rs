@@ -21,13 +21,13 @@ use crate::umem::Umem;
 const AF_XDP: libc::c_int = 44;
 const SOL_XDP: libc::c_int = 283;
 
-// setsockopt options
-const XDP_UMEM_REG: libc::c_int = 1;
-const XDP_UMEM_FILL_RING: libc::c_int = 3;
-const XDP_UMEM_COMPLETION_RING: libc::c_int = 4;
-const XDP_RX_RING: libc::c_int = 2;
-const XDP_TX_RING: libc::c_int = 5;
+// XDP socket options (from <linux/if_xdp.h>)
 const XDP_MMAP_OFFSETS: libc::c_int = 1;
+const XDP_RX_RING: libc::c_int = 2;
+const XDP_TX_RING: libc::c_int = 3;
+const XDP_UMEM_REG: libc::c_int = 4;
+const XDP_UMEM_FILL_RING: libc::c_int = 5;
+const XDP_UMEM_COMPLETION_RING: libc::c_int = 6;
 
 // Bind flags
 const XDP_COPY: u16 = 1 << 1;
@@ -141,7 +141,10 @@ impl XdpSocket {
         // 3. Allocate UMEM
         let mut umem = Umem::new(&config.umem)?;
 
-        // 4. Register UMEM with the socket via SOCKET_URING_OP_SETSOCKOPT.
+        // 4. Register UMEM with the socket.
+        //
+        // AF_XDP sockets don't implement uring_cmd, so SOCKET_URING_OP_SETSOCKOPT
+        // returns EOPNOTSUPP. Use libc::setsockopt for all SOL_XDP options.
         let umem_reg = XdpUmemReg {
             addr: umem.as_ptr() as u64,
             len: umem.len() as u64,
@@ -149,22 +152,22 @@ impl XdpSocket {
             headroom: umem.frame_headroom(),
             flags: 0,
         };
-        setsockopt_uring(raw_fd, SOL_XDP as u32, XDP_UMEM_REG as u32, &umem_reg).await?;
+        setsockopt_xdp(raw_fd, XDP_UMEM_REG, &umem_reg)?;
 
-        // 5. Set ring sizes via SOCKET_URING_OP_SETSOCKOPT.
-        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_UMEM_FILL_RING as u32, config.fill_ring_size).await?;
-        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_UMEM_COMPLETION_RING as u32, config.completion_ring_size).await?;
-        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_RX_RING as u32, config.rx_ring_size).await?;
-        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_TX_RING as u32, config.tx_ring_size).await?;
+        // 5. Set ring sizes.
+        setsockopt_xdp_u32(raw_fd, XDP_UMEM_FILL_RING, config.fill_ring_size)?;
+        setsockopt_xdp_u32(raw_fd, XDP_UMEM_COMPLETION_RING, config.completion_ring_size)?;
+        setsockopt_xdp_u32(raw_fd, XDP_RX_RING, config.rx_ring_size)?;
+        setsockopt_xdp_u32(raw_fd, XDP_TX_RING, config.tx_ring_size)?;
 
         // 6. Get mmap offsets (no io_uring opcode — uses raw fd).
         let offsets = getsockopt_mmap_offsets(raw_fd)?;
 
         // 7. mmap all four rings (no io_uring opcode — uses raw fd).
-        let fill_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, config.fill_ring_size)?;
-        let comp_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_COMPLETION_RING, &offsets.cr, config.completion_ring_size)?;
-        let rx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_RX_RING, &offsets.rx, config.rx_ring_size)?;
-        let tx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_TX_RING, &offsets.tx, config.tx_ring_size)?;
+        let fill_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, config.fill_ring_size, 8)?;
+        let comp_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_COMPLETION_RING, &offsets.cr, config.completion_ring_size, 8)?;
+        let rx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_RX_RING, &offsets.rx, config.rx_ring_size, 16)?;
+        let tx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_TX_RING, &offsets.tx, config.tx_ring_size, 16)?;
 
         // 8. Construct ring wrappers from mmap'd memory.
         let fill = unsafe {
@@ -278,19 +281,19 @@ impl XdpSocket {
             headroom: umem.frame_headroom(),
             flags: 0,
         };
-        setsockopt_uring(raw_fd, SOL_XDP as u32, XDP_UMEM_REG as u32, &umem_reg).await?;
+        setsockopt_xdp(raw_fd, XDP_UMEM_REG, &umem_reg)?;
 
-        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_UMEM_FILL_RING as u32, config.fill_ring_size).await?;
-        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_UMEM_COMPLETION_RING as u32, config.completion_ring_size).await?;
-        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_RX_RING as u32, config.rx_ring_size).await?;
-        setsockopt_uring_u32(raw_fd, SOL_XDP as u32, XDP_TX_RING as u32, config.tx_ring_size).await?;
+        setsockopt_xdp_u32(raw_fd, XDP_UMEM_FILL_RING, config.fill_ring_size)?;
+        setsockopt_xdp_u32(raw_fd, XDP_UMEM_COMPLETION_RING, config.completion_ring_size)?;
+        setsockopt_xdp_u32(raw_fd, XDP_RX_RING, config.rx_ring_size)?;
+        setsockopt_xdp_u32(raw_fd, XDP_TX_RING, config.tx_ring_size)?;
 
         let offsets = getsockopt_mmap_offsets(raw_fd)?;
 
-        let fill_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, config.fill_ring_size)?;
-        let comp_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_COMPLETION_RING, &offsets.cr, config.completion_ring_size)?;
-        let rx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_RX_RING, &offsets.rx, config.rx_ring_size)?;
-        let tx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_TX_RING, &offsets.tx, config.tx_ring_size)?;
+        let fill_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_FILL_RING, &offsets.fr, config.fill_ring_size, 8)?;
+        let comp_ring_mmap = mmap_ring(raw_fd, XDP_UMEM_PGOFF_COMPLETION_RING, &offsets.cr, config.completion_ring_size, 8)?;
+        let rx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_RX_RING, &offsets.rx, config.rx_ring_size, 16)?;
+        let tx_ring_mmap = mmap_ring(raw_fd, XDP_PGOFF_TX_RING, &offsets.tx, config.tx_ring_size, 16)?;
 
         let fill = unsafe {
             FillRing::new(
@@ -473,27 +476,29 @@ async fn create_xdp_socket() -> io::Result<RawFd> {
     Ok(raw_fd)
 }
 
-/// Set a socket option via `SOCKET_URING_OP_SETSOCKOPT` on a raw fd.
+/// Set an AF_XDP socket option via `libc::setsockopt`.
 ///
-/// # Safety
-/// `val` must remain valid until the operation completes (caller holds
-/// the reference across the `.await` point — safe because the async
-/// frame is pinned).
-async fn setsockopt_uring<T>(raw_fd: RawFd, level: u32, optname: u32, val: &T) -> io::Result<()> {
-    let sqe = io_uring::opcode::SetSockOpt::new(
-        io_uring::types::Fd(raw_fd),
-        level,
-        optname,
-        val as *const T as *const libc::c_void,
-        std::mem::size_of::<T>() as u32,
-    )
-    .build();
-    submit_sqe(sqe).await?;
+/// AF_XDP sockets don't implement `uring_cmd`, so `SOCKET_URING_OP_SETSOCKOPT`
+/// (which goes through `IORING_OP_URING_CMD`) returns EOPNOTSUPP. All SOL_XDP
+/// options must use the regular syscall path instead.
+fn setsockopt_xdp<T>(raw_fd: RawFd, optname: libc::c_int, val: &T) -> io::Result<()> {
+    let ret = unsafe {
+        libc::setsockopt(
+            raw_fd,
+            SOL_XDP,
+            optname,
+            val as *const T as *const libc::c_void,
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 
-async fn setsockopt_uring_u32(raw_fd: RawFd, level: u32, optname: u32, val: u32) -> io::Result<()> {
-    setsockopt_uring(raw_fd, level, optname, &val).await
+fn setsockopt_xdp_u32(raw_fd: RawFd, optname: libc::c_int, val: u32) -> io::Result<()> {
+    setsockopt_xdp(raw_fd, optname, &val)
 }
 
 /// Bind an AF_XDP socket via `IORING_OP_BIND` on a raw fd.
@@ -531,17 +536,17 @@ fn getsockopt_mmap_offsets(fd: RawFd) -> io::Result<XdpMmapOffsets> {
 use crate::ring::XdpRingOffset;
 use std::sync::atomic::AtomicU32;
 
-/// Compute ring mmap size: enough for the ring header + all descriptors.
-fn ring_mmap_size(off: &XdpRingOffset, count: u32) -> usize {
-    // The descriptor area starts at `off.desc` and holds `count` entries.
-    // For Rx/Tx rings, each entry is sizeof(XdpDesc) = 16 bytes.
-    // For Fill/Completion rings, each entry is sizeof(u64) = 8 bytes.
-    // We use the largest (16) to be safe — the kernel won't mind.
-    off.desc as usize + (count as usize * 16)
+/// Compute ring mmap size: header + all descriptors.
+///
+/// `entry_size` must match the ring type:
+///   - Fill / Completion: 8 bytes (`u64` addresses)
+///   - Rx / Tx: 16 bytes (`struct xdp_desc`)
+fn ring_mmap_size(off: &XdpRingOffset, count: u32, entry_size: usize) -> usize {
+    off.desc as usize + (count as usize * entry_size)
 }
 
-fn mmap_ring(fd: RawFd, pgoff: libc::off_t, off: &XdpRingOffset, count: u32) -> io::Result<(*mut u8, usize)> {
-    let size = ring_mmap_size(off, count);
+fn mmap_ring(fd: RawFd, pgoff: libc::off_t, off: &XdpRingOffset, count: u32, entry_size: usize) -> io::Result<(*mut u8, usize)> {
+    let size = ring_mmap_size(off, count, entry_size);
     let ptr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
