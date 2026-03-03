@@ -50,6 +50,10 @@ path = "../../examples/multi_core_nvme.rs"
 name = "cross_core_channels"
 path = "../../examples/cross_core_channels.rs"
 
+[[example]]
+name = "xdp_recv"
+path = "../../examples/xdp_recv.rs"
+
 [[bench]]
 name = "nvme_iops"
 path = "../../benches/nvme_iops.rs"
