@@ -105,6 +105,15 @@ fn percentile_f64(sorted: &[u64], p: f64) -> f64 {
     sorted[idx] as f64
 }
 
+// ── Argument parsing helpers ──────────────────────────────────────────────────
+
+fn parse_arg_usize(args: &[String], flag: &str) -> Option<usize> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|p| args.get(p + 1))
+        .and_then(|s| s.parse().ok())
+}
+
 // ── Formatting helpers ──────────────────────────────────────────────────────
 
 fn format_commas(n: u64) -> String {

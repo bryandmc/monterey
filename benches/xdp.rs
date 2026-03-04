@@ -47,12 +47,7 @@ fn main() {
     // Re-exec single-benchmark mode (forked by the parent).
     if let Some(pos) = args.iter().position(|a| a == "--run") {
         let bench_name = args.get(pos + 1).expect("--run requires a benchmark name");
-        let size = args
-            .iter()
-            .position(|a| a == "--size")
-            .and_then(|p| args.get(p + 1))
-            .and_then(|s| s.parse::<usize>().ok())
-            .expect("--size requires a packet size");
+        let size = parse_arg_usize(&args, "--size").expect("--size requires a packet size");
         run_single_benchmark(bench_name, size);
         return;
     }
@@ -287,12 +282,7 @@ fn run_sender() {
     pin_sender_away_from_receiver();
 
     let args: Vec<String> = std::env::args().collect();
-    let size = args
-        .iter()
-        .position(|a| a == "--size")
-        .and_then(|p| args.get(p + 1))
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(64);
+    let size = parse_arg_usize(&args, "--size").unwrap_or(64);
 
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind sender");
     sock.connect(format!("{DEST_ADDR}:{UDP_PORT}"))
