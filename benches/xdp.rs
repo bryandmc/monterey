@@ -26,7 +26,7 @@ use monterey::{spawn, Runtime, RuntimeConfig, XdpConfig, XdpPollMode, XdpRxStrea
 
 const WARMUP_SECS: u64 = 2;
 const MEASURE_SECS: u64 = 5;
-const PACKET_SIZES: &[usize] = &[64, 1024];
+const PACKET_SIZES: &[usize] = &[64, 1024, 4096];
 const UDP_PORT: u16 = 9999;
 const DEST_ADDR: &str = "10.99.0.1";
 const SEND_BATCH: usize = 64;
