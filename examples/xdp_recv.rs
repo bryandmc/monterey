@@ -69,7 +69,7 @@ async fn recv_loop(interface: String, queue_id: u32) {
     };
 
     let socket = Rc::new(RefCell::new(socket));
-    let mut rx = XdpRxStream::new(socket, XdpPollMode::Interrupt);
+    let mut rx = XdpRxStream::new(socket, XdpPollMode::BusyPoll);
 
     println!("Listening for packets... (Ctrl-C to stop)");
     println!("  Test: sudo ip netns exec monterey-xdp ping -c 5 10.99.0.1");
