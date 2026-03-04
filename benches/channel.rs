@@ -14,11 +14,7 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
-use monterey::{
-    Runtime, RuntimeConfig,
-    bounded, unbounded, oneshot,
-    spawn,
-};
+use monterey::{bounded, oneshot, spawn, unbounded, Runtime, RuntimeConfig};
 
 const MESSAGES: u64 = 1_000_000;
 
@@ -85,7 +81,12 @@ async fn bench_bounded(capacity: usize) -> BenchResult {
     let elapsed = t0.elapsed();
     sender.await;
 
-    bench_result(&format!("bounded_cap_{capacity}"), "channel", MESSAGES, elapsed)
+    bench_result(
+        &format!("bounded_cap_{capacity}"),
+        "channel",
+        MESSAGES,
+        elapsed,
+    )
 }
 
 /// Benchmark the unbounded channel.

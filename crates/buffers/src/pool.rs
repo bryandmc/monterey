@@ -68,7 +68,12 @@ pub struct OwnedBuf {
 impl OwnedBuf {
     /// Construct from raw components and a shared pool reference.
     pub fn new(pool: SharedBufferPool, index: u16, ptr: *mut u8, capacity: usize) -> Self {
-        Self { pool, index, ptr, capacity }
+        Self {
+            pool,
+            index,
+            ptr,
+            capacity,
+        }
     }
 
     /// Create a temporary OwnedBuf from a slice (does not register with any pool).
@@ -80,7 +85,12 @@ impl OwnedBuf {
         let ptr = Box::into_raw(boxed) as *mut u8;
         // Use a no-op pool.
         let pool: SharedBufferPool = Rc::new(RefCell::new(NopPool { ptr, len }));
-        OwnedBuf { pool, index: 0, ptr, capacity: len }
+        OwnedBuf {
+            pool,
+            index: 0,
+            ptr,
+            capacity: len,
+        }
     }
 
     /// The index of this buffer in the registered buffer table.
@@ -195,7 +205,11 @@ impl FixedBufSlice {
     /// Create a slice from an OwnedBuf with a specific length.
     pub fn from_owned(buf: &OwnedBuf, len: usize) -> Self {
         assert!(len <= buf.capacity, "slice length exceeds buffer capacity");
-        Self { ptr: buf.ptr, len, index: buf.index }
+        Self {
+            ptr: buf.ptr,
+            len,
+            index: buf.index,
+        }
     }
 
     /// Create a slice from a `DetachedBuf` (provided-ring buffer).
@@ -203,7 +217,11 @@ impl FixedBufSlice {
     /// The returned slice borrows the `DetachedBuf` — the caller must ensure
     /// the `DetachedBuf` outlives any SQE that references this slice.
     pub fn from_detached(buf: &crate::provided::DetachedBuf) -> Self {
-        Self { ptr: buf.as_ptr(), len: buf.len(), index: buf.fixed_index() }
+        Self {
+            ptr: buf.as_ptr(),
+            len: buf.len(),
+            index: buf.fixed_index(),
+        }
     }
 
     /// View the data.
@@ -245,10 +263,18 @@ impl BufferPool for NopPool {
             let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len));
         }
     }
-    fn buf_size(&self) -> usize { self.len }
-    fn available(&self) -> usize { 0 }
-    fn capacity(&self) -> usize { 1 }
-    fn as_iovecs(&self) -> Vec<libc::iovec> { vec![] }
+    fn buf_size(&self) -> usize {
+        self.len
+    }
+    fn available(&self) -> usize {
+        0
+    }
+    fn capacity(&self) -> usize {
+        1
+    }
+    fn as_iovecs(&self) -> Vec<libc::iovec> {
+        vec![]
+    }
 }
 
 #[cfg(test)]

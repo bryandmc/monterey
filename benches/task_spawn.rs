@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
-use monterey::{Runtime, RuntimeConfig, spawn, yield_now};
+use monterey::{spawn, yield_now, Runtime, RuntimeConfig};
 
 const WARMUP_ITERS: u64 = 10_000;
 const BENCH_ITERS: u64 = 1_000_000;
@@ -48,7 +48,12 @@ async fn run_task_spawn_bench() {
         for _ in 0..BENCH_ITERS {
             spawn(async {}).await;
         }
-        results.push(bench_result("spawn_sequential", "task_spawn", BENCH_ITERS, t0.elapsed()));
+        results.push(bench_result(
+            "spawn_sequential",
+            "task_spawn",
+            BENCH_ITERS,
+            t0.elapsed(),
+        ));
     }
 
     // ── Batch spawn ───────────────────────────────────────────────────────────
@@ -61,15 +66,24 @@ async fn run_task_spawn_bench() {
     {
         // Warmup.
         let handles: Vec<_> = (0..WARMUP_ITERS).map(|_| spawn(async {})).collect();
-        for h in handles { h.await; }
+        for h in handles {
+            h.await;
+        }
 
         let t0 = Instant::now();
         for _ in 0..batches {
             let handles: Vec<_> = (0..BATCH).map(|_| spawn(async {})).collect();
-            for h in handles { h.await; }
+            for h in handles {
+                h.await;
+            }
         }
         let total = batches * BATCH;
-        results.push(bench_result("spawn_batch", "task_spawn", total, t0.elapsed()));
+        results.push(bench_result(
+            "spawn_batch",
+            "task_spawn",
+            total,
+            t0.elapsed(),
+        ));
     }
 
     // ── Yield-then-complete ───────────────────────────────────────────────────
@@ -87,7 +101,12 @@ async fn run_task_spawn_bench() {
         for _ in 0..BENCH_ITERS {
             spawn(yield_now()).await;
         }
-        results.push(bench_result("yield_once", "task_spawn", BENCH_ITERS, t0.elapsed()));
+        results.push(bench_result(
+            "yield_once",
+            "task_spawn",
+            BENCH_ITERS,
+            t0.elapsed(),
+        ));
     }
 
     print_table("task_spawn benchmark", &results);

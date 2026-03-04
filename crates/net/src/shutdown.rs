@@ -2,8 +2,8 @@
 
 use std::io;
 
-use monterey_reactor::{FixedFd, with_reactor_mut};
-use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
+use monterey_reactor::submit::{check_io_result, YieldOnCompletion};
+use monterey_reactor::{with_reactor_mut, FixedFd};
 
 /// How to shut down a socket.
 #[derive(Clone, Copy, Debug)]
@@ -28,12 +28,10 @@ pub async fn shutdown(fd: FixedFd, how: Shutdown) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::Shutdown::new(
-            io_uring::types::Fixed(fd.index()),
-            how.to_libc(),
-        )
-        .build()
-        .user_data(ud);
+        let sqe =
+            io_uring::opcode::Shutdown::new(io_uring::types::Fixed(fd.index()), how.to_libc())
+                .build()
+                .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id

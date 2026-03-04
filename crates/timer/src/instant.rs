@@ -21,9 +21,8 @@ pub fn instant_to_timespec(deadline: Instant) -> libc::timespec {
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
 
     let remaining = deadline.saturating_duration_since(now_instant);
-    let total_ns = (ts.tv_sec as u64) * 1_000_000_000
-        + (ts.tv_nsec as u64)
-        + remaining.as_nanos() as u64;
+    let total_ns =
+        (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64) + remaining.as_nanos() as u64;
 
     libc::timespec {
         tv_sec: (total_ns / 1_000_000_000) as libc::time_t,

@@ -13,12 +13,7 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
-use monterey::{
-    Runtime, RuntimeConfig,
-    LinkedChain,
-    submit_linked_chain,
-    spawn,
-};
+use monterey::{spawn, submit_linked_chain, LinkedChain, Runtime, RuntimeConfig};
 
 const ITERS: u64 = 100_000;
 

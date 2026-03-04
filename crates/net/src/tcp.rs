@@ -3,8 +3,8 @@
 use std::io;
 use std::net::SocketAddr;
 
-use monterey_reactor::{FixedFd, with_reactor_mut};
-use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
+use monterey_reactor::submit::{check_io_result, YieldOnCompletion};
+use monterey_reactor::{with_reactor_mut, FixedFd};
 
 use crate::msg_pool::write_sockaddr;
 
@@ -14,7 +14,11 @@ use crate::msg_pool::write_sockaddr;
 /// cores can bind to the same address. The kernel distributes incoming
 /// connections among listeners by 4-tuple hash.
 pub async fn tcp_listen_reuseport(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
-    let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+    let domain = if addr.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
     let fixed = create_socket_direct(domain, libc::SOCK_STREAM).await?;
 
     let one: libc::c_int = 1;
@@ -48,7 +52,13 @@ pub async fn tcp_listen_reuseport(addr: SocketAddr, backlog: u32) -> io::Result<
     // Bind + listen (shared with tcp_listen).
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
-    if let Err(e) = submit_bind(fixed, &storage as *const _ as *const libc::sockaddr, addrlen).await {
+    if let Err(e) = submit_bind(
+        fixed,
+        &storage as *const _ as *const libc::sockaddr,
+        addrlen,
+    )
+    .await
+    {
         close_fixed_fd_background(fixed);
         return Err(e);
     }
@@ -74,7 +84,11 @@ pub async fn tcp_listen_reuseport(addr: SocketAddr, backlog: u32) -> io::Result<
 /// let (conn, peer) = accept_once(listener).await?;
 /// ```
 pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
-    let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+    let domain = if addr.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
     let fixed = create_socket_direct(domain, libc::SOCK_STREAM).await?;
 
     // Set SO_REUSEADDR via io_uring SOCKET_URING_OP_SETSOCKOPT.
@@ -96,7 +110,13 @@ pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
     // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
-    if let Err(e) = submit_bind(fixed, &storage as *const _ as *const libc::sockaddr, addrlen).await {
+    if let Err(e) = submit_bind(
+        fixed,
+        &storage as *const _ as *const libc::sockaddr,
+        addrlen,
+    )
+    .await
+    {
         close_fixed_fd_background(fixed);
         return Err(e);
     }
@@ -122,7 +142,11 @@ pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
 /// send(fd, b"hello").await?;
 /// ```
 pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
-    let domain = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
+    let domain = if addr.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
     let fixed = create_socket_direct(domain, libc::SOCK_STREAM).await?;
 
     // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
@@ -167,14 +191,10 @@ pub(crate) async fn create_socket_direct(domain: i32, sock_type: i32) -> io::Res
         // SOCK_CLOEXEC is omitted: direct fds bypass the process fd table,
         // so close-on-exec is not applicable. SOCK_NONBLOCK is kept as it
         // affects the socket's I/O behavior.
-        let sqe = io_uring::opcode::Socket::new(
-            domain,
-            sock_type | libc::SOCK_NONBLOCK,
-            0,
-        )
-        .file_index(Some(dest))
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::Socket::new(domain, sock_type | libc::SOCK_NONBLOCK, 0)
+            .file_index(Some(dest))
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         Ok((fixed, slot_id))
@@ -226,17 +246,18 @@ pub async fn setsockopt(
 }
 
 /// Bind a socket via io_uring IORING_OP_BIND.
-pub(crate) async fn submit_bind(fd: FixedFd, sockaddr: *const libc::sockaddr, addrlen: libc::socklen_t) -> io::Result<()> {
+pub(crate) async fn submit_bind(
+    fd: FixedFd,
+    sockaddr: *const libc::sockaddr,
+    addrlen: libc::socklen_t,
+) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::Bind::new(
-            io_uring::types::Fixed(fd.index()),
-            sockaddr,
-            addrlen,
-        )
-        .build()
-        .user_data(ud);
+        let sqe =
+            io_uring::opcode::Bind::new(io_uring::types::Fixed(fd.index()), sockaddr, addrlen)
+                .build()
+                .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id
@@ -252,12 +273,9 @@ async fn submit_listen(fd: FixedFd, backlog: u32) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::Listen::new(
-            io_uring::types::Fixed(fd.index()),
-            backlog as i32,
-        )
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::Listen::new(io_uring::types::Fixed(fd.index()), backlog as i32)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id

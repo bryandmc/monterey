@@ -9,10 +9,8 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use monterey_reactor::{
-    ChainFuture, ChainError, FixedFd, LinkedChain, submit_linked_chain,
-};
 use monterey_buffers::OwnedBuf;
+use monterey_reactor::{submit_linked_chain, ChainError, ChainFuture, FixedFd, LinkedChain};
 
 /// Builder for linked I/O chains.
 ///
@@ -63,13 +61,9 @@ impl IoChain {
     /// Writes `len` bytes from `ptr` to `fd` at `offset`.
     /// Caller must guarantee the data lives until `.submit().await` completes.
     pub fn write(self, fd: FixedFd, offset: u64, ptr: *const u8, len: u32) -> Self {
-        let sqe = io_uring::opcode::Write::new(
-            io_uring::types::Fixed(fd.index()),
-            ptr,
-            len,
-        )
-        .offset(offset)
-        .build();
+        let sqe = io_uring::opcode::Write::new(io_uring::types::Fixed(fd.index()), ptr, len)
+            .offset(offset)
+            .build();
 
         Self {
             inner: self.inner.push(sqe),
@@ -89,8 +83,7 @@ impl IoChain {
 
     /// Append an FSYNC operation to the chain.
     pub fn fsync(self, fd: FixedFd) -> Self {
-        let sqe = io_uring::opcode::Fsync::new(io_uring::types::Fixed(fd.index()))
-            .build();
+        let sqe = io_uring::opcode::Fsync::new(io_uring::types::Fixed(fd.index())).build();
 
         Self {
             inner: self.inner.push(sqe),
@@ -99,11 +92,7 @@ impl IoChain {
 
     /// Append an FTRUNCATE operation to the chain.
     pub fn ftruncate(self, fd: FixedFd, len: u64) -> Self {
-        let sqe = io_uring::opcode::Ftruncate::new(
-            io_uring::types::Fixed(fd.index()),
-            len,
-        )
-        .build();
+        let sqe = io_uring::opcode::Ftruncate::new(io_uring::types::Fixed(fd.index()), len).build();
 
         Self {
             inner: self.inner.push(sqe),

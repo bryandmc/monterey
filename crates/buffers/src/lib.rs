@@ -12,11 +12,11 @@ pub mod pool;
 pub mod provided;
 pub mod waiting;
 
-pub use pool::{BufferPool, OwnedBuf, BufferRef, SharedBufferPool, FixedBufSlice, acquire_buf};
-pub use fixed::FixedBufferPool;
-pub use provided::{ProvidedBufRing, ProvidedBufRef, DetachedBuf};
-pub use waiting::{WaitingBufferPool, SharedWaitingPool, AcquireFuture};
 pub use aligned::{AlignedBuffer, MmapRegion};
+pub use fixed::FixedBufferPool;
+pub use pool::{acquire_buf, BufferPool, BufferRef, FixedBufSlice, OwnedBuf, SharedBufferPool};
+pub use provided::{DetachedBuf, ProvidedBufRef, ProvidedBufRing};
+pub use waiting::{AcquireFuture, SharedWaitingPool, WaitingBufferPool};
 
 /// Huge page policy for buffer memory allocations.
 ///

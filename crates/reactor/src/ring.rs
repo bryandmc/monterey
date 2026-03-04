@@ -5,7 +5,7 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
-use io_uring::{squeue, cqueue, types};
+use io_uring::{cqueue, squeue, types};
 
 /// The main ring type — uses 128-byte SQEs for URING_CMD (NVMe passthrough)
 /// and 32-byte CQEs so that multishot/ZC RX completions can carry `big_cqe`.
@@ -17,8 +17,8 @@ type IoPollRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry32>;
 use monterey_buffers::BufferPool;
 
 use crate::cqe::{
-    CompletionSlab, OpType, RawCqe, SlotId, TimespecIdx, TimespecPool,
-    decode_user_data, encode_user_data,
+    decode_user_data, encode_user_data, CompletionSlab, OpType, RawCqe, SlotId, TimespecIdx,
+    TimespecPool,
 };
 use crate::registered::{FixedFd, FixedFileTable};
 
@@ -245,7 +245,7 @@ impl Reactor {
         // and 32-byte CQEs (for ZC RX big_cqe). IORING_SETUP_SQE128 and
         // IORING_SETUP_CQE32 are set automatically by the type parameters.
         let mut builder = MainRing::builder();
-        builder.setup_single_issuer();  // Compatible with both modes.
+        builder.setup_single_issuer(); // Compatible with both modes.
 
         if let Some(ref sq) = config.sqpoll {
             // SQPOLL: kernel thread polls the SQ ring. Incompatible with both
@@ -264,7 +264,7 @@ impl Reactor {
 
     fn build_iopoll_ring(config: &IoPollConfig) -> io::Result<IoPollRing> {
         IoPollRing::builder()
-            .setup_iopoll()           // IORING_SETUP_IOPOLL — kernel polls for completions
+            .setup_iopoll() // IORING_SETUP_IOPOLL — kernel polls for completions
             .setup_single_issuer()
             .build(config.ring_size)
     }
@@ -369,12 +369,7 @@ impl Reactor {
     ///
     /// The ring memory at `ring_addr` must remain valid until `unregister_buf_ring`
     /// is called or the ring is destroyed.
-    pub fn register_buf_ring(
-        &self,
-        ring_addr: u64,
-        entries: u16,
-        bgid: u16,
-    ) -> io::Result<()> {
+    pub fn register_buf_ring(&self, ring_addr: u64, entries: u16, bgid: u16) -> io::Result<()> {
         unsafe {
             self.ring
                 .submitter()
@@ -457,10 +452,7 @@ impl Reactor {
         if let Some(ref mut iopoll) = self.iopoll_ring {
             // SAFETY: the SQE is fully initialized; we own the IOPOLL ring exclusively.
             unsafe {
-                iopoll
-                    .submission()
-                    .push(&sqe128)
-                    .expect("IOPOLL SQ full");
+                iopoll.submission().push(&sqe128).expect("IOPOLL SQ full");
             }
             self.pending_iopoll_sqes += 1;
             self.iopoll_inflight += 1;
@@ -547,11 +539,7 @@ impl Reactor {
     /// counts towards `min`, so the call returns no later than `timeout` even
     /// if no real I/O completes. Any stale timeout CQEs that arrive on
     /// subsequent polls are silently discarded (user_data = 0, no slot).
-    pub fn submit_and_wait_timeout(
-        &mut self,
-        min: usize,
-        timeout: Duration,
-    ) -> io::Result<usize> {
+    pub fn submit_and_wait_timeout(&mut self, min: usize, timeout: Duration) -> io::Result<usize> {
         let ts = types::Timespec::new()
             .sec(timeout.as_secs())
             .nsec(timeout.subsec_nanos());
@@ -830,11 +818,7 @@ impl Reactor {
     /// # Safety
     ///
     /// `ts` must remain valid until the SQE is consumed by the kernel.
-    pub fn update_timeout(
-        &mut self,
-        user_data: u64,
-        ts: *const types::Timespec,
-    ) -> io::Result<()> {
+    pub fn update_timeout(&mut self, user_data: u64, ts: *const types::Timespec) -> io::Result<()> {
         let sqe = io_uring::opcode::TimeoutUpdate::new(user_data, ts)
             .flags(io_uring::types::TimeoutFlags::ABS)
             .build()
@@ -899,17 +883,20 @@ impl Reactor {
         // completions from I/O completions on the target core.
         const CQE_FLAG_MSG_RING: u32 = 1 << 24;
         let sqe = crate::sqe::msg_ring(target_ring_fd, msg_type as i32, payload, CQE_FLAG_MSG_RING)
-            .user_data(encode_user_data(OpType::MsgRing, SlotId { index: 0, generation: 0 }));
+            .user_data(encode_user_data(
+                OpType::MsgRing,
+                SlotId {
+                    index: 0,
+                    generation: 0,
+                },
+            ));
         self.push_sqe(sqe);
     }
 
     // ── IFQ registration ────────────────────────────────────────────────────
 
     /// Register a ZC RX interface queue on the main ring.
-    pub fn register_ifq(
-        &self,
-        ifq_reg: &io_uring::types::io_uring_zcrx_ifq_reg,
-    ) -> io::Result<()> {
+    pub fn register_ifq(&self, ifq_reg: &io_uring::types::io_uring_zcrx_ifq_reg) -> io::Result<()> {
         self.ring.submitter().register_ifq(ifq_reg)
     }
 }

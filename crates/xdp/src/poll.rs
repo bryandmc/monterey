@@ -14,10 +14,7 @@ use crate::socket::XdpSocket;
 /// The callback drains the Rx ring (waking the `XdpRxStream` waker if
 /// packets are found), drains the completion ring (recycling frames),
 /// and refills the fill ring.
-pub fn register_busy_poll(
-    socket: Rc<RefCell<XdpSocket>>,
-    rx_waker: Rc<RefCell<Option<Waker>>>,
-) {
+pub fn register_busy_poll(socket: Rc<RefCell<XdpSocket>>, rx_waker: Rc<RefCell<Option<Waker>>>) {
     let poll_fn: Box<dyn FnMut() -> bool> = Box::new(move || {
         let mut did_work = false;
 

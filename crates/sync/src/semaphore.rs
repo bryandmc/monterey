@@ -69,7 +69,10 @@ impl<'a> Future for AcquireFuture<'a> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<SemaphorePermit<'a>> {
         if self.sem.permits.get() >= self.n {
             self.sem.permits.set(self.sem.permits.get() - self.n);
-            Poll::Ready(SemaphorePermit { sem: self.sem, n: self.n })
+            Poll::Ready(SemaphorePermit {
+                sem: self.sem,
+                n: self.n,
+            })
         } else {
             self.sem
                 .waiters

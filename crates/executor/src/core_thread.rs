@@ -2,13 +2,15 @@
 
 use std::sync::{Arc, Barrier};
 
-use monterey_reactor::{RingConfig, RingFdTable, RING_FD_TABLE,
-                       CoreContext, install_core_context, take_core_context};
-use monterey_buffers::{FixedBufferPool, BufferConfig, BufferPool, ProvidedBufRing,
-                       WaitingBufferPool, HugePages};
+use monterey_buffers::{
+    BufferConfig, BufferPool, FixedBufferPool, HugePages, ProvidedBufRing, WaitingBufferPool,
+};
+use monterey_reactor::{
+    install_core_context, take_core_context, CoreContext, RingConfig, RingFdTable, RING_FD_TABLE,
+};
 
 use crate::executor::Executor;
-use crate::{CURRENT_EXECUTOR, CORE_ID, Scheduler};
+use crate::{Scheduler, CORE_ID, CURRENT_EXECUTOR};
 
 /// Per-core configuration derived from `RuntimeConfig`.
 pub struct CoreConfig {
@@ -29,11 +31,7 @@ pub struct CoreConfig {
 /// Entry point for each core thread.
 ///
 /// Called by `Runtime::start()` on a freshly-spawned OS thread.
-pub fn core_main(
-    config: CoreConfig,
-    ring_fd_table: Arc<RingFdTable>,
-    init_barrier: Arc<Barrier>,
-) {
+pub fn core_main(config: CoreConfig, ring_fd_table: Arc<RingFdTable>, init_barrier: Arc<Barrier>) {
     // 1. Pin to physical core.
     pin_to_core(config.physical_core);
 
@@ -64,8 +62,8 @@ pub fn core_main(
     let mut combined_iovecs = provided_ring.as_iovecs();
     combined_iovecs.extend(fixed_pool.borrow().as_iovecs());
 
-    let mut reactor = monterey_reactor::Reactor::new(config.core_id, &config.ring)
-        .expect("io_uring init failed");
+    let mut reactor =
+        monterey_reactor::Reactor::new(config.core_id, &config.ring).expect("io_uring init failed");
     reactor
         .register_buffers_raw(&combined_iovecs)
         .expect("combined buffer registration failed");
@@ -104,9 +102,7 @@ pub fn core_main(
     //    Store in CURRENT_EXECUTOR so that on_app_message() can register
     //    handlers during init_fn. spawn() goes through SPAWN_QUEUE instead.
     let scheduler = (config.scheduler)();
-    CURRENT_EXECUTOR.with(|e| *e.borrow_mut() = Some(
-        Executor::new(config.core_id, scheduler)
-    ));
+    CURRENT_EXECUTOR.with(|e| *e.borrow_mut() = Some(Executor::new(config.core_id, scheduler)));
 
     // 10. Run optional core-init function.
     if let Some(init) = config.init_fn {
@@ -137,11 +133,9 @@ pub fn core_main(
         {
             // SAFETY: single-threaded, no aliased &mut during this block.
             let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
-            let _ = reactor.poll_completions(
-                |result, payload| {
-                    msg_events.push((result, payload));
-                },
-            );
+            let _ = reactor.poll_completions(|result, payload| {
+                msg_events.push((result, payload));
+            });
         }
         for (result, payload) in msg_events.drain(..) {
             executor.handle_msg_ring_cqe(result, payload);
@@ -243,7 +237,12 @@ pub fn core_main(
     let ctx = take_core_context().expect("core context missing at teardown");
 
     // 3. Decompose CoreContext for ordered dropping.
-    let CoreContext { reactor, provided_ring, waiting_pool, .. } = *ctx;
+    let CoreContext {
+        reactor,
+        provided_ring,
+        waiting_pool,
+        ..
+    } = *ctx;
     let reactor = reactor.into_inner();
 
     // 4. Unregister buffers while the reactor is still alive.
@@ -254,8 +253,8 @@ pub fn core_main(
     drop(reactor);
 
     // 6. Now safe to free buffer memory.
-    drop(provided_ring);   // ProvidedBufRing::drop → munmap
-    drop(waiting_pool);    // WaitingBufferPool Rc
+    drop(provided_ring); // ProvidedBufRing::drop → munmap
+    drop(waiting_pool); // WaitingBufferPool Rc
 
     // 7. Clear remaining thread-locals (no ordering constraints).
     RING_FD_TABLE.with(|t| *t.borrow_mut() = None);

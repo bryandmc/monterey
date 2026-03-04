@@ -16,11 +16,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use monterey::{
-    Runtime, RuntimeConfig,
-    FixedFd, LazySocketAddr,
-    tcp_listen, accept_once,
-    recv, send, close,
-    spawn,
+    accept_once, close, recv, send, spawn, tcp_listen, FixedFd, LazySocketAddr, Runtime,
+    RuntimeConfig,
 };
 
 fn main() -> std::io::Result<()> {
@@ -78,9 +75,7 @@ async fn echo_connection(fd: FixedFd, peer: LazySocketAddr, buf_group: u16) {
 
     loop {
         // Poll the multishot recv stream manually.
-        let buf = match futures::future::poll_fn(|cx| {
-            Pin::new(&mut stream).poll_next(cx)
-        }).await {
+        let buf = match futures::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await {
             Some(Ok(b)) => b,
             Some(Err(e)) => {
                 eprintln!("recv error from {peer}: {e}");

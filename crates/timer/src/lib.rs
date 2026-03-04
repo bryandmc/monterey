@@ -21,10 +21,10 @@
 //! }
 //! ```
 
+pub mod instant;
 pub mod sleep;
 pub mod timeout;
-pub mod instant;
 
+pub use instant::instant_to_timespec;
 pub use sleep::{sleep, sleep_until, SleepFuture};
 pub use timeout::{timeout, Elapsed};
-pub use instant::instant_to_timespec;

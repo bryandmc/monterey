@@ -113,11 +113,7 @@ pub fn bpf_map_create_xskmap(max_entries: u32) -> io::Result<RawFd> {
 /// Load a BPF program.
 ///
 /// Returns the program file descriptor.
-pub fn bpf_prog_load(
-    prog_type: u32,
-    insns: &[BpfInsn],
-    license: &[u8],
-) -> io::Result<RawFd> {
+pub fn bpf_prog_load(prog_type: u32, insns: &[BpfInsn], license: &[u8]) -> io::Result<RawFd> {
     // union bpf_attr for BPF_PROG_LOAD:
     //   offset 0: prog_type (u32)
     //   offset 4: insn_cnt (u32)
@@ -200,22 +196,17 @@ pub fn default_redirect_insns(map_fd: RawFd) -> Vec<BpfInsn> {
     vec![
         // r6 = r1 (save ctx — r1 is clobbered by LD_MAP_FD below)
         BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_X, 6, 1, 0, 0),
-
         // r1 = map_fd (BPF_LD_MAP_FD — pseudo 64-bit immediate, 2 insns)
         // src_reg=1 means BPF_PSEUDO_MAP_FD; kernel replaces imm with map ptr.
         BpfInsn::new(BPF_LD | BPF_DW | BPF_IMM, 1, 1, 0, map_fd),
         BpfInsn::new(0, 0, 0, 0, 0), // upper 32 bits = 0
-
         // r2 = *(u32 *)(r6 + 16) — ctx->rx_queue_index
         // BPF_LDX | BPF_MEM | BPF_W = 0x61
         BpfInsn::new(BPF_LDX | BPF_MEM | BPF_W, 2, 6, 16, 0),
-
         // r3 = XDP_PASS (fallback action if queue not in map)
         BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 3, 0, 0, XDP_PASS as i32),
-
         // call bpf_redirect_map(r1=map, r2=key, r3=flags)
         BpfInsn::new(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_REDIRECT_MAP),
-
         // exit (return value of bpf_redirect_map is in r0)
         BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
     ]

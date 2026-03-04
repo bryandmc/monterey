@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::cqe::SlotId;
-use crate::{with_reactor, try_with_reactor_mut, with_reactor_mut};
+use crate::{try_with_reactor_mut, with_reactor, with_reactor_mut};
 
 /// A future that yields once and resolves when the associated CQE arrives.
 ///
@@ -76,9 +76,7 @@ impl MultiCompletion {
     /// Returns `Ready(Some(cqe))` if a CQE is available, `Ready(None)` if the
     /// operation is complete, or `Pending` if waiting for more CQEs.
     pub fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<crate::cqe::RawCqe>> {
-        with_reactor(|reactor| {
-            reactor.slab().poll_multi(self.slot_id, cx)
-        })
+        with_reactor(|reactor| reactor.slab().poll_multi(self.slot_id, cx))
     }
 
     /// Returns the user_data associated with this multi-shot operation.

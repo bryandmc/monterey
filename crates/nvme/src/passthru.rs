@@ -1,10 +1,10 @@
 //! NVMe passthrough submission via `IORING_OP_URING_CMD`.
 
-use monterey_buffers::{OwnedBuf, BufferRef};
-use monterey_reactor::{FixedFd, with_reactor_mut, acquire_buf_async};
+use monterey_buffers::{BufferRef, OwnedBuf};
 use monterey_reactor::submit::YieldOnCompletion;
+use monterey_reactor::{acquire_buf_async, with_reactor_mut, FixedFd};
 
-use crate::command::{NvmeCommand, NVME_URING_CMD_IO, NVME_URING_CMD_ADMIN};
+use crate::command::{NvmeCommand, NVME_URING_CMD_ADMIN, NVME_URING_CMD_IO};
 use crate::device::NvmeDevice;
 use crate::error::NvmeError;
 
@@ -43,11 +43,9 @@ async fn nvme_passthru_inner(
             );
         }
 
-        let mut builder = io_uring::opcode::UringCmd80::new(
-            io_uring::types::Fixed(fd.index()),
-            cmd_type,
-        )
-        .cmd(cmd_bytes);
+        let mut builder =
+            io_uring::opcode::UringCmd80::new(io_uring::types::Fixed(fd.index()), cmd_type)
+                .cmd(cmd_bytes);
 
         // Use registered buffers when available — tells the kernel to use
         // pre-pinned DMA mappings instead of per-I/O page pin/unpin.
@@ -70,7 +68,10 @@ async fn nvme_passthru_inner(
     if result != 0 {
         Err(NvmeError::from_kernel_result(result))
     } else {
-        Ok(NvmeResult { status: 0, result: 0 })
+        Ok(NvmeResult {
+            status: 0,
+            result: 0,
+        })
     }
 }
 
@@ -115,11 +116,7 @@ pub async fn nvme_read(
 
 /// Write the contents of `buf` starting at `lba`.
 /// `buf` must be in a registered fixed buffer.
-pub async fn nvme_write(
-    dev: &NvmeDevice,
-    lba: u64,
-    buf: &OwnedBuf,
-) -> Result<(), NvmeError> {
+pub async fn nvme_write(dev: &NvmeDevice, lba: u64, buf: &OwnedBuf) -> Result<(), NvmeError> {
     let num_blocks = (buf.capacity() / dev.params().lba_size) as u16;
     let cmd = NvmeCommand::write(dev.nsid(), lba, num_blocks);
     nvme_passthru(dev.fixed_fd(), cmd, Some(buf)).await?;
@@ -127,11 +124,7 @@ pub async fn nvme_write(
 }
 
 /// Write with Force Unit Access — guaranteed persistent on completion.
-pub async fn nvme_write_fua(
-    dev: &NvmeDevice,
-    lba: u64,
-    buf: &OwnedBuf,
-) -> Result<(), NvmeError> {
+pub async fn nvme_write_fua(dev: &NvmeDevice, lba: u64, buf: &OwnedBuf) -> Result<(), NvmeError> {
     let num_blocks = (buf.capacity() / dev.params().lba_size) as u16;
     let cmd = NvmeCommand::write_fua(dev.nsid(), lba, num_blocks);
     nvme_passthru(dev.fixed_fd(), cmd, Some(buf)).await?;

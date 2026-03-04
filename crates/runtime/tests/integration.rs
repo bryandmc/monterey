@@ -3,25 +3,20 @@
 //! These tests start a real runtime with io_uring rings and exercise
 //! the full I/O path. They require Linux 6.7+ with io_uring support.
 
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use monterey::{
-    Runtime, RuntimeConfig, RingConfig, SqPollConfig,
-    bounded, sleep, timeout,
-    open, OpenFlags,
-    read, write_direct, write_provided, readv, readv_direct, writev, writev_direct,
-    fsync, fdatasync,
-    rename, mkdir, unlink, rmdir, statx, StatxMask,
-    pipe, splice, SpliceFlags,
-    tcp_listen, tcp_connect, accept_once,
-    recv, recv_once,
-    send, send_fixed, send_zc_report, shutdown, close, Shutdown,
-    acquire_buf, acquire_buf_async, current_buf_pool,
-    BufferConfig,
-    send_typed, on_typed_message,
-    spawn_with_priority, spawn_background, yield_now,
-    PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_IDLE,
+    accept_once, acquire_buf, acquire_buf_async, bounded, close, current_buf_pool, fdatasync,
+    fsync, mkdir, on_typed_message, open, pipe, read, readv, readv_direct, recv, recv_once, rename,
+    rmdir, send, send_fixed, send_typed, send_zc_report, shutdown, sleep, spawn_background,
+    spawn_with_priority, splice, statx, tcp_connect, tcp_listen, timeout, unlink, write_direct,
+    write_provided, writev, writev_direct, yield_now, BufferConfig, OpenFlags, RingConfig, Runtime,
+    RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig, StatxMask, PRIORITY_HIGH, PRIORITY_IDLE,
+    PRIORITY_NORMAL,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -153,8 +148,16 @@ fn sleep_completes() {
                 let start = std::time::Instant::now();
                 sleep(Duration::from_millis(10)).await;
                 let elapsed = start.elapsed();
-                assert!(elapsed >= Duration::from_millis(10), "sleep returned too early: {:?}", elapsed);
-                assert!(elapsed < Duration::from_millis(500), "sleep took too long: {:?}", elapsed);
+                assert!(
+                    elapsed >= Duration::from_millis(10),
+                    "sleep returned too early: {:?}",
+                    elapsed
+                );
+                assert!(
+                    elapsed < Duration::from_millis(500),
+                    "sleep took too long: {:?}",
+                    elapsed
+                );
                 done.store(true, Ordering::SeqCst);
             });
         })),
@@ -182,11 +185,8 @@ fn timeout_expires() {
         init_fn: Some(Arc::new(move || {
             let done = done2.clone();
             monterey::spawn(async move {
-                let result = timeout(
-                    Duration::from_millis(10),
-                    sleep(Duration::from_secs(10)),
-                )
-                .await;
+                let result =
+                    timeout(Duration::from_millis(10), sleep(Duration::from_secs(10))).await;
                 assert!(result.is_err(), "expected timeout");
                 done.store(true, Ordering::SeqCst);
             });
@@ -231,7 +231,9 @@ fn fs_open_read_write() {
                 // Write via buffered read path (using the read/write SQE helpers).
                 let data = b"hello monterey";
                 let buf = monterey::OwnedBuf::from_slice(data);
-                monterey::write_direct(fd, 0, &buf).await.expect("write failed");
+                monterey::write_direct(fd, 0, &buf)
+                    .await
+                    .expect("write failed");
 
                 // Read it back.
                 let result = monterey::read(fd, 0).await.expect("read failed");
@@ -267,7 +269,9 @@ fn fs_read_buffered() {
     run_async_test(move || {
         let path = path.clone();
         async move {
-            let fd = open(&path, OpenFlags::read_only()).await.expect("open failed");
+            let fd = open(&path, OpenFlags::read_only())
+                .await
+                .expect("open failed");
             let result = read(fd, 0).await.expect("read failed");
             assert_eq!(result.as_slice(), &data[..]);
             close(fd).await.expect("close failed");
@@ -294,13 +298,18 @@ fn fs_write_read_roundtrip() {
     run_async_test_with_config(config, move || {
         let path = path.clone();
         async move {
-            let fd = open(&path, OpenFlags {
-                read: true,
-                write: true,
-                create: true,
-                truncate: true,
-                ..Default::default()
-            }).await.expect("open failed");
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
 
             let data = b"roundtrip write+read via monterey";
             let pool = current_buf_pool();
@@ -343,7 +352,9 @@ fn fs_mkdir_statx_rmdir() {
             mkdir(&dir_path, 0o755).await.expect("mkdir failed");
 
             // Verify it's a directory via statx.
-            let st = statx(&dir_path, StatxMask::TYPE).await.expect("statx failed");
+            let st = statx(&dir_path, StatxMask::TYPE)
+                .await
+                .expect("statx failed");
             assert_eq!(
                 st.stx_mode as u32 & libc::S_IFMT,
                 libc::S_IFDIR,
@@ -375,7 +386,9 @@ fn fs_rename_unlink() {
             rename(&src, &dst).await.expect("rename failed");
 
             // Verify destination exists.
-            let st = statx(&dst, StatxMask::SIZE).await.expect("statx dst failed");
+            let st = statx(&dst, StatxMask::SIZE)
+                .await
+                .expect("statx dst failed");
             assert_eq!(st.stx_size, 9); // "rename me" is 9 bytes
 
             // Verify source is gone.
@@ -408,13 +421,18 @@ fn fs_fsync_fdatasync() {
     run_async_test_with_config(config, move || {
         let path = path.clone();
         async move {
-            let fd = open(&path, OpenFlags {
-                read: true,
-                write: true,
-                create: true,
-                truncate: true,
-                ..Default::default()
-            }).await.expect("open failed");
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
 
             let pool = current_buf_pool();
             let mut buf = acquire_buf(&pool).expect("no buffer available");
@@ -455,35 +473,49 @@ fn fs_pipe_splice() {
         async move {
             // Open source for reading.
             let src_fd = open(&src_path, OpenFlags::read_only())
-                .await.expect("open src failed");
+                .await
+                .expect("open src failed");
 
             // Open destination for writing.
-            let dst_fd = open(&dst_path, OpenFlags {
-                write: true,
-                create: true,
-                truncate: true,
-                ..Default::default()
-            }).await.expect("open dst failed");
+            let dst_fd = open(
+                &dst_path,
+                OpenFlags {
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open dst failed");
 
             // Create a pipe.
             let (pipe_r, pipe_w) = pipe().await.expect("pipe failed");
 
             // Splice: source file → pipe write end.
             let spliced = splice(
-                src_fd, Some(0),
-                pipe_w, None,
+                src_fd,
+                Some(0),
+                pipe_w,
+                None,
                 data.len(),
                 SpliceFlags::default(),
-            ).await.expect("splice src→pipe failed");
+            )
+            .await
+            .expect("splice src→pipe failed");
             assert_eq!(spliced, data.len());
 
             // Splice: pipe read end → destination file.
             let spliced = splice(
-                pipe_r, None,
-                dst_fd, Some(0),
+                pipe_r,
+                None,
+                dst_fd,
+                Some(0),
                 data.len(),
                 SpliceFlags::default(),
-            ).await.expect("splice pipe→dst failed");
+            )
+            .await
+            .expect("splice pipe→dst failed");
             assert_eq!(spliced, data.len());
 
             close(src_fd).await.ok();
@@ -511,13 +543,21 @@ fn fs_readv_scatter() {
     run_async_test(move || {
         let path = path.clone();
         async move {
-            let fd = open(&path, OpenFlags::read_only()).await.expect("open failed");
+            let fd = open(&path, OpenFlags::read_only())
+                .await
+                .expect("open failed");
 
             let mut buf_a = [0u8; 4];
             let mut buf_b = [0u8; 8];
             let iovecs = [
-                libc::iovec { iov_base: buf_a.as_mut_ptr() as *mut _, iov_len: buf_a.len() },
-                libc::iovec { iov_base: buf_b.as_mut_ptr() as *mut _, iov_len: buf_b.len() },
+                libc::iovec {
+                    iov_base: buf_a.as_mut_ptr() as *mut _,
+                    iov_len: buf_a.len(),
+                },
+                libc::iovec {
+                    iov_base: buf_b.as_mut_ptr() as *mut _,
+                    iov_len: buf_b.len(),
+                },
             ];
 
             let n = readv(fd, 0, &iovecs).await.expect("readv failed");
@@ -548,19 +588,30 @@ fn fs_writev_gather() {
     run_async_test_with_config(config, move || {
         let path = path.clone();
         async move {
-            let fd = open(&path, OpenFlags {
-                read: true,
-                write: true,
-                create: true,
-                truncate: true,
-                ..Default::default()
-            }).await.expect("open failed");
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
 
             let chunk_a = b"hello ";
             let chunk_b = b"monterey";
             let iovecs = [
-                libc::iovec { iov_base: chunk_a.as_ptr() as *mut _, iov_len: chunk_a.len() },
-                libc::iovec { iov_base: chunk_b.as_ptr() as *mut _, iov_len: chunk_b.len() },
+                libc::iovec {
+                    iov_base: chunk_a.as_ptr() as *mut _,
+                    iov_len: chunk_a.len(),
+                },
+                libc::iovec {
+                    iov_base: chunk_b.as_ptr() as *mut _,
+                    iov_len: chunk_b.len(),
+                },
             ];
 
             let n = writev(fd, 0, &iovecs).await.expect("writev failed");
@@ -592,22 +643,36 @@ fn fs_writev_readv_roundtrip() {
     run_async_test_with_config(config, move || {
         let path = path.clone();
         async move {
-            let fd = open(&path, OpenFlags {
-                read: true,
-                write: true,
-                create: true,
-                truncate: true,
-                ..Default::default()
-            }).await.expect("open failed");
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
 
             // Write 3 chunks.
             let w1 = b"aaa";
             let w2 = b"BBBBB";
             let w3 = b"cc";
             let write_iovecs = [
-                libc::iovec { iov_base: w1.as_ptr() as *mut _, iov_len: w1.len() },
-                libc::iovec { iov_base: w2.as_ptr() as *mut _, iov_len: w2.len() },
-                libc::iovec { iov_base: w3.as_ptr() as *mut _, iov_len: w3.len() },
+                libc::iovec {
+                    iov_base: w1.as_ptr() as *mut _,
+                    iov_len: w1.len(),
+                },
+                libc::iovec {
+                    iov_base: w2.as_ptr() as *mut _,
+                    iov_len: w2.len(),
+                },
+                libc::iovec {
+                    iov_base: w3.as_ptr() as *mut _,
+                    iov_len: w3.len(),
+                },
             ];
 
             let written = writev(fd, 0, &write_iovecs).await.expect("writev failed");
@@ -617,8 +682,14 @@ fn fs_writev_readv_roundtrip() {
             let mut r1 = [0u8; 5];
             let mut r2 = [0u8; 5];
             let read_iovecs = [
-                libc::iovec { iov_base: r1.as_mut_ptr() as *mut _, iov_len: r1.len() },
-                libc::iovec { iov_base: r2.as_mut_ptr() as *mut _, iov_len: r2.len() },
+                libc::iovec {
+                    iov_base: r1.as_mut_ptr() as *mut _,
+                    iov_len: r1.len(),
+                },
+                libc::iovec {
+                    iov_base: r2.as_mut_ptr() as *mut _,
+                    iov_len: r2.len(),
+                },
             ];
 
             let n = readv(fd, 0, &read_iovecs).await.expect("readv failed");
@@ -649,30 +720,46 @@ fn fs_readv_direct_roundtrip() {
     run_async_test_with_config(config, move || {
         let path = path.clone();
         async move {
-            let fd = open(&path, OpenFlags {
-                read: true,
-                write: true,
-                create: true,
-                truncate: true,
-                ..Default::default()
-            }).await.expect("open failed");
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
 
             let w1 = b"DIRECT";
             let w2 = b"test";
             let write_iovecs = [
-                libc::iovec { iov_base: w1.as_ptr() as *mut _, iov_len: w1.len() },
-                libc::iovec { iov_base: w2.as_ptr() as *mut _, iov_len: w2.len() },
+                libc::iovec {
+                    iov_base: w1.as_ptr() as *mut _,
+                    iov_len: w1.len(),
+                },
+                libc::iovec {
+                    iov_base: w2.as_ptr() as *mut _,
+                    iov_len: w2.len(),
+                },
             ];
 
-            let written = writev_direct(fd, 0, &write_iovecs).await.expect("writev_direct failed");
+            let written = writev_direct(fd, 0, &write_iovecs)
+                .await
+                .expect("writev_direct failed");
             assert_eq!(written, 10);
 
             let mut r = [0u8; 10];
-            let read_iovecs = [
-                libc::iovec { iov_base: r.as_mut_ptr() as *mut _, iov_len: r.len() },
-            ];
+            let read_iovecs = [libc::iovec {
+                iov_base: r.as_mut_ptr() as *mut _,
+                iov_len: r.len(),
+            }];
 
-            let n = readv_direct(fd, 0, &read_iovecs).await.expect("readv_direct failed");
+            let n = readv_direct(fd, 0, &read_iovecs)
+                .await
+                .expect("readv_direct failed");
             assert_eq!(n, 10);
             assert_eq!(&r, b"DIRECTtest");
 
@@ -696,7 +783,9 @@ fn tcp_connect_send_recv() {
         // Spawn a client that connects and sends data.
         monterey::spawn(async move {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
-            send(client, b"hello from client").await.expect("send failed");
+            send(client, b"hello from client")
+                .await
+                .expect("send failed");
             close(client).await.ok();
         });
 
@@ -759,7 +848,9 @@ fn tcp_shutdown_eof() {
         monterey::spawn(async move {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
             send(client, b"before shutdown").await.expect("send failed");
-            shutdown(client, Shutdown::Write).await.expect("shutdown failed");
+            shutdown(client, Shutdown::Write)
+                .await
+                .expect("shutdown failed");
             // Keep client alive long enough for server to read EOF.
             sleep(Duration::from_millis(100)).await;
             close(client).await.ok();
@@ -773,7 +864,11 @@ fn tcp_shutdown_eof() {
 
         // After client shutdown(Write), server should see EOF (empty read).
         let eof = read(conn, 0).await.expect("server read eof failed");
-        assert!(eof.as_slice().is_empty(), "expected EOF (empty read), got {} bytes", eof.as_slice().len());
+        assert!(
+            eof.as_slice().is_empty(),
+            "expected EOF (empty read), got {} bytes",
+            eof.as_slice().len()
+        );
 
         close(conn).await.ok();
         close(listener).await.ok();
@@ -798,7 +893,9 @@ fn tcp_send_zc_report() {
             let data = b"zc report test";
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
 
-            let result = send_zc_report(client, &buf).await.expect("send_zc_report failed");
+            let result = send_zc_report(client, &buf)
+                .await
+                .expect("send_zc_report failed");
             eprintln!(
                 "[tcp_send_zc_report] bytes_sent={}, was_zero_copy={}",
                 result.bytes_sent, result.was_zero_copy,
@@ -872,7 +969,11 @@ fn sqpoll_cpu() -> Option<u32> {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    if cpus >= 2 { Some(1) } else { None }
+    if cpus >= 2 {
+        Some(1)
+    } else {
+        None
+    }
 }
 
 /// RuntimeConfig with SQPOLL enabled and IOPOLL disabled.
@@ -935,31 +1036,45 @@ fn sqpoll_pipe_splice() {
         let dst_path = dst_path.clone();
         async move {
             let src_fd = open(&src_path, OpenFlags::read_only())
-                .await.expect("open src failed");
+                .await
+                .expect("open src failed");
 
-            let dst_fd = open(&dst_path, OpenFlags {
-                write: true,
-                create: true,
-                truncate: true,
-                ..Default::default()
-            }).await.expect("open dst failed");
+            let dst_fd = open(
+                &dst_path,
+                OpenFlags {
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open dst failed");
 
             let (pipe_r, pipe_w) = pipe().await.expect("pipe failed");
 
             let spliced = splice(
-                src_fd, Some(0),
-                pipe_w, None,
+                src_fd,
+                Some(0),
+                pipe_w,
+                None,
                 data.len(),
                 SpliceFlags::default(),
-            ).await.expect("splice src→pipe failed");
+            )
+            .await
+            .expect("splice src→pipe failed");
             assert_eq!(spliced, data.len());
 
             let spliced = splice(
-                pipe_r, None,
-                dst_fd, Some(0),
+                pipe_r,
+                None,
+                dst_fd,
+                Some(0),
                 data.len(),
                 SpliceFlags::default(),
-            ).await.expect("splice pipe→dst failed");
+            )
+            .await
+            .expect("splice pipe→dst failed");
             assert_eq!(spliced, data.len());
 
             close(src_fd).await.ok();
@@ -988,8 +1103,16 @@ fn sqpoll_timer() {
         let start = std::time::Instant::now();
         sleep(Duration::from_millis(25)).await;
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(25), "sleep returned too early: {:?}", elapsed);
-        assert!(elapsed < Duration::from_millis(500), "sleep took too long: {:?}", elapsed);
+        assert!(
+            elapsed >= Duration::from_millis(25),
+            "sleep returned too early: {:?}",
+            elapsed
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "sleep took too long: {:?}",
+            elapsed
+        );
     });
 }
 
@@ -1050,9 +1173,8 @@ fn recv_multishot_buffer_select() {
         let mut received = Vec::new();
 
         loop {
-            let item = futures::future::poll_fn(|cx| {
-                std::pin::Pin::new(&mut stream).poll_next(cx)
-            }).await;
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
             match item {
                 Some(Ok(bref)) => {
                     received.extend_from_slice(bref.as_slice());
@@ -1097,13 +1219,18 @@ fn zero_copy_recv_write_provided() {
         let path = path.clone();
         async move {
             // Open a file for writing + reading back.
-            let fd = open(&path, OpenFlags {
-                read: true,
-                write: true,
-                create: true,
-                truncate: true,
-                ..Default::default()
-            }).await.expect("open failed");
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
 
             // Set up TCP loopback.
             let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
@@ -1111,7 +1238,9 @@ fn zero_copy_recv_write_provided() {
             // Client sends data.
             monterey::spawn(async move {
                 let client = tcp_connect(addr).await.expect("tcp_connect failed");
-                send(client, b"zero-copy recv to file!").await.expect("send failed");
+                send(client, b"zero-copy recv to file!")
+                    .await
+                    .expect("send failed");
                 close(client).await.ok();
             });
 
@@ -1129,7 +1258,9 @@ fn zero_copy_recv_write_provided() {
             // 3. Write to file via WriteFixed using the same physical buffer.
             //    detached.fixed_index() is valid because both tiers share one
             //    IORING_REGISTER_BUFFERS registration.
-            let written = write_provided(fd, 0, detached).await.expect("write_provided failed");
+            let written = write_provided(fd, 0, detached)
+                .await
+                .expect("write_provided failed");
             assert_eq!(written, recv_len);
             // DetachedBuf dropped here → buffer recycled back to provided ring.
 
@@ -1211,7 +1342,11 @@ fn typed_message_cross_core() {
     }
     std::thread::sleep(Duration::from_millis(50));
 
-    let msg = received.lock().unwrap().take().expect("message not received");
+    let msg = received
+        .lock()
+        .unwrap()
+        .take()
+        .expect("message not received");
     assert_eq!(msg, "hello typed");
 }
 
@@ -1238,7 +1373,9 @@ fn buffer_pool_exhaustion_waits() {
     run_async_test_with_config(config, move || {
         let path = path.clone();
         async move {
-            let fd = open(&path, OpenFlags::read_only()).await.expect("open failed");
+            let fd = open(&path, OpenFlags::read_only())
+                .await
+                .expect("open failed");
 
             // Spawn 8 concurrent reads, each holding its buffer briefly.
             let concurrent = 8u32;
@@ -1249,7 +1386,10 @@ fn buffer_pool_exhaustion_waits() {
                 monterey::spawn(async move {
                     // read() internally calls acquire_buf_async — will wait if pool exhausted.
                     let result = read(fd, 0).await.expect("read failed");
-                    assert!(!result.is_empty(), "task {i}: expected data, got empty read");
+                    assert!(
+                        !result.is_empty(),
+                        "task {i}: expected data, got empty read"
+                    );
                     // BufferRef dropped here → buffer released back to pool, waking waiters.
                     tx.send(i).await.ok();
                 });
@@ -1265,7 +1405,8 @@ fn buffer_pool_exhaustion_waits() {
             }
 
             assert_eq!(
-                completed.len(), concurrent as usize,
+                completed.len(),
+                concurrent as usize,
                 "expected all {concurrent} tasks to complete, got {}",
                 completed.len(),
             );
@@ -1308,13 +1449,28 @@ fn priority_ordering() {
         let order = Rc::new(RefCell::new(Vec::new()));
 
         let o = order.clone();
-        spawn_with_priority(async move { o.borrow_mut().push("idle"); }, PRIORITY_IDLE);
+        spawn_with_priority(
+            async move {
+                o.borrow_mut().push("idle");
+            },
+            PRIORITY_IDLE,
+        );
 
         let o = order.clone();
-        spawn_with_priority(async move { o.borrow_mut().push("normal"); }, PRIORITY_NORMAL);
+        spawn_with_priority(
+            async move {
+                o.borrow_mut().push("normal");
+            },
+            PRIORITY_NORMAL,
+        );
 
         let o = order.clone();
-        spawn_with_priority(async move { o.borrow_mut().push("high"); }, PRIORITY_HIGH);
+        spawn_with_priority(
+            async move {
+                o.borrow_mut().push("high");
+            },
+            PRIORITY_HIGH,
+        );
 
         let o = order.clone();
         monterey::spawn(async move {
@@ -1338,10 +1494,14 @@ fn spawn_background_runs_at_idle() {
         let order = Rc::new(RefCell::new(Vec::new()));
 
         let o = order.clone();
-        spawn_background(async move { o.borrow_mut().push("bg"); });
+        spawn_background(async move {
+            o.borrow_mut().push("bg");
+        });
 
         let o = order.clone();
-        monterey::spawn(async move { o.borrow_mut().push("normal"); });
+        monterey::spawn(async move {
+            o.borrow_mut().push("normal");
+        });
 
         let o = order.clone();
         monterey::spawn(async move {

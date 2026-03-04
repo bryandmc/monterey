@@ -20,11 +20,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    BufferConfig, FixedFd, OwnedBuf, RingConfig, Runtime,
-    RuntimeConfig, submit_sqe,
-    accept_once, acquire_buf, close, current_buf_pool, open, recv_once, send, shutdown,
-    spawn, tcp_connect, tcp_listen,
-    OpenFlags, Shutdown, oneshot,
+    accept_once, acquire_buf, close, current_buf_pool, oneshot, open, recv_once, send, shutdown,
+    spawn, submit_sqe, tcp_connect, tcp_listen, BufferConfig, FixedFd, OpenFlags, OwnedBuf,
+    RingConfig, Runtime, RuntimeConfig, Shutdown,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -177,10 +175,7 @@ async fn do_read_fixed(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize> {
 
 /// Spawn a sender that sends `total_bytes` then shuts down.
 /// Returns a oneshot receiver that fires when the sender is done.
-fn spawn_sender(
-    client: FixedFd,
-    total_bytes: usize,
-) -> monterey::OneshotReceiver<()> {
+fn spawn_sender(client: FixedFd, total_bytes: usize) -> monterey::OneshotReceiver<()> {
     let (done_tx, done_rx) = oneshot::<()>();
     let send_data = vec![0xABu8; BUF_SIZE];
 

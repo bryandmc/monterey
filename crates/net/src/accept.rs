@@ -7,8 +7,8 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use monterey_reactor::{FixedFd, with_reactor_mut};
-use monterey_reactor::submit::{MultiCompletion, check_io_result};
+use monterey_reactor::submit::{check_io_result, MultiCompletion};
+use monterey_reactor::{with_reactor_mut, FixedFd};
 
 use crate::msg_pool::MSG_POOL;
 
@@ -26,12 +26,16 @@ pub struct LazySocketAddr {
 impl LazySocketAddr {
     /// Create a pre-resolved address (kernel provided it for free).
     fn resolved(addr: SocketAddr) -> Self {
-        Self { addr: Cell::new(Some(addr)) }
+        Self {
+            addr: Cell::new(Some(addr)),
+        }
     }
 
     /// Create a deferred address (multishot accept — no address available).
     fn deferred() -> Self {
-        Self { addr: Cell::new(None) }
+        Self {
+            addr: Cell::new(None),
+        }
     }
 
     /// Returns the address if already resolved.
@@ -84,12 +88,10 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
     let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::AcceptMulti::new(
-            io_uring::types::Fixed(listener.index()),
-        )
-        .allocate_file_index(true)
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::AcceptMulti::new(io_uring::types::Fixed(listener.index()))
+            .allocate_file_index(true)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         (ud, slot_id)
@@ -114,8 +116,7 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
 /// println!("connection from {peer}");
 /// ```
 pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAddr)> {
-    let (msg_idx, addr_ptr, len_ptr) =
-        MSG_POOL.with(|p| p.borrow_mut().alloc_accept());
+    let (msg_idx, addr_ptr, len_ptr) = MSG_POOL.with(|p| p.borrow_mut().alloc_accept());
 
     let (fixed, slot_id) = with_reactor_mut(|reactor| -> io::Result<_> {
         let (fixed, dest) = reactor.alloc_fixed_slot()?;
@@ -206,9 +207,7 @@ impl AcceptStream {
         match self.multi.poll_next(cx) {
             Poll::Ready(Some(raw)) => {
                 if raw.result < 0 {
-                    return Poll::Ready(Some(Err(
-                        io::Error::from_raw_os_error(-raw.result),
-                    )));
+                    return Poll::Ready(Some(Err(io::Error::from_raw_os_error(-raw.result))));
                 }
 
                 // With allocate_file_index(true), CQE result is the

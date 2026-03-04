@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monterey::{
-    BufferConfig, IoPollConfig, NvmeDevice, NvmeError, Runtime, RuntimeConfig, RingConfig,
-    nvme_read, spawn,
+    nvme_read, spawn, BufferConfig, IoPollConfig, NvmeDevice, NvmeError, RingConfig, Runtime,
+    RuntimeConfig,
 };
 
 include!("bench_util.rs");
@@ -41,14 +41,18 @@ fn xorshift64(state: &mut u64) -> u64 {
 
 fn random_lba(state: &mut u64, ns_size: u64, blocks_per_io: u16) -> u64 {
     let max_lba = ns_size.saturating_sub(blocks_per_io as u64);
-    if max_lba == 0 { return 0; }
+    if max_lba == 0 {
+        return 0;
+    }
     xorshift64(state) % max_lba
 }
 
 // ── Percentile helpers ───────────────────────────────────────────────────────
 
 fn percentile(sorted: &[u64], p: f64) -> u64 {
-    if sorted.is_empty() { return 0; }
+    if sorted.is_empty() {
+        return 0;
+    }
     let idx = ((sorted.len() as f64 * p) as usize).min(sorted.len() - 1);
     sorted[idx]
 }
@@ -80,7 +84,10 @@ async fn bench_seq_read_latency(
         match nvme_read(dev, lba, blocks_per_4k).await {
             Ok(_) => {}
             Err(NvmeError::LbaOutOfRange { .. }) => break,
-            Err(e) => { eprintln!("  [{prefix}] seq warmup error: {e}"); break; }
+            Err(e) => {
+                eprintln!("  [{prefix}] seq warmup error: {e}");
+                break;
+            }
         }
     }
 
@@ -92,12 +99,20 @@ async fn bench_seq_read_latency(
         match nvme_read(dev, lba, blocks_per_4k).await {
             Ok(_) => latencies_ns.push(t0.elapsed().as_nanos() as u64),
             Err(NvmeError::LbaOutOfRange { .. }) => break,
-            Err(e) => { eprintln!("  [{prefix}] seq read error at LBA {lba}: {e}"); break; }
+            Err(e) => {
+                eprintln!("  [{prefix}] seq read error at LBA {lba}: {e}");
+                break;
+            }
         }
     }
 
     if latencies_ns.is_empty() {
-        return bench_result(&format!("{prefix}_seq_4k"), "nvme_latency", 0, Duration::ZERO);
+        return bench_result(
+            &format!("{prefix}_seq_4k"),
+            "nvme_latency",
+            0,
+            Duration::ZERO,
+        );
     }
 
     latencies_ns.sort_unstable();
@@ -131,7 +146,10 @@ async fn bench_rand_read_latency(
         match nvme_read(dev, lba, blocks_per_4k).await {
             Ok(_) => {}
             Err(NvmeError::LbaOutOfRange { .. }) => {}
-            Err(e) => { eprintln!("  [{prefix}] rand warmup error: {e}"); break; }
+            Err(e) => {
+                eprintln!("  [{prefix}] rand warmup error: {e}");
+                break;
+            }
         }
     }
 
@@ -143,12 +161,20 @@ async fn bench_rand_read_latency(
         match nvme_read(dev, lba, blocks_per_4k).await {
             Ok(_) => latencies_ns.push(t0.elapsed().as_nanos() as u64),
             Err(NvmeError::LbaOutOfRange { .. }) => {}
-            Err(e) => { eprintln!("  [{prefix}] rand read error: {e}"); break; }
+            Err(e) => {
+                eprintln!("  [{prefix}] rand read error: {e}");
+                break;
+            }
         }
     }
 
     if latencies_ns.is_empty() {
-        return bench_result(&format!("{prefix}_rand_4k"), "nvme_latency", 0, Duration::ZERO);
+        return bench_result(
+            &format!("{prefix}_rand_4k"),
+            "nvme_latency",
+            0,
+            Duration::ZERO,
+        );
     }
 
     latencies_ns.sort_unstable();
@@ -180,7 +206,10 @@ async fn bench_sustained_qd1(
         match nvme_read(dev, lba, blocks_per_4k).await {
             Ok(_) => {}
             Err(NvmeError::LbaOutOfRange { .. }) => break,
-            Err(e) => { eprintln!("  [{prefix}] sustained warmup error: {e}"); break; }
+            Err(e) => {
+                eprintln!("  [{prefix}] sustained warmup error: {e}");
+                break;
+            }
         }
     }
 
@@ -192,13 +221,19 @@ async fn bench_sustained_qd1(
         match nvme_read(dev, lba, blocks_per_4k).await {
             Ok(_) => completed += 1,
             Err(NvmeError::LbaOutOfRange { .. }) => break,
-            Err(e) => { eprintln!("  [{prefix}] sustained read error: {e}"); break; }
+            Err(e) => {
+                eprintln!("  [{prefix}] sustained read error: {e}");
+                break;
+            }
         }
     }
     let elapsed = t0.elapsed();
 
     let iops = completed as f64 / elapsed.as_secs_f64();
-    println!("[{prefix}] Sustained QD=1 IOPS: {iops:.0} ({completed} ops in {:.3}s)", elapsed.as_secs_f64());
+    println!(
+        "[{prefix}] Sustained QD=1 IOPS: {iops:.0} ({completed} ops in {:.3}s)",
+        elapsed.as_secs_f64()
+    );
     println!();
 
     bench_result_with_throughput(
@@ -212,7 +247,11 @@ async fn bench_sustained_qd1(
 
 // ── Phase orchestration ──────────────────────────────────────────────────────
 
-async fn run_latency_tests(prefix: &str, dev_path: PathBuf, print_params: bool) -> Vec<BenchResult> {
+async fn run_latency_tests(
+    prefix: &str,
+    dev_path: PathBuf,
+    print_params: bool,
+) -> Vec<BenchResult> {
     let dev = match NvmeDevice::open(&dev_path).await {
         Ok(d) => d,
         Err(e) => {

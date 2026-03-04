@@ -109,13 +109,10 @@ fn do_wake(ptr: *const ()) {
 const VTABLE: RawWakerVTable = RawWakerVTable::new(
     // clone: produce an identical RawWaker (no heap allocation — just copy the pointer).
     |ptr| RawWaker::new(ptr, &VTABLE),
-
     // wake: consumes the waker. Route to correct core.
     do_wake,
-
     // wake_by_ref: borrows the waker. Identical to wake since no owned resource.
     do_wake,
-
     // drop: nothing to free — the data is just a usize.
     |_ptr| {},
 );

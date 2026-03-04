@@ -5,11 +5,11 @@
 //! `index_offset` so they can coexist with the provided ring's buffer indexes
 //! in a single `IORING_REGISTER_BUFFERS` table.
 
-use std::rc::Rc;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::aligned::{AlignedBuffer, MmapRegion};
-use crate::pool::{BufferPool, OwnedBuf, SharedBufferPool, acquire_buf};
+use crate::pool::{acquire_buf, BufferPool, OwnedBuf, SharedBufferPool};
 use crate::{BufferConfig, HugePages};
 
 /// Backing storage for the fixed buffer pool — either individual heap
@@ -18,7 +18,11 @@ enum FixedStorage {
     /// Individual aligned heap allocations (default, `HugePages::Never`).
     Heap(Vec<AlignedBuffer>),
     /// Contiguous mmap region (`HugePages::Auto` or `Require`).
-    Mmap { region: MmapRegion, count: usize, buf_size: usize },
+    Mmap {
+        region: MmapRegion,
+        count: usize,
+        buf_size: usize,
+    },
 }
 
 impl FixedStorage {
@@ -35,7 +39,9 @@ impl FixedStorage {
                 let b = &bufs[local_index];
                 (b.ptr, b.len)
             }
-            FixedStorage::Mmap { region, buf_size, .. } => {
+            FixedStorage::Mmap {
+                region, buf_size, ..
+            } => {
                 let ptr = unsafe { region.as_ptr().add(local_index * buf_size) };
                 (ptr, *buf_size)
             }
@@ -110,8 +116,7 @@ impl BufferPool for FixedBufferPool {
     fn release(&mut self, index: u16) {
         let count = self.storage.count();
         debug_assert!(
-            index >= self.index_offset
-                && (index - self.index_offset) < count as u16,
+            index >= self.index_offset && (index - self.index_offset) < count as u16,
             "release index {index} out of range [{}, {})",
             self.index_offset,
             self.index_offset + count as u16,

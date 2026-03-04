@@ -14,12 +14,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    FixedFd, OwnedBuf, Runtime, RuntimeConfig, RingConfig, IoStrategy,
-    accept, accept_once, close, read, send, send_fixed, send_zc, shutdown,
-    spawn, tcp_connect, tcp_listen,
-    udp_bind, send_to, recv_from,
-    pipe, splice, SpliceFlags,
-    Shutdown, oneshot,
+    accept, accept_once, close, oneshot, pipe, read, recv_from, send, send_fixed, send_to, send_zc,
+    shutdown, spawn, splice, tcp_connect, tcp_listen, udp_bind, FixedFd, IoStrategy, OwnedBuf,
+    RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -39,52 +36,52 @@ const MSG_SIZE: usize = 1024;
 
 /// TCP streaming throughput: size → iterations (~100 MB total per size).
 const THROUGHPUT_SIZES: &[(usize, u64)] = &[
-    (1024,      100_000),  // 1 KiB   → ~100 MB
-    (4096,       25_000),  // 4 KiB   → ~100 MB
-    (16384,       6_000),  // 16 KiB  → ~96 MB
-    (65536,       1_500),  // 64 KiB  → ~96 MB
-    (262144,        400),  // 256 KiB → ~100 MB
+    (1024, 100_000), // 1 KiB   → ~100 MB
+    (4096, 25_000),  // 4 KiB   → ~100 MB
+    (16384, 6_000),  // 16 KiB  → ~96 MB
+    (65536, 1_500),  // 64 KiB  → ~96 MB
+    (262144, 400),   // 256 KiB → ~100 MB
 ];
 
 /// TCP echo latency sweep sizes and iteration counts.
 const LATENCY_SIZES: &[(usize, u64)] = &[
-    (64,     50_000),
-    (256,    50_000),
-    (1024,   50_000),
-    (4096,   25_000),
-    (16384,  10_000),
-    (65536,   5_000),
+    (64, 50_000),
+    (256, 50_000),
+    (1024, 50_000),
+    (4096, 25_000),
+    (16384, 10_000),
+    (65536, 5_000),
 ];
 
 /// UDP echo latency sweep sizes and iteration counts.
 const UDP_LATENCY_SIZES: &[(usize, u64)] = &[
-    (64,     50_000),
-    (256,    50_000),
-    (1024,   50_000),
-    (4096,   25_000),
-    (16384,  10_000),
+    (64, 50_000),
+    (256, 50_000),
+    (1024, 50_000),
+    (4096, 25_000),
+    (16384, 10_000),
 ];
 
 const ACCEPT_ITERS: u64 = 10_000;
 
 /// TCP proxy comparison: manual read+send vs splice, by chunk size.
 const PROXY_SIZES: &[(usize, u64)] = &[
-    (1024,    50_000),  // 1 KiB
-    (4096,    25_000),  // 4 KiB
-    (16384,   10_000),  // 16 KiB
-    (65536,    2_500),  // 64 KiB
+    (1024, 50_000),  // 1 KiB
+    (4096, 25_000),  // 4 KiB
+    (16384, 10_000), // 16 KiB
+    (65536, 2_500),  // 64 KiB
 ];
 
 /// Send vs send_zc comparison sizes and iteration counts.
 const SEND_COMPARISON: &[(usize, u64)] = &[
-    (256,           100_000),  // 256 B
-    (1024,          100_000),  // 1 KiB
-    (4096,          100_000),  // 4 KiB
-    (16384,          50_000),  // 16 KiB
-    (65536,          10_000),  // 64 KiB
-    (262144,          2_000),  // 256 KiB
-    (1048576,           500),  // 1 MiB
-    (10485760,           50),  // 10 MiB
+    (256, 100_000),  // 256 B
+    (1024, 100_000), // 1 KiB
+    (4096, 100_000), // 4 KiB
+    (16384, 50_000), // 16 KiB
+    (65536, 10_000), // 64 KiB
+    (262144, 2_000), // 256 KiB
+    (1048576, 500),  // 1 MiB
+    (10485760, 50),  // 10 MiB
 ];
 
 include!("bench_util.rs");
@@ -355,7 +352,13 @@ async fn bench_tcp_echo_roundtrip() -> BenchResult {
     let _ = close(client).await;
     let _ = close(listener).await;
 
-    bench_result_with_throughput("tcp_echo_roundtrip", "tcp", TCP_ECHO_ITERS, elapsed, MSG_SIZE)
+    bench_result_with_throughput(
+        "tcp_echo_roundtrip",
+        "tcp",
+        TCP_ECHO_ITERS,
+        elapsed,
+        MSG_SIZE,
+    )
 }
 
 // ── TCP connection lifecycle benchmarks ──────────────────────────────────────
@@ -491,7 +494,13 @@ async fn bench_udp_send_to_1k() -> BenchResult {
     let _ = close(sender).await;
     let _ = close(receiver).await;
 
-    bench_result_with_throughput("udp_send_to_1k", "udp", UDP_SEND_TO_ITERS, elapsed, MSG_SIZE)
+    bench_result_with_throughput(
+        "udp_send_to_1k",
+        "udp",
+        UDP_SEND_TO_ITERS,
+        elapsed,
+        MSG_SIZE,
+    )
 }
 
 async fn bench_udp_echo_roundtrip() -> BenchResult {
@@ -540,7 +549,13 @@ async fn bench_udp_echo_roundtrip() -> BenchResult {
     let _ = close(client_sock).await;
     let _ = close(server_sock).await;
 
-    bench_result_with_throughput("udp_echo_roundtrip", "udp", UDP_ECHO_ITERS, elapsed, MSG_SIZE)
+    bench_result_with_throughput(
+        "udp_echo_roundtrip",
+        "udp",
+        UDP_ECHO_ITERS,
+        elapsed,
+        MSG_SIZE,
+    )
 }
 
 // ── TCP streaming throughput benchmarks ──────────────────────────────────────

@@ -14,12 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use monterey::{
-    Runtime, RuntimeConfig,
-    NvmeDevice, NvmeError,
-    nvme_read,
-    spawn,
-    current_core_id,
-    sleep,
+    current_core_id, nvme_read, sleep, spawn, NvmeDevice, NvmeError, Runtime, RuntimeConfig,
 };
 
 fn main() -> std::io::Result<()> {

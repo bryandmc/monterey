@@ -25,9 +25,9 @@
 //! ```
 
 pub mod bounded;
-pub mod unbounded;
 pub mod oneshot;
+pub mod unbounded;
 
-pub use bounded::{bounded, Sender, Receiver, SendError, TrySendError, TryRecvError};
-pub use unbounded::{unbounded, UnboundedSender, UnboundedReceiver};
-pub use oneshot::{oneshot, OneshotSender, OneshotReceiver, RecvError};
+pub use bounded::{bounded, Receiver, SendError, Sender, TryRecvError, TrySendError};
+pub use oneshot::{oneshot, OneshotReceiver, OneshotSender, RecvError};
+pub use unbounded::{unbounded, UnboundedReceiver, UnboundedSender};

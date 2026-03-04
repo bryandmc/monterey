@@ -38,106 +38,78 @@ use monterey_reactor::with_reactor_mut;
 
 // Buffer management.
 pub use monterey_buffers::{
-    AlignedBuffer, HugePages, MmapRegion,
-    BufferConfig, BufferPool, BufferRef, FixedBufSlice, OwnedBuf,
-    FixedBufferPool,
-    ProvidedBufRef, ProvidedBufRing, DetachedBuf,
-    SharedBufferPool, acquire_buf,
-    WaitingBufferPool, SharedWaitingPool, AcquireFuture,
+    acquire_buf, AcquireFuture, AlignedBuffer, BufferConfig, BufferPool, BufferRef, DetachedBuf,
+    FixedBufSlice, FixedBufferPool, HugePages, MmapRegion, OwnedBuf, ProvidedBufRef,
+    ProvidedBufRing, SharedBufferPool, SharedWaitingPool, WaitingBufferPool,
 };
 
 // Re-export from reactor (new consolidated API).
 pub use monterey_reactor::{
-    acquire_buf_async,
-    current_buf_pool,
-    current_provided_ring,
-    current_waiting_pool,
+    acquire_buf_async, current_buf_pool, current_provided_ring, current_waiting_pool,
 };
 
 // Reactor / io_uring layer (low-level; most apps don't need these directly).
 pub use monterey_reactor::{
-    FixedFd,
-    RingConfig, SqPollConfig, IoPollConfig, IoStrategy,
-    LinkedChain, ChainFuture, ChainError, submit_linked_chain,
-    submit_sqe,
-    RING_FD_TABLE,
+    submit_linked_chain, submit_sqe, ChainError, ChainFuture, FixedFd, IoPollConfig, IoStrategy,
+    LinkedChain, RingConfig, SqPollConfig, RING_FD_TABLE,
 };
 
 // Executor and task system.
 pub use monterey_executor::{
-    Executor,
-    JoinHandle,
-    RemoteJoinHandle,
-    FifoScheduler, PriorityScheduler,
-    PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW, PRIORITY_IDLE,
-    CoreConfig, core_main,
-    CURRENT_EXECUTOR,
-    create_waker,
+    core_main, create_waker, CoreConfig, Executor, FifoScheduler, JoinHandle, PriorityScheduler,
+    RemoteJoinHandle, CURRENT_EXECUTOR, PRIORITY_HIGH, PRIORITY_IDLE, PRIORITY_LOW,
+    PRIORITY_NORMAL,
 };
 
 // High-level spawn API.
 pub use monterey_executor::spawn;
-pub use monterey_executor::spawn_with_priority;
 pub use monterey_executor::spawn_background;
-pub use monterey_executor::yield_now;
 pub use monterey_executor::spawn_on;
 pub use monterey_executor::spawn_on_with_priority;
+pub use monterey_executor::spawn_with_priority;
+pub use monterey_executor::yield_now;
 
 // NVMe passthrough.
 pub use monterey_nvme::{
-    NvmeCommand, NvmeDevice, NvmeDeviceParams, NvmeError, NvmeResult,
-    nvme_passthru, nvme_read, nvme_write, nvme_write_fua, nvme_flush,
+    nvme_flush, nvme_passthru, nvme_read, nvme_write, nvme_write_fua, NvmeCommand, NvmeDevice,
+    NvmeDeviceParams, NvmeError, NvmeResult,
 };
 
 // Network I/O.
 pub use monterey_net::{
-    tcp_listen, tcp_listen_reuseport, tcp_connect, setsockopt,
-    udp_bind, udp_connect, send_to, recv_from,
-    accept, accept_once, AcceptStream, LazySocketAddr,
-    recv, recv_once, RecvStream,
-    send, send_fixed, send_zc, send_zc_report, ZcSendResult,
-    shutdown, close, Shutdown,
-    ZcRxConfig, ZcRxIfq, ZcRxBuf, recv_zc, ZcRxStream,
+    accept, accept_once, close, recv, recv_from, recv_once, recv_zc, send, send_fixed, send_to,
+    send_zc, send_zc_report, setsockopt, shutdown, tcp_connect, tcp_listen, tcp_listen_reuseport,
+    udp_bind, udp_connect, AcceptStream, LazySocketAddr, RecvStream, Shutdown, ZcRxBuf, ZcRxConfig,
+    ZcRxIfq, ZcRxStream, ZcSendResult,
 };
 
 // Local channels.
 pub use monterey_channel::{
-    bounded, Sender, Receiver, SendError, TrySendError, TryRecvError,
-    unbounded, UnboundedSender, UnboundedReceiver,
-    oneshot, OneshotSender, OneshotReceiver, RecvError,
+    bounded, oneshot, unbounded, OneshotReceiver, OneshotSender, Receiver, RecvError, SendError,
+    Sender, TryRecvError, TrySendError, UnboundedReceiver, UnboundedSender,
 };
 
 // Sync primitives.
 pub use monterey_sync::{
-    Mutex, MutexGuard,
-    RwLock, ReadGuard, WriteGuard,
-    Semaphore, SemaphorePermit,
-    Notify,
-    Barrier, BarrierWaitResult,
-    FutexMutex, FutexMutexGuard,
-    FutexCondvar,
+    Barrier, BarrierWaitResult, FutexCondvar, FutexMutex, FutexMutexGuard, Mutex, MutexGuard,
+    Notify, ReadGuard, RwLock, Semaphore, SemaphorePermit, WriteGuard,
 };
 
 // Filesystem.
 pub use monterey_fs::{
-    open, read, read_buf, read_buf_n, read_into, read_direct, readv, readv_direct,
-    write, write_buf, write_buf_n, write_direct, write_provided,
-    writev, writev_direct, fsync, fdatasync,
-    fallocate, ftruncate, fadvise, sync_file_range,
-    OpenFlags, IoChain,
-    rename, rename_noreplace, mkdir, unlink, rmdir, statx, dirsync, StatxMask,
-    pipe, splice, tee, SpliceFlags,
+    dirsync, fadvise, fallocate, fdatasync, fsync, ftruncate, mkdir, open, pipe, read, read_buf,
+    read_buf_n, read_direct, read_into, readv, readv_direct, rename, rename_noreplace, rmdir,
+    splice, statx, sync_file_range, tee, unlink, write, write_buf, write_buf_n, write_direct,
+    write_provided, writev, writev_direct, IoChain, OpenFlags, SpliceFlags, StatxMask,
 };
 
 // Timers.
-pub use monterey_timer::{sleep, sleep_until, SleepFuture, timeout, Elapsed};
+pub use monterey_timer::{sleep, sleep_until, timeout, Elapsed, SleepFuture};
 
 // AF_XDP raw sockets.
 pub use monterey_xdp::{
-    XdpConfig, XdpPollMode, XdpBindFlags, UmemConfig,
-    XdpSocket, XdpProgram,
-    XdpFrame, XdpTxFrame, XdpRxStream, XdpTx, RecvFuture,
-    XdpDesc, Umem,
+    RecvFuture, Umem, UmemConfig, XdpBindFlags, XdpConfig, XdpDesc, XdpFrame, XdpPollMode,
+    XdpProgram, XdpRxStream, XdpSocket, XdpTx, XdpTxFrame,
 };
 
 // ── Message types (cross-core) ────────────────────────────────────────────────
@@ -146,13 +118,13 @@ pub use monterey_xdp::{
 #[repr(u32)]
 pub enum MsgType {
     /// Wake a specific task on the receiving core.
-    RemoteWake  = 1,
+    RemoteWake = 1,
     /// Spawn a task on the receiving core (payload = `Box<SpawnPayload>` ptr).
     SpawnRemote = 2,
     /// Application-level 64-bit message.
-    AppMessage  = 3,
+    AppMessage = 3,
     /// Graceful shutdown signal.
-    Shutdown    = 4,
+    Shutdown = 4,
     /// Typed cross-core message (payload = `Box<TypedEnvelope>` ptr).
     TypedMessage = 5,
 }
@@ -177,7 +149,9 @@ pub fn send_to_core(core_id: usize, message: u64) {
     with_reactor_mut(|reactor| {
         RING_FD_TABLE.with(|t| {
             let table_guard = t.borrow();
-            let table = table_guard.as_ref().expect("send_to_core: ring fd table not set");
+            let table = table_guard
+                .as_ref()
+                .expect("send_to_core: ring fd table not set");
             let target_fd = table.get(core_id);
             reactor.send_msg(target_fd, MsgType::AppMessage as u32, message);
         });
@@ -203,7 +177,9 @@ pub fn send_to_core(core_id: usize, message: u64) {
 pub fn on_app_message(handler: impl Fn(u64) + 'static) {
     CURRENT_EXECUTOR.with(|e| {
         let mut guard = e.borrow_mut();
-        let executor = guard.as_mut().expect("on_app_message: not on a monterey core");
+        let executor = guard
+            .as_mut()
+            .expect("on_app_message: not on a monterey core");
         executor.set_app_message_handler(Box::new(handler));
     });
 }
@@ -233,7 +209,9 @@ pub fn send_typed<T: Send + 'static>(core_id: usize, message: T) {
     with_reactor_mut(|reactor| {
         RING_FD_TABLE.with(|t| {
             let table_guard = t.borrow();
-            let table = table_guard.as_ref().expect("send_typed: ring fd table not set");
+            let table = table_guard
+                .as_ref()
+                .expect("send_typed: ring fd table not set");
             let target_fd = table.get(core_id);
             reactor.send_msg(target_fd, MsgType::TypedMessage as u32, ptr);
         });
@@ -260,7 +238,9 @@ pub fn send_typed<T: Send + 'static>(core_id: usize, message: T) {
 pub fn on_typed_message<T: Send + 'static>(handler: impl Fn(T) + 'static) {
     CURRENT_EXECUTOR.with(|e| {
         let mut guard = e.borrow_mut();
-        let executor = guard.as_mut().expect("on_typed_message: not on a monterey core");
+        let executor = guard
+            .as_mut()
+            .expect("on_typed_message: not on a monterey core");
         executor.set_typed_message_handler(Box::new(move |envelope| {
             // SAFETY: T matches the type used by the sender's `send_typed::<T>()`.
             // The caller is responsible for ensuring sender and receiver agree on T.
@@ -296,12 +276,7 @@ pub fn current_core_id() -> usize {
 /// }
 /// ```
 pub fn core_count() -> usize {
-    RING_FD_TABLE.with(|t| {
-        t.borrow()
-            .as_ref()
-            .map(|tbl| tbl.len())
-            .unwrap_or(1)
-    })
+    RING_FD_TABLE.with(|t| t.borrow().as_ref().map(|tbl| tbl.len()).unwrap_or(1))
 }
 
 // ── Runtime lifecycle ─────────────────────────────────────────────────────────
@@ -442,9 +417,8 @@ impl RuntimeJoinHandle {
     /// Returns an error if any core thread panicked.
     pub fn join(self) -> io::Result<()> {
         for t in self.threads {
-            t.join().map_err(|_| {
-                io::Error::other("monterey core thread panicked")
-            })?;
+            t.join()
+                .map_err(|_| io::Error::other("monterey core thread panicked"))?;
         }
         Ok(())
     }

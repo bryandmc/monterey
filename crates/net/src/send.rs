@@ -3,8 +3,8 @@
 use std::io;
 
 use monterey_buffers::{BufferRef, OwnedBuf};
-use monterey_reactor::{FixedFd, with_reactor, with_reactor_mut};
-use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_result};
+use monterey_reactor::submit::{check_io_result, MultiCompletion, YieldOnCompletion};
+use monterey_reactor::{with_reactor, with_reactor_mut, FixedFd};
 
 const IORING_CQE_F_MORE: u32 = 1 << 1;
 
@@ -110,7 +110,8 @@ pub async fn send_zc(fd: FixedFd, data: OwnedBuf) -> io::Result<usize> {
     });
 
     // Await the completion CQE (bytes sent).
-    let cqe = std::future::poll_fn(|cx| multi.poll_next(cx)).await
+    let cqe = std::future::poll_fn(|cx| multi.poll_next(cx))
+        .await
         .expect("send_zc: completion CQE missing");
     let bytes_sent = check_io_result(cqe.result)? as usize;
 
@@ -124,7 +125,8 @@ pub async fn send_zc(fd: FixedFd, data: OwnedBuf) -> io::Result<usize> {
             });
         } else {
             // Throughput mode: await inline (notification may not flush otherwise).
-            let _notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await
+            let _notif = std::future::poll_fn(|cx| multi.poll_next(cx))
+                .await
                 .expect("send_zc: notification CQE missing");
         }
     }
@@ -166,21 +168,29 @@ pub async fn send_zc_report(fd: FixedFd, data: &OwnedBuf) -> io::Result<ZcSendRe
         MultiCompletion::new(slot_id, ud)
     });
 
-    let cqe = std::future::poll_fn(|cx| multi.poll_next(cx)).await
+    let cqe = std::future::poll_fn(|cx| multi.poll_next(cx))
+        .await
         .expect("send_zc_report: completion CQE missing");
     let bytes_sent = check_io_result(cqe.result)? as usize;
 
     if cqe.flags & IORING_CQE_F_MORE != 0 {
         // Await the notification CQE (buffer released by NIC).
-        let notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await
+        let notif = std::future::poll_fn(|cx| multi.poll_next(cx))
+            .await
             .expect("send_zc_report: notification CQE missing");
 
         // IORING_NOTIF_USAGE_ZC_COPIED is set when the kernel copied the
         // buffer rather than zero-copying it.
         let was_zero_copy = (notif.result as u32 & IORING_NOTIF_USAGE_ZC_COPIED) == 0;
-        return Ok(ZcSendResult { bytes_sent, was_zero_copy });
+        return Ok(ZcSendResult {
+            bytes_sent,
+            was_zero_copy,
+        });
     }
 
     // No notification CQE expected — assume zero-copy succeeded.
-    Ok(ZcSendResult { bytes_sent, was_zero_copy: true })
+    Ok(ZcSendResult {
+        bytes_sent,
+        was_zero_copy: true,
+    })
 }

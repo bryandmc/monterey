@@ -22,7 +22,11 @@ impl Notify {
 
     /// Suspend the current task until `notify_one()` or `notify_all()` is called.
     pub async fn notified(&self) {
-        NotifiedFuture { notify: self, registered: false }.await
+        NotifiedFuture {
+            notify: self,
+            registered: false,
+        }
+        .await
     }
 
     /// Wake one waiting task (FIFO order).

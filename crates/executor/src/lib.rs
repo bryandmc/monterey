@@ -5,22 +5,24 @@
 //! the `Scheduler` trait, allowing the policy to be swapped without changing
 //! any I/O or reactor code.
 
-pub mod task;
-pub mod scheduler;
+pub mod core_thread;
 pub mod executor;
-pub mod waker;
+pub mod scheduler;
 pub mod spawn;
 pub mod spawn_on;
+pub mod task;
 pub mod typed_msg;
-pub mod core_thread;
+pub mod waker;
 
-pub use task::{Task, TaskId, TaskState};
-pub use scheduler::{Scheduler, FifoScheduler, PriorityScheduler, PRIORITY_LEVELS,
-                    PRIORITY_HIGH, PRIORITY_NORMAL, PRIORITY_LOW, PRIORITY_IDLE};
+pub use core_thread::{core_main, CoreConfig};
 pub use executor::Executor;
-pub use spawn::{JoinHandle, spawn, spawn_with_priority, spawn_background, yield_now};
-pub use spawn_on::{RemoteJoinHandle, spawn_on, spawn_on_with_priority};
-pub use core_thread::{CoreConfig, core_main};
+pub use scheduler::{
+    FifoScheduler, PriorityScheduler, Scheduler, PRIORITY_HIGH, PRIORITY_IDLE, PRIORITY_LEVELS,
+    PRIORITY_LOW, PRIORITY_NORMAL,
+};
+pub use spawn::{spawn, spawn_background, spawn_with_priority, yield_now, JoinHandle};
+pub use spawn_on::{spawn_on, spawn_on_with_priority, RemoteJoinHandle};
+pub use task::{Task, TaskId, TaskState};
 pub use waker::{create_waker, CURRENT_TASK_ID};
 
 thread_local! {

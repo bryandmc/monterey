@@ -14,8 +14,8 @@ use io_uring::types::{
 };
 
 use monterey_buffers::{aligned::mmap_anonymous, HugePages};
-use monterey_reactor::{FixedFd, with_reactor_mut};
 use monterey_reactor::submit::MultiCompletion;
+use monterey_reactor::{with_reactor_mut, FixedFd};
 
 /// Configuration for zero-copy receive.
 pub struct ZcRxConfig {
@@ -87,8 +87,12 @@ impl ZcRxIfq {
         config: &ZcRxConfig,
     ) -> io::Result<Self> {
         // 1. Resolve interface name to index.
-        let ifname = std::ffi::CString::new(config.interface.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name contains null byte"))?;
+        let ifname = std::ffi::CString::new(config.interface.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "interface name contains null byte",
+            )
+        })?;
         let if_idx = unsafe { libc::if_nametoindex(ifname.as_ptr()) };
         if if_idx == 0 {
             return Err(io::Error::last_os_error());
@@ -123,8 +127,8 @@ impl ZcRxIfq {
         // SAFETY: register_ifq passes the struct to the kernel via io_uring_register(2).
         // The kernel writes back to ifq_reg (offsets, zcrx_id), area_reg (rq_area_token),
         // and region_desc (mmap_offset, size) through the pointers in the structs.
-        reactor.register_ifq(&ifq_reg).inspect_err(|_| {
-            unsafe { libc::munmap(area_ptr as *mut libc::c_void, area_mmap_len); }
+        reactor.register_ifq(&ifq_reg).inspect_err(|_| unsafe {
+            libc::munmap(area_ptr as *mut libc::c_void, area_mmap_len);
         })?;
 
         // Read kernel-filled output fields.
@@ -154,7 +158,9 @@ impl ZcRxIfq {
             )
         };
         if refill_ring_ptr == libc::MAP_FAILED {
-            unsafe { libc::munmap(area_ptr as *mut libc::c_void, area_mmap_len); }
+            unsafe {
+                libc::munmap(area_ptr as *mut libc::c_void, area_mmap_len);
+            }
             return Err(io::Error::last_os_error());
         }
         let refill_ring_ptr = refill_ring_ptr as *mut u8;
@@ -178,7 +184,8 @@ impl ZcRxIfq {
         // within the mmap'd refill ring region.
         let refill_head = unsafe { refill_ring_ptr.add(off_head as usize) as *const AtomicU32 };
         let refill_tail = unsafe { refill_ring_ptr.add(off_tail as usize) as *const AtomicU32 };
-        let refill_rqes = unsafe { refill_ring_ptr.add(off_rqes as usize) as *mut io_uring_zcrx_rqe };
+        let refill_rqes =
+            unsafe { refill_ring_ptr.add(off_rqes as usize) as *mut io_uring_zcrx_rqe };
 
         Ok(Self {
             area_ptr,
@@ -289,9 +296,7 @@ impl ZcRxStream {
         match self.multi.poll_next(cx) {
             Poll::Ready(Some(raw)) => {
                 if raw.result < 0 {
-                    return Poll::Ready(Some(Err(
-                        io::Error::from_raw_os_error(-raw.result),
-                    )));
+                    return Poll::Ready(Some(Err(io::Error::from_raw_os_error(-raw.result))));
                 }
 
                 // big_cqe[0] carries io_uring_zcrx_cqe.off:
@@ -304,7 +309,9 @@ impl ZcRxStream {
                 debug_assert!(
                     (area_offset as usize) + (raw.result as usize) <= ifq.area_size,
                     "ZC Rx area_offset {} + len {} exceeds area_size {}",
-                    area_offset, raw.result, ifq.area_size,
+                    area_offset,
+                    raw.result,
+                    ifq.area_size,
                 );
                 // SAFETY: area_offset comes from the kernel CQE and points
                 // within the mmap'd receive area.
@@ -332,13 +339,10 @@ pub fn recv_zc(fd: FixedFd, ifq: &ZcRxIfq) -> ZcRxStream {
     let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::RecvZc::new(
-            io_uring::types::Fixed(fd.index()),
-            u32::MAX,
-        )
-        .ifq(ifq.zcrx_id())
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::RecvZc::new(io_uring::types::Fixed(fd.index()), u32::MAX)
+            .ifq(ifq.zcrx_id())
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         (ud, slot_id)
@@ -436,7 +440,12 @@ mod tests {
             // The slab's done flag is set by store_cqe with more=false,
             // so we push a dummy and the test ignores it. But for a cleaner
             // approach, let's just set done via a no-data CQE with more=false.
-            let dummy = RawCqe { user_data: 0, result: 0, flags: 0, big_cqe: [0, 0] };
+            let dummy = RawCqe {
+                user_data: 0,
+                result: 0,
+                flags: 0,
+                big_cqe: [0, 0],
+            };
             self.slab.store_cqe(self.slot_id, &dummy, false);
         }
 

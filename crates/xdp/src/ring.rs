@@ -426,8 +426,16 @@ mod tests {
     #[test]
     fn rx_ring_drain() {
         let mut mock = MockRxRing::new(4);
-        mock.push(XdpDesc { addr: 0x1000, len: 64, options: 0 });
-        mock.push(XdpDesc { addr: 0x2000, len: 128, options: 0 });
+        mock.push(XdpDesc {
+            addr: 0x1000,
+            len: 64,
+            options: 0,
+        });
+        mock.push(XdpDesc {
+            addr: 0x2000,
+            len: 128,
+            options: 0,
+        });
 
         let ring = mock.as_rx_ring();
         assert_eq!(ring.available(), 2);
@@ -472,7 +480,11 @@ mod tests {
         let mut mock = MockTxRing::new(4);
         let ring = mock.as_tx_ring();
 
-        assert!(ring.submit(XdpDesc { addr: 0x1000, len: 64, options: 0 }));
+        assert!(ring.submit(XdpDesc {
+            addr: 0x1000,
+            len: 64,
+            options: 0
+        }));
         assert_eq!(ring.free_slots(), 3);
     }
 
@@ -481,9 +493,21 @@ mod tests {
         let mut mock = MockTxRing::new(2);
         let ring = mock.as_tx_ring();
 
-        assert!(ring.submit(XdpDesc { addr: 0x1000, len: 64, options: 0 }));
-        assert!(ring.submit(XdpDesc { addr: 0x2000, len: 64, options: 0 }));
-        assert!(!ring.submit(XdpDesc { addr: 0x3000, len: 64, options: 0 }));
+        assert!(ring.submit(XdpDesc {
+            addr: 0x1000,
+            len: 64,
+            options: 0
+        }));
+        assert!(ring.submit(XdpDesc {
+            addr: 0x2000,
+            len: 64,
+            options: 0
+        }));
+        assert!(!ring.submit(XdpDesc {
+            addr: 0x3000,
+            len: 64,
+            options: 0
+        }));
         assert_eq!(ring.free_slots(), 0);
     }
 

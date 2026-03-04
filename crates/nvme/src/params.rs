@@ -87,7 +87,11 @@ impl NvmeDeviceParams {
         // LBADS field (bits 23:16) gives log2(LBA size)
         let lbaf0 = u32::from_le_bytes(data[128..132].try_into().unwrap());
         let lba_size_log2 = (lbaf0 >> 16) & 0xFF;
-        let lba_size = if lba_size_log2 > 0 { 1usize << lba_size_log2 } else { 512 };
+        let lba_size = if lba_size_log2 > 0 {
+            1usize << lba_size_log2
+        } else {
+            512
+        };
 
         // MS — Metadata Size (bits 15:0 of LBAF[0])
         let metadata_size = (lbaf0 & 0xFFFF) as u16;
@@ -132,7 +136,11 @@ mod tests {
     fn validate_lba_out_of_range() {
         let params = test_params();
         match params.validate_lba(999_999, 2) {
-            Err(NvmeError::LbaOutOfRange { lba, num_blocks, ns_size }) => {
+            Err(NvmeError::LbaOutOfRange {
+                lba,
+                num_blocks,
+                ns_size,
+            }) => {
                 assert_eq!(lba, 999_999);
                 assert_eq!(num_blocks, 2);
                 assert_eq!(ns_size, 1_000_000);
@@ -171,7 +179,11 @@ mod tests {
     fn validate_alignment_bad() {
         let params = test_params();
         match params.validate_alignment(4097, 4096) {
-            Err(NvmeError::Misaligned { addr, size, required }) => {
+            Err(NvmeError::Misaligned {
+                addr,
+                size,
+                required,
+            }) => {
                 assert_eq!(addr, 4097);
                 assert_eq!(size, 4096);
                 assert_eq!(required, 4096);

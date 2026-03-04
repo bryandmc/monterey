@@ -10,11 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use monterey::{
-    Runtime, RuntimeConfig,
-    spawn, spawn_on, current_core_id,
-    sleep,
-};
+use monterey::{current_core_id, sleep, spawn, spawn_on, Runtime, RuntimeConfig};
 
 fn main() -> std::io::Result<()> {
     let config = RuntimeConfig {
@@ -173,8 +169,11 @@ async fn bench_flume_throughput() {
     assert_eq!(n, count);
     let ops_per_sec = n as f64 / elapsed.as_secs_f64();
     let ns_per_op = elapsed.as_nanos() as f64 / n as f64;
-    println!("OK  ({n} msgs in {:.1}ms, {ns_per_op:.0} ns/msg, {:.0}K msg/s)",
-             elapsed.as_secs_f64() * 1000.0, ops_per_sec / 1000.0);
+    println!(
+        "OK  ({n} msgs in {:.1}ms, {ns_per_op:.0} ns/msg, {:.0}K msg/s)",
+        elapsed.as_secs_f64() * 1000.0,
+        ops_per_sec / 1000.0
+    );
 }
 
 async fn bench_tokio_throughput() {
@@ -199,6 +198,9 @@ async fn bench_tokio_throughput() {
     assert_eq!(n, count);
     let ops_per_sec = n as f64 / elapsed.as_secs_f64();
     let ns_per_op = elapsed.as_nanos() as f64 / n as f64;
-    println!("OK  ({n} msgs in {:.1}ms, {ns_per_op:.0} ns/msg, {:.0}K msg/s)",
-             elapsed.as_secs_f64() * 1000.0, ops_per_sec / 1000.0);
+    println!(
+        "OK  ({n} msgs in {:.1}ms, {ns_per_op:.0} ns/msg, {:.0}K msg/s)",
+        elapsed.as_secs_f64() * 1000.0,
+        ops_per_sec / 1000.0
+    );
 }

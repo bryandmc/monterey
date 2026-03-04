@@ -40,7 +40,9 @@ pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
         sender_count: 1,
     }));
     (
-        Sender { inner: inner.clone() },
+        Sender {
+            inner: inner.clone(),
+        },
         Receiver { inner },
     )
 }
@@ -54,7 +56,9 @@ pub struct Sender<T> {
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
         self.inner.borrow_mut().sender_count += 1;
-        Sender { inner: self.inner.clone() }
+        Sender {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -75,7 +79,11 @@ impl<T: 'static> Sender<T> {
     /// Send a value, suspending if the channel is full.
     /// Returns `Err` if the receiver has been dropped.
     pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
-        SendFuture { inner: self.inner.clone(), value: Some(value) }.await
+        SendFuture {
+            inner: self.inner.clone(),
+            value: Some(value),
+        }
+        .await
     }
 
     /// Try to send without suspending.
@@ -139,7 +147,10 @@ impl<T: 'static> Future for SendFuture<T> {
             return Poll::Ready(Ok(()));
         }
         // Channel is full — register waker and suspend.
-        self.inner.borrow_mut().send_wakers.push_back(cx.waker().clone());
+        self.inner
+            .borrow_mut()
+            .send_wakers
+            .push_back(cx.waker().clone());
         Poll::Pending
     }
 }
@@ -154,7 +165,10 @@ impl<T: 'static> Receiver<T> {
     /// Receive the next value, suspending if the channel is empty.
     /// Returns `None` when all senders are dropped and the channel is drained.
     pub async fn recv(&mut self) -> Option<T> {
-        RecvFuture { inner: self.inner.clone() }.await
+        RecvFuture {
+            inner: self.inner.clone(),
+        }
+        .await
     }
 
     /// Try to receive without suspending.

@@ -2,8 +2,8 @@
 
 use std::io;
 
-use monterey_reactor::{FixedFd, with_reactor_mut};
-use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
+use monterey_reactor::submit::{check_io_result, YieldOnCompletion};
+use monterey_reactor::{with_reactor_mut, FixedFd};
 
 /// Flags for splice and tee operations.
 #[derive(Clone, Copy, Debug, Default)]
@@ -17,8 +17,12 @@ pub struct SpliceFlags {
 impl SpliceFlags {
     fn to_libc(self) -> u32 {
         let mut f = 0u32;
-        if self.r#move { f |= libc::SPLICE_F_MOVE; }
-        if self.nonblock { f |= libc::SPLICE_F_NONBLOCK; }
+        if self.r#move {
+            f |= libc::SPLICE_F_MOVE;
+        }
+        if self.nonblock {
+            f |= libc::SPLICE_F_NONBLOCK;
+        }
         f
     }
 }
@@ -139,13 +143,22 @@ mod tests {
 
     #[test]
     fn splice_flags_to_libc() {
-        let flags = SpliceFlags { r#move: true, nonblock: false };
+        let flags = SpliceFlags {
+            r#move: true,
+            nonblock: false,
+        };
         assert_eq!(flags.to_libc(), libc::SPLICE_F_MOVE);
 
-        let flags = SpliceFlags { r#move: false, nonblock: true };
+        let flags = SpliceFlags {
+            r#move: false,
+            nonblock: true,
+        };
         assert_eq!(flags.to_libc(), libc::SPLICE_F_NONBLOCK);
 
-        let flags = SpliceFlags { r#move: true, nonblock: true };
+        let flags = SpliceFlags {
+            r#move: true,
+            nonblock: true,
+        };
         assert_eq!(
             flags.to_libc(),
             libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK

@@ -14,7 +14,7 @@ use io_uring::squeue;
 
 use crate::cqe::SlotId;
 use crate::ring::Reactor;
-use crate::{with_reactor, with_reactor_mut, try_with_reactor_mut};
+use crate::{try_with_reactor_mut, with_reactor, with_reactor_mut};
 
 /// Accumulated SQE data for a linked chain.
 /// Holds no reference to the Reactor — safe to build across any scope.
@@ -24,9 +24,7 @@ pub struct LinkedChain {
 
 impl LinkedChain {
     pub fn new() -> Self {
-        Self {
-            sqes: Vec::new(),
-        }
+        Self { sqes: Vec::new() }
     }
 
     /// Append an SQE to the chain.
@@ -165,7 +163,5 @@ impl std::error::Error for ChainError {}
 /// Wraps the with_reactor_mut access so callers don't need
 /// to touch TLS directly. Used internally by `IoChain` and benchmarks.
 pub fn submit_linked_chain(chain: LinkedChain) -> ChainFuture {
-    with_reactor_mut(|reactor| {
-        chain.submit(reactor)
-    })
+    with_reactor_mut(|reactor| chain.submit(reactor))
 }

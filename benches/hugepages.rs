@@ -13,11 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monterey::{
-    BufferConfig, FixedFd, HugePages, OwnedBuf, RingConfig, Runtime,
-    RuntimeConfig, submit_sqe,
-    accept_once, acquire_buf, close, current_buf_pool, open, recv_once, send, shutdown,
-    spawn, tcp_connect, tcp_listen,
-    OpenFlags, Shutdown, oneshot,
+    accept_once, acquire_buf, close, current_buf_pool, oneshot, open, recv_once, send, shutdown,
+    spawn, submit_sqe, tcp_connect, tcp_listen, BufferConfig, FixedFd, HugePages, OpenFlags,
+    OwnedBuf, RingConfig, Runtime, RuntimeConfig, Shutdown,
 };
 
 include!("bench_util.rs");

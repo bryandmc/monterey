@@ -16,13 +16,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use monterey::{
-    Runtime, RuntimeConfig,
-    FixedFd,
-    tcp_listen, tcp_connect,
-    accept_once,
-    pipe, splice, SpliceFlags,
-    close,
-    spawn,
+    accept_once, close, pipe, spawn, splice, tcp_connect, tcp_listen, FixedFd, Runtime,
+    RuntimeConfig, SpliceFlags,
 };
 
 fn main() -> std::io::Result<()> {
@@ -98,12 +93,27 @@ async fn proxy_connection(
     // Spawn forward direction: client → pipe → upstream.
     let fwd = spawn(async move {
         loop {
-            let n = splice(client_fd, None, pipe_w_fwd, None, chunk_size, SpliceFlags::default())
-                .await?;
+            let n = splice(
+                client_fd,
+                None,
+                pipe_w_fwd,
+                None,
+                chunk_size,
+                SpliceFlags::default(),
+            )
+            .await?;
             if n == 0 {
                 break;
             }
-            splice(pipe_r_fwd, None, upstream_fd, None, n, SpliceFlags::default()).await?;
+            splice(
+                pipe_r_fwd,
+                None,
+                upstream_fd,
+                None,
+                n,
+                SpliceFlags::default(),
+            )
+            .await?;
         }
         std::io::Result::<()>::Ok(())
     });
@@ -111,8 +121,15 @@ async fn proxy_connection(
     // Reverse direction: upstream → pipe → client.
     let rev = spawn(async move {
         loop {
-            let n = splice(upstream_fd, None, pipe_w_rev, None, chunk_size, SpliceFlags::default())
-                .await?;
+            let n = splice(
+                upstream_fd,
+                None,
+                pipe_w_rev,
+                None,
+                chunk_size,
+                SpliceFlags::default(),
+            )
+            .await?;
             if n == 0 {
                 break;
             }

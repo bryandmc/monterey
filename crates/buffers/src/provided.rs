@@ -39,7 +39,12 @@ impl ProvidedBufRing {
     ///
     /// This does NOT register with the kernel — call `Reactor::register_buf_ring()`
     /// after construction, then `fill_initial()`.
-    pub fn new(entries: u16, buf_size: usize, group_id: u16, huge_pages: HugePages) -> std::io::Result<Self> {
+    pub fn new(
+        entries: u16,
+        buf_size: usize,
+        group_id: u16,
+        huge_pages: HugePages,
+    ) -> std::io::Result<Self> {
         let entry_count = entries as usize;
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
 
@@ -70,7 +75,9 @@ impl ProvidedBufRing {
         let (buf_base, buf_mmap_len) = match mmap_anonymous(buf_mmap_len_min, huge_pages) {
             Ok(result) => result,
             Err(e) => {
-                unsafe { libc::munmap(ring_ptr as *mut libc::c_void, ring_mmap_len); }
+                unsafe {
+                    libc::munmap(ring_ptr as *mut libc::c_void, ring_mmap_len);
+                }
                 return Err(e);
             }
         };
@@ -197,7 +204,12 @@ impl ProvidedBufRef {
     /// Looks up the real buffer pointer from the ring using `buf_id`.
     pub fn from_cqe(ring: Rc<ProvidedBufRing>, len: usize, buf_id: u16) -> Self {
         let ptr = ring.buf_ptr(buf_id);
-        Self { ring, ptr, len, buf_id }
+        Self {
+            ring,
+            ptr,
+            len,
+            buf_id,
+        }
     }
 
     /// View the received data.

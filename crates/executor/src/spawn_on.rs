@@ -70,7 +70,11 @@ impl<T: Send + 'static> Future for RemoteJoinHandle<T> {
 /// when it processes the message.
 ///
 /// Requires `Send` because the future and its result cross a thread boundary.
-pub fn spawn_on_with_priority<F, T>(core_id: usize, future: F, priority: usize) -> RemoteJoinHandle<T>
+pub fn spawn_on_with_priority<F, T>(
+    core_id: usize,
+    future: F,
+    priority: usize,
+) -> RemoteJoinHandle<T>
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,

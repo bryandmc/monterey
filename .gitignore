@@ -1,1 +1,4 @@
 /target
+perf.data*
+test/bench-tmp/
+__pycache__/

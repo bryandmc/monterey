@@ -111,7 +111,8 @@ impl<'a, T> Future for ReadLockFuture<'a, T> {
             }
             RwState::Reading(n) => {
                 // Writers waiting? Queue behind them to prevent starvation.
-                if self.lock
+                if self
+                    .lock
                     .waiters
                     .borrow()
                     .iter()

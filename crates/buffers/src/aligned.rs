@@ -27,14 +27,17 @@ impl AlignedBuffer {
     /// Panics if the allocation fails or if alignment is not a power of two.
     pub fn alloc(size: usize, align: usize) -> Self {
         assert!(size > 0, "AlignedBuffer::alloc: size must be non-zero");
-        let layout = Layout::from_size_align(size, align)
-            .expect("invalid buffer layout");
+        let layout = Layout::from_size_align(size, align).expect("invalid buffer layout");
         // SAFETY: layout has non-zero size (asserted above).
         let ptr = unsafe { alloc(layout) };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
-        Self { ptr, len: size, layout }
+        Self {
+            ptr,
+            len: size,
+            layout,
+        }
     }
 
     /// Return the buffer as a raw pointer.
@@ -141,8 +144,11 @@ pub fn mmap_anonymous(len: usize, huge_pages: HugePages) -> io::Result<(*mut u8,
                     std::ptr::null_mut(),
                     huge_len,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE
-                        | libc::MAP_HUGETLB | MAP_HUGE_2MB,
+                    libc::MAP_ANONYMOUS
+                        | libc::MAP_PRIVATE
+                        | libc::MAP_POPULATE
+                        | libc::MAP_HUGETLB
+                        | MAP_HUGE_2MB,
                     -1,
                     0,
                 )
@@ -177,8 +183,11 @@ pub fn mmap_anonymous(len: usize, huge_pages: HugePages) -> io::Result<(*mut u8,
                     std::ptr::null_mut(),
                     huge_len,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_POPULATE
-                        | libc::MAP_HUGETLB | MAP_HUGE_2MB,
+                    libc::MAP_ANONYMOUS
+                        | libc::MAP_PRIVATE
+                        | libc::MAP_POPULATE
+                        | libc::MAP_HUGETLB
+                        | MAP_HUGE_2MB,
                     -1,
                     0,
                 )
@@ -208,7 +217,10 @@ impl MmapRegion {
     /// Allocate an anonymous memory region with the given huge page policy.
     pub fn alloc(len: usize, huge_pages: HugePages) -> io::Result<Self> {
         let (ptr, actual_len) = mmap_anonymous(len, huge_pages)?;
-        Ok(Self { ptr, len: actual_len })
+        Ok(Self {
+            ptr,
+            len: actual_len,
+        })
     }
 
     /// Return the base pointer.

@@ -1,15 +1,15 @@
 //! Async acquire-on-exhaustion wrapper for any BufferPool.
 
-use std::collections::VecDeque;
-use std::rc::Rc;
 use std::cell::RefCell;
-use std::task::Waker;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
+use std::rc::Rc;
+use std::task::Waker;
 use std::task::{Context, Poll};
 
 use crate::fixed::FixedBufferPool;
-use crate::pool::{BufferPool, OwnedBuf, SharedBufferPool, acquire_buf};
+use crate::pool::{acquire_buf, BufferPool, OwnedBuf, SharedBufferPool};
 
 /// Ref-counted handle to the per-core `WaitingBufferPool<FixedBufferPool>`.
 pub type SharedWaitingPool = Rc<RefCell<WaitingBufferPool<FixedBufferPool>>>;
@@ -81,10 +81,7 @@ impl<P: BufferPool + 'static> Future for AcquireFuture<P> {
             Poll::Ready(buf)
         } else {
             // Register waker so we are notified when a buffer is released.
-            self.pool
-                .borrow_mut()
-                .waiters
-                .push_back(cx.waker().clone());
+            self.pool.borrow_mut().waiters.push_back(cx.waker().clone());
             Poll::Pending
         }
     }

@@ -10,12 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use monterey::{
-    Runtime, RuntimeConfig,
-    sleep,
-    spawn,
-    current_core_id,
-};
+use monterey::{current_core_id, sleep, spawn, Runtime, RuntimeConfig};
 
 fn main() -> std::io::Result<()> {
     // Use a single core with the default FifoScheduler.

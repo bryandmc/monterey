@@ -79,10 +79,7 @@ impl MsgPool {
     /// Allocate and configure a slot for `recvmsg`.
     ///
     /// `recv_buf` must outlive the pool entry (caller keeps it alive).
-    pub fn alloc_recv(
-        &mut self,
-        recv_buf: &mut [u8],
-    ) -> (MsgSlotIdx, *mut libc::msghdr) {
+    pub fn alloc_recv(&mut self, recv_buf: &mut [u8]) -> (MsgSlotIdx, *mut libc::msghdr) {
         let idx = self.alloc_raw();
         let slot = &mut self.entries[idx.0 as usize];
 
@@ -124,9 +121,7 @@ impl MsgPool {
     ///
     /// The kernel writes the peer address into the slot's `addr` field.
     /// Returns the pool index plus stable pointers for the Accept SQE.
-    pub fn alloc_accept(
-        &mut self,
-    ) -> (MsgSlotIdx, *mut libc::sockaddr, *mut libc::socklen_t) {
+    pub fn alloc_accept(&mut self) -> (MsgSlotIdx, *mut libc::sockaddr, *mut libc::socklen_t) {
         let idx = self.alloc_raw();
         let slot = &mut self.entries[idx.0 as usize];
 

@@ -18,11 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
-use monterey::{
-    BufferConfig, Runtime, RuntimeConfig,
-    NvmeDevice, NvmeError, nvme_read,
-    spawn,
-};
+use monterey::{nvme_read, spawn, BufferConfig, NvmeDevice, NvmeError, Runtime, RuntimeConfig};
 
 include!("bench_util.rs");
 
@@ -119,11 +115,7 @@ async fn run_benchmarks(dev_path: PathBuf) {
 // ── QD=1 latency ─────────────────────────────────────────────────────────────
 
 /// Measure per-I/O latency distribution at QD=1 (one read at a time).
-async fn bench_qd1_latency(
-    dev: &NvmeDevice,
-    blocks_per_io: u16,
-    ns_size: u64,
-) -> BenchResult {
+async fn bench_qd1_latency(dev: &NvmeDevice, blocks_per_io: u16, ns_size: u64) -> BenchResult {
     // Warmup.
     for i in 0..WARMUP_ITERS {
         let lba = i % ns_size;

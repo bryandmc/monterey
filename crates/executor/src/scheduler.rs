@@ -4,8 +4,8 @@
 //! from the executor so the scheduling policy can be changed without touching
 //! any reactor or I/O code.
 
-use std::collections::VecDeque;
 use crate::task::TaskId;
+use std::collections::VecDeque;
 
 // ── Trait ─────────────────────────────────────────────────────────────────────
 

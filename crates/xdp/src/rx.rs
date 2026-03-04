@@ -71,10 +71,7 @@ impl XdpRxStream {
 
         let count = sock.rx_ring().drain(|desc| {
             let data = unsafe {
-                std::slice::from_raw_parts(
-                    umem_ptr.add(desc.addr as usize),
-                    desc.len as usize,
-                )
+                std::slice::from_raw_parts(umem_ptr.add(desc.addr as usize), desc.len as usize)
             };
             f(data);
             // Store frame base address for batch fill-ring refill.

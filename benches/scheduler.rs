@@ -11,10 +11,7 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
-use monterey::{
-    Runtime, RuntimeConfig,
-    spawn,
-};
+use monterey::{spawn, Runtime, RuntimeConfig};
 
 const TASKS: u64 = 100_000;
 
@@ -41,12 +38,21 @@ async fn run_scheduler_bench() {
     {
         // Warmup.
         let warmup: Vec<_> = (0..1000).map(|_| spawn(async {})).collect();
-        for h in warmup { h.await; }
+        for h in warmup {
+            h.await;
+        }
 
         let t0 = Instant::now();
         let handles: Vec<_> = (0..TASKS).map(|_| spawn(async {})).collect();
-        for h in handles { h.await; }
-        results.push(bench_result("fifo_scheduler", "scheduler", TASKS, t0.elapsed()));
+        for h in handles {
+            h.await;
+        }
+        results.push(bench_result(
+            "fifo_scheduler",
+            "scheduler",
+            TASKS,
+            t0.elapsed(),
+        ));
     }
 
     // ── PriorityScheduler throughput ──────────────────────────────────────────
@@ -54,12 +60,21 @@ async fn run_scheduler_bench() {
     {
         // Warmup.
         let warmup: Vec<_> = (0..1000).map(|_| spawn(async {})).collect();
-        for h in warmup { h.await; }
+        for h in warmup {
+            h.await;
+        }
 
         let t0 = Instant::now();
         let handles: Vec<_> = (0..TASKS).map(|_| spawn(async {})).collect();
-        for h in handles { h.await; }
-        results.push(bench_result("priority_scheduler", "scheduler", TASKS, t0.elapsed()));
+        for h in handles {
+            h.await;
+        }
+        results.push(bench_result(
+            "priority_scheduler",
+            "scheduler",
+            TASKS,
+            t0.elapsed(),
+        ));
     }
 
     print_table("scheduler benchmark", &results);

@@ -2,8 +2,8 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use monterey_reactor::{with_reactor_mut, OpType};
 use monterey_reactor::submit::YieldOnCompletion;
+use monterey_reactor::{with_reactor_mut, OpType};
 
 use crate::futex_mutex::FutexMutexGuard;
 use crate::futex_wake_io_uring;
@@ -18,7 +18,9 @@ pub struct FutexCondvar {
 
 impl FutexCondvar {
     pub const fn new() -> Self {
-        Self { futex_word: AtomicU32::new(0) }
+        Self {
+            futex_word: AtomicU32::new(0),
+        }
     }
 
     /// Wait on the condvar.

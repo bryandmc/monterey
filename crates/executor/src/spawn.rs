@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use crate::scheduler::{PRIORITY_IDLE, PRIORITY_NORMAL};
 use crate::SPAWN_QUEUE;
-use crate::scheduler::{PRIORITY_NORMAL, PRIORITY_IDLE};
 
 // ── JoinState ─────────────────────────────────────────────────────────────────
 
@@ -103,8 +103,13 @@ where
     T: 'static,
 {
     let state = JoinState::new();
-    let handle = JoinHandle { state: state.clone() };
-    let wrapper = JoinableTask { inner: future, state };
+    let handle = JoinHandle {
+        state: state.clone(),
+    };
+    let wrapper = JoinableTask {
+        inner: future,
+        state,
+    };
 
     SPAWN_QUEUE.with(|q| {
         q.borrow_mut().push(crate::SpawnEntry {

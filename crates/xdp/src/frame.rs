@@ -30,11 +30,7 @@ impl XdpFrame {
     ///
     /// `addr` is the UMEM byte address from the Rx descriptor.
     /// `len` is the packet length from the Rx descriptor.
-    pub(crate) fn new(
-        socket: Rc<RefCell<XdpSocket>>,
-        addr: u64,
-        len: u32,
-    ) -> Self {
+    pub(crate) fn new(socket: Rc<RefCell<XdpSocket>>, addr: u64, len: u32) -> Self {
         let sock = socket.borrow();
         let frame_size = sock.umem().frame_size() as u64;
         let frame_idx = (addr / frame_size) as u32;

@@ -8,21 +8,21 @@
 
 use monterey_reactor::with_reactor_mut;
 
+pub mod barrier;
+pub mod futex_condvar;
+pub mod futex_mutex;
 pub mod mutex;
+pub mod notify;
 pub mod rwlock;
 pub mod semaphore;
-pub mod notify;
-pub mod barrier;
-pub mod futex_mutex;
-pub mod futex_condvar;
 
-pub use mutex::{Mutex, MutexGuard};
-pub use rwlock::{RwLock, ReadGuard, WriteGuard};
-pub use semaphore::{Semaphore, SemaphorePermit};
-pub use notify::Notify;
 pub use barrier::{Barrier, BarrierWaitResult};
-pub use futex_mutex::{FutexMutex, FutexMutexGuard};
 pub use futex_condvar::FutexCondvar;
+pub use futex_mutex::{FutexMutex, FutexMutexGuard};
+pub use mutex::{Mutex, MutexGuard};
+pub use notify::Notify;
+pub use rwlock::{ReadGuard, RwLock, WriteGuard};
+pub use semaphore::{Semaphore, SemaphorePermit};
 
 /// Submit an `IORING_OP_FUTEX_WAKE` SQE as fire-and-forget (`user_data=0`).
 ///

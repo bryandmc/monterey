@@ -3,8 +3,8 @@
 use std::io;
 use std::path::Path;
 
+use monterey_reactor::submit::{check_io_result, YieldOnCompletion};
 use monterey_reactor::with_reactor_mut;
-use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
 
 use crate::file::CPath;
 
@@ -74,13 +74,10 @@ pub async fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::MkDirAt::new(
-            io_uring::types::Fd(libc::AT_FDCWD),
-            p.as_ptr(),
-        )
-        .mode(mode)
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::MkDirAt::new(io_uring::types::Fd(libc::AT_FDCWD), p.as_ptr())
+            .mode(mode)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id
@@ -107,13 +104,11 @@ async fn submit_unlinkat(path: &CPath, flags: i32) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::UnlinkAt::new(
-            io_uring::types::Fd(libc::AT_FDCWD),
-            path.as_ptr(),
-        )
-        .flags(flags)
-        .build()
-        .user_data(ud);
+        let sqe =
+            io_uring::opcode::UnlinkAt::new(io_uring::types::Fd(libc::AT_FDCWD), path.as_ptr())
+                .flags(flags)
+                .build()
+                .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id

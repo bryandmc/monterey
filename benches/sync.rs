@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    FutexCondvar, FutexMutex, Mutex, Notify, RwLock, Runtime, RuntimeConfig, Semaphore, spawn,
+    spawn, FutexCondvar, FutexMutex, Mutex, Notify, Runtime, RuntimeConfig, RwLock, Semaphore,
 };
 
 const WARMUP_ITERS: u64 = 10_000;
@@ -112,7 +112,12 @@ async fn bench_futex_mutex_uncontended() -> BenchResult {
         *g += 1;
         drop(g);
     }
-    bench_result("futex_mutex_uncontended", "sync_uncontended", ITERS, t0.elapsed())
+    bench_result(
+        "futex_mutex_uncontended",
+        "sync_uncontended",
+        ITERS,
+        t0.elapsed(),
+    )
 }
 
 async fn bench_rwlock_read_uncontended() -> BenchResult {
@@ -131,7 +136,12 @@ async fn bench_rwlock_read_uncontended() -> BenchResult {
         std::hint::black_box(*g);
         drop(g);
     }
-    bench_result("rwlock_read_uncontended", "sync_uncontended", ITERS, t0.elapsed())
+    bench_result(
+        "rwlock_read_uncontended",
+        "sync_uncontended",
+        ITERS,
+        t0.elapsed(),
+    )
 }
 
 async fn bench_rwlock_write_uncontended() -> BenchResult {
@@ -150,7 +160,12 @@ async fn bench_rwlock_write_uncontended() -> BenchResult {
         *g += 1;
         drop(g);
     }
-    bench_result("rwlock_write_uncontended", "sync_uncontended", ITERS, t0.elapsed())
+    bench_result(
+        "rwlock_write_uncontended",
+        "sync_uncontended",
+        ITERS,
+        t0.elapsed(),
+    )
 }
 
 async fn bench_semaphore_uncontended() -> BenchResult {
@@ -167,7 +182,12 @@ async fn bench_semaphore_uncontended() -> BenchResult {
         let p = sem.acquire(1).await;
         drop(p);
     }
-    bench_result("semaphore_uncontended", "sync_uncontended", ITERS, t0.elapsed())
+    bench_result(
+        "semaphore_uncontended",
+        "sync_uncontended",
+        ITERS,
+        t0.elapsed(),
+    )
 }
 
 // ── Contended benchmarks ─────────────────────────────────────────────────────

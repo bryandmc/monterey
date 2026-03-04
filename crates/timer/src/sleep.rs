@@ -5,7 +5,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use monterey_reactor::{SlotId, TimespecIdx, instant_to_timespec, with_reactor_mut, with_reactor, try_with_reactor_mut};
+use monterey_reactor::{
+    instant_to_timespec, try_with_reactor_mut, with_reactor, with_reactor_mut, SlotId, TimespecIdx,
+};
 
 /// State machine for a sleep future.
 enum SleepState {
@@ -42,17 +44,20 @@ impl Future for SleepFuture {
             SleepState::NotStarted => {
                 let deadline = self.deadline;
                 let ts = instant_to_timespec(deadline);
-                let (user_data, slot_id, ts_idx) = with_reactor_mut(|reactor| {
-                    reactor.submit_timeout(ts, cx.waker())
-                });
-                self.state = SleepState::Waiting { user_data, slot_id, ts_idx };
+                let (user_data, slot_id, ts_idx) =
+                    with_reactor_mut(|reactor| reactor.submit_timeout(ts, cx.waker()));
+                self.state = SleepState::Waiting {
+                    user_data,
+                    slot_id,
+                    ts_idx,
+                };
                 Poll::Pending
             }
 
-            SleepState::Waiting { slot_id, ts_idx, .. } => {
-                let result = with_reactor(|reactor| {
-                    reactor.slab().poll(*slot_id, cx)
-                });
+            SleepState::Waiting {
+                slot_id, ts_idx, ..
+            } => {
+                let result = with_reactor(|reactor| reactor.slab().poll(*slot_id, cx));
                 match result {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(_) => {
@@ -76,7 +81,10 @@ impl Drop for SleepFuture {
     fn drop(&mut self) {
         // If a timer SQE is in flight, cancel it so the kernel doesn't post
         // a spurious CQE for a slot that no longer exists.
-        if let SleepState::Waiting { user_data, ts_idx, .. } = self.state {
+        if let SleepState::Waiting {
+            user_data, ts_idx, ..
+        } = self.state
+        {
             try_with_reactor_mut(|reactor| {
                 reactor.cancel_op(user_data);
                 reactor.release_timespec(ts_idx);

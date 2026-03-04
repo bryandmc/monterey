@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    BufferConfig, OwnedBuf, RingConfig, Runtime, RuntimeConfig, submit_sqe,
-    acquire_buf, close, current_buf_pool, fdatasync, fsync, open, pipe, read_buf, read_direct, splice,
-    spawn, statx, unlink, write_direct, OpenFlags, SpliceFlags, StatxMask,
+    acquire_buf, close, current_buf_pool, fdatasync, fsync, open, pipe, read_buf, read_direct,
+    spawn, splice, statx, submit_sqe, unlink, write_direct, BufferConfig, OpenFlags, OwnedBuf,
+    RingConfig, Runtime, RuntimeConfig, SpliceFlags, StatxMask,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -303,7 +303,11 @@ async fn bench_direct_write_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
         }
         rec.record(t0.elapsed().as_nanos() as u64);
     }
-    let label = if iopoll { "direct_write_4k" } else { "direct_write_4k_main" };
+    let label = if iopoll {
+        "direct_write_4k"
+    } else {
+        "direct_write_4k_main"
+    };
     rec.finish(label, "direct", None)
 }
 
@@ -341,7 +345,11 @@ async fn bench_direct_read_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
         }
         drop(buf);
     }
-    let label = if iopoll { "direct_read_4k" } else { "direct_read_4k_main" };
+    let label = if iopoll {
+        "direct_read_4k"
+    } else {
+        "direct_read_4k_main"
+    };
     rec.finish(label, "direct", None)
 }
 
@@ -458,11 +466,7 @@ async fn bench_pipe_create() -> BenchResult {
     rec.finish("pipe_create", "splice", None)
 }
 
-async fn bench_splice_to_pipe(
-    src_fd: FixedFd,
-    pipe_r: FixedFd,
-    pipe_w: FixedFd,
-) -> BenchResult {
+async fn bench_splice_to_pipe(src_fd: FixedFd, pipe_r: FixedFd, pipe_w: FixedFd) -> BenchResult {
     let flags = SpliceFlags::default();
 
     let warmup = SPLICE_ITERS / WARMUP_FRACTION;

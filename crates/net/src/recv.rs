@@ -5,8 +5,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use monterey_buffers::ProvidedBufRef;
-use monterey_reactor::{FixedFd, with_reactor_mut};
-use monterey_reactor::submit::{MultiCompletion, YieldOnCompletion, check_io_result};
+use monterey_reactor::submit::{check_io_result, MultiCompletion, YieldOnCompletion};
+use monterey_reactor::{with_reactor_mut, FixedFd};
 
 /// Start a multishot recv on a socket using the provided buffer ring.
 ///
@@ -28,12 +28,9 @@ pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
     let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::RecvMulti::new(
-            io_uring::types::Fixed(fd.index()),
-            buf_group,
-        )
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::RecvMulti::new(io_uring::types::Fixed(fd.index()), buf_group)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         (ud, slot_id)
@@ -93,9 +90,7 @@ impl RecvStream {
         match self.multi.poll_next(cx) {
             Poll::Ready(Some(raw)) => {
                 if raw.result < 0 {
-                    return Poll::Ready(Some(Err(
-                        io::Error::from_raw_os_error(-raw.result),
-                    )));
+                    return Poll::Ready(Some(Err(io::Error::from_raw_os_error(-raw.result))));
                 }
 
                 let len = raw.result as usize;
@@ -103,9 +98,7 @@ impl RecvStream {
                 let buf_id = (raw.flags >> 16) as u16;
 
                 let ring = monterey_reactor::current_provided_ring();
-                Poll::Ready(Some(Ok(
-                    ProvidedBufRef::from_cqe(ring, len, buf_id),
-                )))
+                Poll::Ready(Some(Ok(ProvidedBufRef::from_cqe(ring, len, buf_id))))
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,

@@ -64,7 +64,10 @@ impl<'a, T> Future for LockFuture<'a, T> {
             self.mutex.locked.set(true);
             Poll::Ready(MutexGuard { mutex: self.mutex })
         } else {
-            self.mutex.waiters.borrow_mut().push_back(cx.waker().clone());
+            self.mutex
+                .waiters
+                .borrow_mut()
+                .push_back(cx.waker().clone());
             Poll::Pending
         }
     }

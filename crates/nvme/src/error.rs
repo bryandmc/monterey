@@ -66,7 +66,12 @@ impl NvmeError {
 impl std::fmt::Display for NvmeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::CommandError { status_code_type, status_code, dnr, .. } => {
+            Self::CommandError {
+                status_code_type,
+                status_code,
+                dnr,
+                ..
+            } => {
                 write!(
                     f,
                     "NVMe command error: SCT={:#x} SC={:#x} DNR={}",
@@ -75,14 +80,30 @@ impl std::fmt::Display for NvmeError {
             }
             Self::KernelError(e) => write!(f, "kernel error: {}", e),
             Self::NoBufferAvailable => write!(f, "no buffer available"),
-            Self::LbaOutOfRange { lba, num_blocks, ns_size } => {
-                write!(f, "LBA out of range: lba={} blocks={} ns_size={}", lba, num_blocks, ns_size)
+            Self::LbaOutOfRange {
+                lba,
+                num_blocks,
+                ns_size,
+            } => {
+                write!(
+                    f,
+                    "LBA out of range: lba={} blocks={} ns_size={}",
+                    lba, num_blocks, ns_size
+                )
             }
             Self::ExceedsMdts { requested, mdts } => {
                 write!(f, "transfer size {} exceeds MDTS {}", requested, mdts)
             }
-            Self::Misaligned { addr, size, required } => {
-                write!(f, "misaligned: addr={:#x} size={} required={}", addr, size, required)
+            Self::Misaligned {
+                addr,
+                size,
+                required,
+            } => {
+                write!(
+                    f,
+                    "misaligned: addr={:#x} size={} required={}",
+                    addr, size, required
+                )
             }
         }
     }
@@ -123,7 +144,11 @@ mod tests {
 
     #[test]
     fn nvme_error_lba_out_of_range_not_retryable() {
-        let err = NvmeError::LbaOutOfRange { lba: 0, num_blocks: 1, ns_size: 0 };
+        let err = NvmeError::LbaOutOfRange {
+            lba: 0,
+            num_blocks: 1,
+            ns_size: 0,
+        };
         assert!(!err.is_retryable());
     }
 
@@ -140,7 +165,12 @@ mod tests {
     #[test]
     fn nvme_error_from_kernel_result_zero() {
         match NvmeError::from_kernel_result(0) {
-            NvmeError::CommandError { status_code_type, status_code, dnr, more } => {
+            NvmeError::CommandError {
+                status_code_type,
+                status_code,
+                dnr,
+                more,
+            } => {
                 assert_eq!(status_code_type, 0);
                 assert_eq!(status_code, 0);
                 assert!(!dnr);
@@ -170,7 +200,12 @@ mod tests {
         // DNR=1 (bit 30), SCT=1 (bits 27:25), SC=0x42 (bits 24:17)
         let result: i32 = (1 << 30) | (1 << 25) | (0x42 << 17);
         match NvmeError::from_kernel_result(result) {
-            NvmeError::CommandError { status_code_type, status_code, dnr, .. } => {
+            NvmeError::CommandError {
+                status_code_type,
+                status_code,
+                dnr,
+                ..
+            } => {
                 assert_eq!(status_code_type, 1);
                 assert_eq!(status_code, 0x42);
                 assert!(dnr);

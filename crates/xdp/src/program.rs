@@ -33,12 +33,10 @@ impl XdpProgram {
 
         // 2. Build + load program
         let insns = bpf::default_redirect_insns(map_fd);
-        let prog_fd = bpf::bpf_prog_load(
-            bpf::BPF_PROG_TYPE_XDP,
-            &insns,
-            bpf::BPF_LICENSE_GPL,
-        )
-        .inspect_err(|_| unsafe { libc::close(map_fd); })?;
+        let prog_fd = bpf::bpf_prog_load(bpf::BPF_PROG_TYPE_XDP, &insns, bpf::BPF_LICENSE_GPL)
+            .inspect_err(|_| unsafe {
+                libc::close(map_fd);
+            })?;
 
         // 3. Attach to interface
         let link_fd = bpf::bpf_link_create_xdp(prog_fd, ifindex).inspect_err(|_| unsafe {

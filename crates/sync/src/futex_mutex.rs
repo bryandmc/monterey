@@ -8,8 +8,8 @@ use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use monterey_reactor::{with_reactor_mut, OpType};
 use monterey_reactor::submit::YieldOnCompletion;
+use monterey_reactor::{with_reactor_mut, OpType};
 
 use crate::futex_wake_io_uring;
 

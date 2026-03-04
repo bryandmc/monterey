@@ -144,8 +144,8 @@ mod tests {
         assert_eq!(cmd.opcode, 0x02);
         assert_eq!(cmd.nsid, 1);
         assert_eq!(cmd.cdw10, 100); // LBA low
-        assert_eq!(cmd.cdw11, 0);   // LBA high
-        assert_eq!(cmd.cdw12, 7);   // num_blocks - 1
+        assert_eq!(cmd.cdw11, 0); // LBA high
+        assert_eq!(cmd.cdw12, 7); // num_blocks - 1
     }
 
     #[test]
@@ -212,7 +212,7 @@ mod tests {
     fn nvme_cmd_read_large_lba() {
         let lba: u64 = (1u64 << 32) + 42;
         let cmd = NvmeCommand::read(1, lba, 1);
-        assert_eq!(cmd.cdw10, 42);      // Low 32 bits
-        assert_eq!(cmd.cdw11, 1);       // High 32 bits
+        assert_eq!(cmd.cdw10, 42); // Low 32 bits
+        assert_eq!(cmd.cdw11, 1); // High 32 bits
     }
 }

@@ -3,11 +3,11 @@
 //! Used for `spawn_on()` results and request/response patterns.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::future::Future;
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::cell::RefCell;
 use std::task::{Context, Poll, Waker};
 
 struct Inner<T> {
@@ -34,7 +34,9 @@ pub fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
         receiver_dropped: Cell::new(false),
     });
     (
-        OneshotSender { inner: inner.clone() },
+        OneshotSender {
+            inner: inner.clone(),
+        },
         OneshotReceiver { inner },
     )
 }

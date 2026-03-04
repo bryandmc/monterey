@@ -4,9 +4,9 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use monterey_buffers::{OwnedBuf, BufferRef, DetachedBuf};
-use monterey_reactor::{FixedFd, with_reactor_mut, acquire_buf_async};
-use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
+use monterey_buffers::{BufferRef, DetachedBuf, OwnedBuf};
+use monterey_reactor::submit::{check_io_result, YieldOnCompletion};
+use monterey_reactor::{acquire_buf_async, with_reactor_mut, FixedFd};
 
 /// Stack-allocated NUL-terminated path buffer.
 ///
@@ -63,19 +63,35 @@ pub struct OpenFlags {
 
 impl OpenFlags {
     pub fn read_only() -> Self {
-        Self { read: true, ..Default::default() }
+        Self {
+            read: true,
+            ..Default::default()
+        }
     }
 
     pub fn read_write() -> Self {
-        Self { read: true, write: true, ..Default::default() }
+        Self {
+            read: true,
+            write: true,
+            ..Default::default()
+        }
     }
 
     pub fn read_direct() -> Self {
-        Self { read: true, direct: true, ..Default::default() }
+        Self {
+            read: true,
+            direct: true,
+            ..Default::default()
+        }
     }
 
     pub fn read_write_direct() -> Self {
-        Self { read: true, write: true, direct: true, ..Default::default() }
+        Self {
+            read: true,
+            write: true,
+            direct: true,
+            ..Default::default()
+        }
     }
 
     #[cfg(test)]
@@ -90,12 +106,24 @@ impl OpenFlags {
             (false, true) => libc::O_WRONLY,
             _ => libc::O_RDONLY,
         };
-        if self.create { flags |= libc::O_CREAT; }
-        if self.truncate { flags |= libc::O_TRUNC; }
-        if self.direct { flags |= libc::O_DIRECT; }
-        if self.append { flags |= libc::O_APPEND; }
-        if self.sync { flags |= libc::O_SYNC; }
-        if self.dsync { flags |= libc::O_DSYNC; }
+        if self.create {
+            flags |= libc::O_CREAT;
+        }
+        if self.truncate {
+            flags |= libc::O_TRUNC;
+        }
+        if self.direct {
+            flags |= libc::O_DIRECT;
+        }
+        if self.append {
+            flags |= libc::O_APPEND;
+        }
+        if self.sync {
+            flags |= libc::O_SYNC;
+        }
+        if self.dsync {
+            flags |= libc::O_DSYNC;
+        }
         flags
     }
 }
@@ -144,23 +172,18 @@ pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
 ///
 /// The fd is installed directly into the main ring's fixed file table
 /// by the kernel — no process fd, no `register_files()` syscall.
-async fn open_direct_fd(
-    cpath: &CPath,
-    raw_flags: i32,
-) -> io::Result<FixedFd> {
+async fn open_direct_fd(cpath: &CPath, raw_flags: i32) -> io::Result<FixedFd> {
     let (fixed, slot_id) = with_reactor_mut(|reactor| -> io::Result<_> {
         let (fixed, dest) = reactor.alloc_fixed_slot()?;
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::OpenAt::new(
-            io_uring::types::Fd(libc::AT_FDCWD),
-            cpath.as_ptr(),
-        )
-        .flags(raw_flags)
-        .mode(0o644)
-        .file_index(Some(dest))
-        .build()
-        .user_data(ud);
+        let sqe =
+            io_uring::opcode::OpenAt::new(io_uring::types::Fd(libc::AT_FDCWD), cpath.as_ptr())
+                .flags(raw_flags)
+                .mode(0o644)
+                .file_index(Some(dest))
+                .build()
+                .user_data(ud);
 
         reactor.push_sqe(sqe);
         Ok((fixed, slot_id))
@@ -185,21 +208,16 @@ async fn open_direct_fd(
 /// that submitted the SQE, so we fall back to the register approach
 /// for both rings. The raw fd is closed afterward to free the process
 /// fd slot.
-async fn open_direct_io(
-    cpath: &CPath,
-    raw_flags: i32,
-) -> io::Result<FixedFd> {
+async fn open_direct_io(cpath: &CPath, raw_flags: i32) -> io::Result<FixedFd> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::OpenAt::new(
-            io_uring::types::Fd(libc::AT_FDCWD),
-            cpath.as_ptr(),
-        )
-        .flags(raw_flags)
-        .mode(0o644)
-        .build()
-        .user_data(ud);
+        let sqe =
+            io_uring::opcode::OpenAt::new(io_uring::types::Fd(libc::AT_FDCWD), cpath.as_ptr())
+                .flags(raw_flags)
+                .mode(0o644)
+                .build()
+                .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id
@@ -227,11 +245,7 @@ async fn open_direct_io(
 /// O_DIRECT read (bypasses page cache).
 ///
 /// Submitted to the IOPOLL ring if available, falling back to the main ring.
-pub async fn read_direct(
-    fd: FixedFd,
-    offset: u64,
-    buf: OwnedBuf,
-) -> io::Result<BufferRef> {
+pub async fn read_direct(fd: FixedFd, offset: u64, buf: OwnedBuf) -> io::Result<BufferRef> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -257,11 +271,7 @@ pub async fn read_direct(
 /// O_DIRECT write (bypasses page cache).
 ///
 /// Submitted to the IOPOLL ring if available, falling back to the main ring.
-pub async fn write_direct(
-    fd: FixedFd,
-    offset: u64,
-    buf: &OwnedBuf,
-) -> io::Result<usize> {
+pub async fn write_direct(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -297,11 +307,7 @@ pub async fn write_direct(
 /// ```ignore
 /// let n = write(fd, 0, b"hello world").await?;
 /// ```
-pub async fn write(
-    fd: FixedFd,
-    offset: u64,
-    data: &[u8],
-) -> io::Result<usize> {
+pub async fn write(fd: FixedFd, offset: u64, data: &[u8]) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -332,11 +338,7 @@ pub async fn write(
 ///
 /// For reads using pre-registered (kernel-pinned) buffers, use
 /// [`read`] or [`read_buf`] instead.
-pub async fn read_into(
-    fd: FixedFd,
-    offset: u64,
-    buf: &mut [u8],
-) -> io::Result<usize> {
+pub async fn read_into(fd: FixedFd, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -365,13 +367,11 @@ pub async fn read_into(
 ///
 /// # Panics
 /// Panics if `len > buf.capacity()`.
-pub async fn write_buf_n(
-    fd: FixedFd,
-    offset: u64,
-    buf: &OwnedBuf,
-    len: u32,
-) -> io::Result<usize> {
-    assert!(len as usize <= buf.capacity(), "write_buf_n: len exceeds buffer capacity");
+pub async fn write_buf_n(fd: FixedFd, offset: u64, buf: &OwnedBuf, len: u32) -> io::Result<usize> {
+    assert!(
+        len as usize <= buf.capacity(),
+        "write_buf_n: len exceeds buffer capacity"
+    );
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -408,7 +408,10 @@ pub async fn read_buf_n(
     buf: &mut OwnedBuf,
     len: u32,
 ) -> io::Result<usize> {
-    assert!(len as usize <= buf.capacity(), "read_buf_n: len exceeds buffer capacity");
+    assert!(
+        len as usize <= buf.capacity(),
+        "read_buf_n: len exceeds buffer capacity"
+    );
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -436,11 +439,7 @@ pub async fn read_buf_n(
 /// file at the given offset. Uses `IORING_OP_WRITE_FIXED` so the kernel
 /// skips `copy_from_user` (pages are already pinned). Always uses the
 /// main ring (suitable for page-cache-backed writes).
-pub async fn write_buf(
-    fd: FixedFd,
-    offset: u64,
-    buf: &OwnedBuf,
-) -> io::Result<usize> {
+pub async fn write_buf(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -476,10 +475,7 @@ pub async fn write_buf(
 /// let buf_ref = read(fd, 0).await?;
 /// let data: &[u8] = buf_ref.as_slice();
 /// ```
-pub async fn read(
-    fd: FixedFd,
-    offset: u64,
-) -> io::Result<BufferRef> {
+pub async fn read(fd: FixedFd, offset: u64) -> io::Result<BufferRef> {
     let buf = acquire_buf_async().await;
     read_buf(fd, offset, buf).await
 }
@@ -492,11 +488,7 @@ pub async fn read(
 /// submitted on the main ring (suitable for page-cache-backed reads).
 ///
 /// Returns a `BufferRef` with the valid bytes read.
-pub async fn read_buf(
-    fd: FixedFd,
-    offset: u64,
-    buf: OwnedBuf,
-) -> io::Result<BufferRef> {
+pub async fn read_buf(fd: FixedFd, offset: u64, buf: OwnedBuf) -> io::Result<BufferRef> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -618,11 +610,7 @@ pub async fn writev_direct(fd: FixedFd, offset: u64, iovecs: &[libc::iovec]) -> 
 /// (after the write completes).
 ///
 /// Submitted on the main ring (suitable for page-cache-backed writes).
-pub async fn write_provided(
-    fd: FixedFd,
-    offset: u64,
-    buf: DetachedBuf,
-) -> io::Result<usize> {
+pub async fn write_provided(fd: FixedFd, offset: u64, buf: DetachedBuf) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -705,10 +693,7 @@ pub async fn close(fd: FixedFd) -> io::Result<()> {
     Ok(())
 }
 
-fn submit_fsync(
-    fd: FixedFd,
-    datasync: bool,
-) -> io::Result<monterey_reactor::SlotId> {
+fn submit_fsync(fd: FixedFd, datasync: bool) -> io::Result<monterey_reactor::SlotId> {
     Ok(with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
@@ -741,14 +726,11 @@ pub async fn fallocate(fd: FixedFd, offset: u64, len: u64, mode: i32) -> io::Res
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::Fallocate::new(
-            io_uring::types::Fixed(fd.index()),
-            len,
-        )
-        .offset(offset)
-        .mode(mode)
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::Fallocate::new(io_uring::types::Fixed(fd.index()), len)
+            .offset(offset)
+            .mode(mode)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id
@@ -767,12 +749,9 @@ pub async fn ftruncate(fd: FixedFd, len: u64) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::Ftruncate::new(
-            io_uring::types::Fixed(fd.index()),
-            len,
-        )
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::Ftruncate::new(io_uring::types::Fixed(fd.index()), len)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id
@@ -821,23 +800,15 @@ pub async fn fadvise(fd: FixedFd, offset: u64, len: u64, advice: i32) -> io::Res
 ///
 /// Useful for databases to control exactly which pages are flushed to disk
 /// without the overhead of a full fsync.
-pub async fn sync_file_range(
-    fd: FixedFd,
-    offset: u64,
-    len: u32,
-    flags: u32,
-) -> io::Result<()> {
+pub async fn sync_file_range(fd: FixedFd, offset: u64, len: u32, flags: u32) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::SyncFileRange::new(
-            io_uring::types::Fixed(fd.index()),
-            len,
-        )
-        .offset(offset)
-        .flags(flags)
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::SyncFileRange::new(io_uring::types::Fixed(fd.index()), len)
+            .offset(offset)
+            .flags(flags)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id

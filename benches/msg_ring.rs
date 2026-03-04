@@ -12,10 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use monterey::{
-    Runtime, RuntimeConfig,
-    send_to_core, on_app_message,
-    sleep, spawn,
-    current_core_id,
+    current_core_id, on_app_message, send_to_core, sleep, spawn, Runtime, RuntimeConfig,
 };
 
 const WARMUP_MSGS: u64 = 10_000;
@@ -77,9 +74,12 @@ async fn run_core0_bench() {
     }
     let elapsed = t0.elapsed();
 
-    let results = vec![
-        bench_result("msg_ring_oneway", "msg_ring", BENCH_MSGS, elapsed),
-    ];
+    let results = vec![bench_result(
+        "msg_ring_oneway",
+        "msg_ring",
+        BENCH_MSGS,
+        elapsed,
+    )];
 
     print_table("msg_ring benchmark", &results);
     write_json("bench-msg_ring-results.json", &results);

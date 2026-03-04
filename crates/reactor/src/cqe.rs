@@ -49,9 +49,7 @@ pub struct SlotId {
 
 #[inline]
 pub fn encode_user_data(op: OpType, slot: SlotId) -> u64 {
-    ((op as u64) << 56)
-        | ((slot.index as u64) << 32)
-        | slot.generation as u64
+    ((op as u64) << 56) | ((slot.index as u64) << 32) | slot.generation as u64
 }
 
 #[inline]
@@ -269,7 +267,9 @@ impl CompletionSlab {
 
     /// Pre-register a waker without polling (used by timer submission).
     pub fn register_waker(&self, id: SlotId, waker: &Waker) {
-        self.entries[id.index as usize].waker.set(Some(waker.clone()));
+        self.entries[id.index as usize]
+            .waker
+            .set(Some(waker.clone()));
     }
 }
 
@@ -302,7 +302,10 @@ impl TimespecPool {
     ///
     /// # Panics
     /// Panics if the pool is exhausted.
-    pub fn alloc(&mut self, ts: io_uring::types::Timespec) -> (TimespecIdx, *const io_uring::types::Timespec) {
+    pub fn alloc(
+        &mut self,
+        ts: io_uring::types::Timespec,
+    ) -> (TimespecIdx, *const io_uring::types::Timespec) {
         let idx = self.free_stack.pop().expect("TimespecPool exhausted");
         self.entries[idx as usize] = ts;
         let ptr = &self.entries[idx as usize] as *const _;
@@ -329,7 +332,6 @@ pub struct RawCqe {
     pub big_cqe: [u64; 2],
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,7 +345,10 @@ mod tests {
 
     #[test]
     fn encode_decode_roundtrip() {
-        let slot = SlotId { index: 42, generation: 7 };
+        let slot = SlotId {
+            index: 42,
+            generation: 7,
+        };
         let ud = encode_user_data(OpType::Io, slot);
         let (op, decoded) = decode_user_data(ud);
         assert_eq!(op, OpType::Io);
@@ -353,8 +358,16 @@ mod tests {
 
     #[test]
     fn encode_decode_all_optypes() {
-        let slot = SlotId { index: 0, generation: 0 };
-        for &op in &[OpType::Io, OpType::Timeout, OpType::MsgRing, OpType::FutexWait] {
+        let slot = SlotId {
+            index: 0,
+            generation: 0,
+        };
+        for &op in &[
+            OpType::Io,
+            OpType::Timeout,
+            OpType::MsgRing,
+            OpType::FutexWait,
+        ] {
             let ud = encode_user_data(op, slot);
             let (decoded_op, _) = decode_user_data(ud);
             assert_eq!(decoded_op, op);
@@ -363,7 +376,10 @@ mod tests {
 
     #[test]
     fn encode_decode_max_slot_idx() {
-        let slot = SlotId { index: 0xFF_FFFE, generation: 0 };
+        let slot = SlotId {
+            index: 0xFF_FFFE,
+            generation: 0,
+        };
         let ud = encode_user_data(OpType::Io, slot);
         let (_, decoded) = decode_user_data(ud);
         assert_eq!(decoded.index, 0xFF_FFFE);
@@ -371,7 +387,10 @@ mod tests {
 
     #[test]
     fn encode_decode_max_generation() {
-        let slot = SlotId { index: 0, generation: u32::MAX };
+        let slot = SlotId {
+            index: 0,
+            generation: u32::MAX,
+        };
         let ud = encode_user_data(OpType::Io, slot);
         let (_, decoded) = decode_user_data(ud);
         assert_eq!(decoded.generation, u32::MAX);
@@ -379,7 +398,10 @@ mod tests {
 
     #[test]
     fn encode_decode_max_slot_index() {
-        let slot = SlotId { index: 0xFF_FFFE, generation: 42 };
+        let slot = SlotId {
+            index: 0xFF_FFFE,
+            generation: 42,
+        };
         let ud = encode_user_data(OpType::Io, slot);
         let (_, decoded) = decode_user_data(ud);
         assert_eq!(decoded.index, 0xFF_FFFE);
@@ -421,7 +443,12 @@ mod tests {
         assert!(matches!(slab.poll(id, &mut cx), Poll::Pending));
 
         // Store result.
-        let raw = RawCqe { user_data: 0, result: 42, flags: 0x10, big_cqe: [0, 0] };
+        let raw = RawCqe {
+            user_data: 0,
+            result: 42,
+            flags: 0x10,
+            big_cqe: [0, 0],
+        };
         assert!(slab.store_cqe(id, &raw, false));
 
         // After store: ready.
@@ -438,7 +465,12 @@ mod tests {
         slab.release(id); // generation incremented
 
         // Store with old generation → rejected.
-        let raw = RawCqe { user_data: 0, result: 42, flags: 0, big_cqe: [0, 0] };
+        let raw = RawCqe {
+            user_data: 0,
+            result: 42,
+            flags: 0,
+            big_cqe: [0, 0],
+        };
         assert!(!slab.store_cqe(id, &raw, false));
     }
 
@@ -505,7 +537,11 @@ mod tests {
         for _ in 0..100_000 {
             let id = slab.alloc();
             let ud = encode_user_data(OpType::Io, id);
-            assert_ne!(ud, 0, "user_data must never be 0 (slot={}, gen={})", id.index, id.generation);
+            assert_ne!(
+                ud, 0,
+                "user_data must never be 0 (slot={}, gen={})",
+                id.index, id.generation
+            );
             slab.release(id);
         }
     }
@@ -518,7 +554,12 @@ mod tests {
         slab.register_waker(id, &waker);
 
         // Store should wake the registered waker (doesn't panic).
-        let raw = RawCqe { user_data: 0, result: 0, flags: 0, big_cqe: [0, 0] };
+        let raw = RawCqe {
+            user_data: 0,
+            result: 0,
+            flags: 0,
+            big_cqe: [0, 0],
+        };
         slab.store_cqe(id, &raw, false);
     }
 
@@ -535,8 +576,18 @@ mod tests {
         assert!(matches!(slab.poll_multi(id, &mut cx), Poll::Pending));
 
         // Push two CQEs with more=true.
-        let raw1 = RawCqe { user_data: 1, result: 10, flags: 0, big_cqe: [0, 0] };
-        let raw2 = RawCqe { user_data: 2, result: 20, flags: 0, big_cqe: [0, 0] };
+        let raw1 = RawCqe {
+            user_data: 1,
+            result: 10,
+            flags: 0,
+            big_cqe: [0, 0],
+        };
+        let raw2 = RawCqe {
+            user_data: 2,
+            result: 20,
+            flags: 0,
+            big_cqe: [0, 0],
+        };
         assert!(slab.store_cqe(id, &raw1, true));
         assert!(slab.store_cqe(id, &raw2, true));
 
@@ -562,7 +613,12 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         // Push final CQE (more=false).
-        let raw = RawCqe { user_data: 0, result: 42, flags: 0, big_cqe: [0, 0] };
+        let raw = RawCqe {
+            user_data: 0,
+            result: 42,
+            flags: 0,
+            big_cqe: [0, 0],
+        };
         slab.store_cqe(id, &raw, false);
 
         // Get the CQE.
@@ -581,7 +637,12 @@ mod tests {
         let id = slab.alloc_multi();
 
         // Push some CQEs.
-        let raw = RawCqe { user_data: 0, result: 1, flags: 0, big_cqe: [0, 0] };
+        let raw = RawCqe {
+            user_data: 0,
+            result: 1,
+            flags: 0,
+            big_cqe: [0, 0],
+        };
         slab.store_cqe(id, &raw, true);
         slab.store_cqe(id, &raw, true);
 

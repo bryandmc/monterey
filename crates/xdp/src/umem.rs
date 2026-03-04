@@ -94,7 +94,10 @@ impl Umem {
     /// Return a raw pointer to the data area of a frame (past headroom).
     #[inline]
     pub fn frame_data_ptr(&self, idx: u32) -> *mut u8 {
-        unsafe { self.ptr.add(idx as usize * self.frame_size as usize + self.frame_headroom as usize) }
+        unsafe {
+            self.ptr
+                .add(idx as usize * self.frame_size as usize + self.frame_headroom as usize)
+        }
     }
 
     /// Return a raw pointer to the start of a frame (before headroom).

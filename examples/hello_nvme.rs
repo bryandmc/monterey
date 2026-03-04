@@ -12,11 +12,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use monterey::{
-    Runtime, RuntimeConfig,
-    NvmeDevice, NvmeError,
-    nvme_read, nvme_write, nvme_flush,
-    OwnedBuf,
-    spawn,
+    nvme_flush, nvme_read, nvme_write, spawn, NvmeDevice, NvmeError, OwnedBuf, Runtime,
+    RuntimeConfig,
 };
 
 fn main() -> std::io::Result<()> {
@@ -81,10 +78,7 @@ async fn nvme_workload(dev_path: String) {
     };
 
     let data = buf.as_slice();
-    println!(
-        "LBA 0 first 16 bytes: {:02x?}",
-        &data[..data.len().min(16)]
-    );
+    println!("LBA 0 first 16 bytes: {:02x?}", &data[..data.len().min(16)]);
 
     // ── Write LBA 0 back unchanged ────────────────────────────────────────────
 

@@ -26,11 +26,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use monterey::{
-    Runtime, RuntimeConfig,
-    NvmeDevice, NvmeError,
-    nvme_read, nvme_write, nvme_write_fua,
-    FixedBufferPool, BufferConfig, SharedBufferPool, acquire_buf,
-    current_core_id,
+    acquire_buf, current_core_id, nvme_read, nvme_write, nvme_write_fua, BufferConfig,
+    FixedBufferPool, NvmeDevice, NvmeError, Runtime, RuntimeConfig, SharedBufferPool,
 };
 
 fn main() {
@@ -158,7 +155,11 @@ fn run_bench(cfg: BenchConfig) {
         println!("BS:       {} B", cfg.block_size);
         println!("QD:       {}", cfg.queue_depth);
         println!("Pattern:  {:?}", cfg.access_pattern);
-        println!("Duration: {}s (+{}s warmup)", cfg.duration.as_secs(), cfg.warmup.as_secs());
+        println!(
+            "Duration: {}s (+{}s warmup)",
+            cfg.duration.as_secs(),
+            cfg.warmup.as_secs()
+        );
         println!("Cores:    {}", cfg.cores);
         println!("{}", "─".repeat(72));
     }
@@ -184,7 +185,10 @@ async fn bench_core(cfg: std::sync::Arc<BenchConfig>) {
     let dev = match NvmeDevice::open(&cfg.device).await {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("[core {core_id}] Cannot open {}: {e:?}", cfg.device.display());
+            eprintln!(
+                "[core {core_id}] Cannot open {}: {e:?}",
+                cfg.device.display()
+            );
             return;
         }
     };
@@ -316,14 +320,17 @@ fn next_lba(current: u64, blocks: u16, total: u64, cfg: &BenchConfig) -> u64 {
     match cfg.access_pattern {
         AccessPattern::Sequential => {
             let next = current + blocks as u64;
-            if next >= total { 0 } else { next }
+            if next >= total {
+                0
+            } else {
+                next
+            }
         }
         AccessPattern::Random => {
             // Simple LCG for pseudo-random LBA selection.
             const A: u64 = 6_364_136_223_846_793_005;
             const C: u64 = 1_442_695_040_888_963_407;
-            (current.wrapping_mul(A).wrapping_add(C)) % (total / blocks as u64)
-                * blocks as u64
+            (current.wrapping_mul(A).wrapping_add(C)) % (total / blocks as u64) * blocks as u64
         }
     }
 }

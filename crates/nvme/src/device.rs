@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use monterey_buffers::SharedBufferPool;
-use monterey_reactor::{FixedFd, with_reactor_mut, current_buf_pool};
-use monterey_reactor::submit::{YieldOnCompletion, check_io_result};
+use monterey_reactor::submit::{check_io_result, YieldOnCompletion};
+use monterey_reactor::{current_buf_pool, with_reactor_mut, FixedFd};
 
 use crate::command::{NvmeCommand, NVME_IOCTL_ADMIN_CMD};
 use crate::error::NvmeError;
@@ -58,14 +58,11 @@ impl NvmeDevice {
         });
 
         let (result, _) = YieldOnCompletion::new(slot_id).await;
-        let raw_fd = check_io_result(result)
-            .map_err(NvmeError::KernelError)?;
+        let raw_fd = check_io_result(result).map_err(NvmeError::KernelError)?;
 
         // Register as a fixed fd with the reactor.
-        let fixed_fd = with_reactor_mut(|reactor| {
-            reactor.register_files_all(&[raw_fd])
-        })
-        .map_err(NvmeError::KernelError)?[0];
+        let fixed_fd = with_reactor_mut(|reactor| reactor.register_files_all(&[raw_fd]))
+            .map_err(NvmeError::KernelError)?[0];
 
         // ── Identify Namespace via ioctl ────────────────────────────────────
         //
@@ -79,9 +76,7 @@ impl NvmeDevice {
         cmd.addr = identify_buf.as_mut_ptr() as u64;
         cmd.data_len = 4096;
 
-        let ret = unsafe {
-            libc::ioctl(raw_fd, NVME_IOCTL_ADMIN_CMD, &cmd)
-        };
+        let ret = unsafe { libc::ioctl(raw_fd, NVME_IOCTL_ADMIN_CMD, &cmd) };
         if ret != 0 {
             unsafe { libc::close(raw_fd) };
             return Err(NvmeError::KernelError(std::io::Error::last_os_error()));

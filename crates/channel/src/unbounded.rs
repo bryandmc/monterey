@@ -36,7 +36,9 @@ pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
         sender_count: 1,
     }));
     (
-        UnboundedSender { inner: inner.clone() },
+        UnboundedSender {
+            inner: inner.clone(),
+        },
         UnboundedReceiver { inner },
     )
 }
@@ -50,7 +52,9 @@ pub struct UnboundedSender<T> {
 impl<T> Clone for UnboundedSender<T> {
     fn clone(&self) -> Self {
         self.inner.borrow_mut().sender_count += 1;
-        UnboundedSender { inner: self.inner.clone() }
+        UnboundedSender {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -104,7 +108,10 @@ impl<T: 'static> UnboundedReceiver<T> {
     /// Receive the next value. Suspends if the channel is empty.
     /// Returns `None` when all senders are dropped.
     pub async fn recv(&mut self) -> Option<T> {
-        UnboundedRecvFuture { inner: self.inner.clone() }.await
+        UnboundedRecvFuture {
+            inner: self.inner.clone(),
+        }
+        .await
     }
 
     /// Try to receive without suspending.

@@ -3,10 +3,10 @@
 use slab::Slab;
 use std::task::Context;
 
-use crate::task::{Task, TaskId, TaskState};
 use crate::scheduler::{Scheduler, PRIORITY_NORMAL};
+use crate::task::{Task, TaskId, TaskState};
 use crate::typed_msg::TypedEnvelope;
-use crate::waker::{create_waker, PENDING_WAKES, CURRENT_TASK_ID};
+use crate::waker::{create_waker, CURRENT_TASK_ID, PENDING_WAKES};
 
 /// Per-core async task executor.
 ///
@@ -90,9 +90,8 @@ impl Executor {
             2 => {
                 // SpawnRemote — payload is a pointer to a heap-allocated SpawnPayload.
                 // SAFETY: the sender Box::into_raw'd this payload.
-                let spawn_fn: Box<SpawnPayload> = unsafe {
-                    Box::from_raw(payload as *mut SpawnPayload)
-                };
+                let spawn_fn: Box<SpawnPayload> =
+                    unsafe { Box::from_raw(payload as *mut SpawnPayload) };
                 self.spawn_at((spawn_fn.make_future)(), spawn_fn.priority);
             }
             3 => {
@@ -108,14 +107,15 @@ impl Executor {
             5 => {
                 // TypedMessage — payload is a pointer to a heap-allocated TypedEnvelope.
                 // SAFETY: the sender Box::into_raw'd this envelope.
-                let envelope: Box<TypedEnvelope> = unsafe {
-                    Box::from_raw(payload as *mut TypedEnvelope)
-                };
+                let envelope: Box<TypedEnvelope> =
+                    unsafe { Box::from_raw(payload as *mut TypedEnvelope) };
                 if let Some(ref handler) = self.typed_message_handler {
                     handler(*envelope);
                 } else {
                     // No handler registered — drop the contained message to avoid leaks.
-                    unsafe { envelope.drop_data(); }
+                    unsafe {
+                        envelope.drop_data();
+                    }
                 }
             }
             _ => {
@@ -251,8 +251,9 @@ impl Executor {
 
 /// Type-erased future factory for remote task spawning via MSG_RING.
 pub struct SpawnPayload {
-    pub make_future:
-        Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> + Send>,
+    pub make_future: Box<
+        dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> + Send,
+    >,
     /// Scheduling priority for the spawned task.
     pub priority: usize,
 }

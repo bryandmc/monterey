@@ -17,9 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monterey::{
-    FixedFd, Runtime, RuntimeConfig, RingConfig, SqPollConfig, submit_sqe,
-    accept_once, acquire_buf, close, current_buf_pool, fsync, open, pipe, read_buf, send, send_fixed, shutdown,
-    sleep, spawn, tcp_connect, tcp_listen, oneshot, OpenFlags, Shutdown,
+    accept_once, acquire_buf, close, current_buf_pool, fsync, oneshot, open, pipe, read_buf, send,
+    send_fixed, shutdown, sleep, spawn, submit_sqe, tcp_connect, tcp_listen, FixedFd, OpenFlags,
+    RingConfig, Runtime, RuntimeConfig, Shutdown, SqPollConfig,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -32,10 +32,10 @@ const SEND_ITERS: u64 = 100_000;
 const MSG_SIZE: usize = 1024;
 
 const NET_THROUGHPUT_SIZES: &[(usize, u64)] = &[
-    (1024,   100_000),
-    (4096,    25_000),
-    (16384,    6_000),
-    (65536,    1_500),
+    (1024, 100_000),
+    (4096, 25_000),
+    (16384, 6_000),
+    (65536, 1_500),
 ];
 
 // Disk workloads.
@@ -157,7 +157,9 @@ async fn prefill_file(fd: FixedFd, size: usize) {
     let mut offset = 0u64;
     while (offset as usize) < size {
         let len = CHUNK.min(size - offset as usize);
-        do_buffered_write_at(fd, &data[..len], offset).await.expect("prefill");
+        do_buffered_write_at(fd, &data[..len], offset)
+            .await
+            .expect("prefill");
         offset += len as u64;
     }
 }
@@ -211,7 +213,11 @@ async fn bench_echo(prefix: &str) -> BenchResult {
     let _ = close(client).await;
     let _ = close(listener).await;
 
-    rec.finish(&format!("{prefix}_echo_1k"), "sqpoll_net_echo", Some(MSG_SIZE))
+    rec.finish(
+        &format!("{prefix}_echo_1k"),
+        "sqpoll_net_echo",
+        Some(MSG_SIZE),
+    )
 }
 
 /// Fire-and-forget TCP sends at MSG_SIZE.
@@ -251,7 +257,11 @@ async fn bench_send(prefix: &str) -> BenchResult {
     let _ = close(client).await;
     let _ = close(listener).await;
 
-    rec.finish(&format!("{prefix}_send_1k"), "sqpoll_net_send", Some(MSG_SIZE))
+    rec.finish(
+        &format!("{prefix}_send_1k"),
+        "sqpoll_net_send",
+        Some(MSG_SIZE),
+    )
 }
 
 /// Sustained TCP streaming throughput: concurrent sender/receiver.
@@ -334,23 +344,26 @@ async fn bench_concurrent_echo(prefix: &str) -> BenchResult {
     }
 
     // Spawn server echo tasks — each reads until EOF.
-    let server_handles: Vec<_> = servers.into_iter().map(|server| {
-        spawn(async move {
-            loop {
-                let buf = acquire_buf(&current_buf_pool()).expect("buf");
-                match read_buf(server, 0, buf).await {
-                    Ok(data) if data.as_slice().is_empty() => break,
-                    Ok(data) => {
-                        if send_fixed(server, &data).await.is_err() {
-                            break;
+    let server_handles: Vec<_> = servers
+        .into_iter()
+        .map(|server| {
+            spawn(async move {
+                loop {
+                    let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                    match read_buf(server, 0, buf).await {
+                        Ok(data) if data.as_slice().is_empty() => break,
+                        Ok(data) => {
+                            if send_fixed(server, &data).await.is_err() {
+                                break;
+                            }
                         }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
-            }
-            let _ = close(server).await;
+                let _ = close(server).await;
+            })
         })
-    }).collect();
+        .collect();
 
     // Warmup: one echo per connection.
     for &client in &clients {
@@ -361,24 +374,31 @@ async fn bench_concurrent_echo(prefix: &str) -> BenchResult {
 
     // Measured: spawn N tasks, each doing M echo iterations.
     let t0 = Instant::now();
-    let client_handles: Vec<_> = clients.iter().map(|&client| {
-        spawn(async move {
-            let send_data = [0xABu8; MSG_SIZE];
-            for _ in 0..iters {
-                send(client, &send_data).await.unwrap();
-                let rbuf = acquire_buf(&current_buf_pool()).expect("buf");
-                let _ = read_buf(client, 0, rbuf).await.unwrap();
-            }
+    let client_handles: Vec<_> = clients
+        .iter()
+        .map(|&client| {
+            spawn(async move {
+                let send_data = [0xABu8; MSG_SIZE];
+                for _ in 0..iters {
+                    send(client, &send_data).await.unwrap();
+                    let rbuf = acquire_buf(&current_buf_pool()).expect("buf");
+                    let _ = read_buf(client, 0, rbuf).await.unwrap();
+                }
+            })
         })
-    }).collect();
-    for h in client_handles { h.await; }
+        .collect();
+    for h in client_handles {
+        h.await;
+    }
     let elapsed = t0.elapsed();
 
     // Shutdown.
     for &client in &clients {
         let _ = shutdown(client, Shutdown::Write).await;
     }
-    for h in server_handles { h.await; }
+    for h in server_handles {
+        h.await;
+    }
     for &client in &clients {
         let _ = close(client).await;
     }
@@ -412,19 +432,22 @@ async fn bench_concurrent_send(prefix: &str) -> BenchResult {
     }
 
     // Spawn drain tasks on server side.
-    let drain_handles: Vec<_> = servers.into_iter().map(|server| {
-        spawn(async move {
-            loop {
-                let buf = acquire_buf(&current_buf_pool()).expect("buf");
-                match read_buf(server, 0, buf).await {
-                    Ok(data) if data.as_slice().is_empty() => break,
-                    Ok(_) => {}
-                    Err(_) => break,
+    let drain_handles: Vec<_> = servers
+        .into_iter()
+        .map(|server| {
+            spawn(async move {
+                loop {
+                    let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                    match read_buf(server, 0, buf).await {
+                        Ok(data) if data.as_slice().is_empty() => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
                 }
-            }
-            let _ = close(server).await;
+                let _ = close(server).await;
+            })
         })
-    }).collect();
+        .collect();
 
     // Warmup.
     for &client in &clients {
@@ -433,21 +456,28 @@ async fn bench_concurrent_send(prefix: &str) -> BenchResult {
 
     // Measured.
     let t0 = Instant::now();
-    let sender_handles: Vec<_> = clients.iter().map(|&client| {
-        spawn(async move {
-            let data = [0xABu8; MSG_SIZE];
-            for _ in 0..iters {
-                send(client, &data).await.unwrap();
-            }
+    let sender_handles: Vec<_> = clients
+        .iter()
+        .map(|&client| {
+            spawn(async move {
+                let data = [0xABu8; MSG_SIZE];
+                for _ in 0..iters {
+                    send(client, &data).await.unwrap();
+                }
+            })
         })
-    }).collect();
-    for h in sender_handles { h.await; }
+        .collect();
+    for h in sender_handles {
+        h.await;
+    }
     let elapsed = t0.elapsed();
 
     for &client in &clients {
         let _ = shutdown(client, Shutdown::Write).await;
     }
-    for h in drain_handles { h.await; }
+    for h in drain_handles {
+        h.await;
+    }
     for &client in &clients {
         let _ = close(client).await;
     }
@@ -495,23 +525,31 @@ async fn bench_concurrent_timer(prefix: &str) -> BenchResult {
 
     // Warmup: one batch.
     {
-        let handles: Vec<_> = (0..TIMER_CONC).map(|_| {
-            spawn(async move {
-                sleep(dur).await;
+        let handles: Vec<_> = (0..TIMER_CONC)
+            .map(|_| {
+                spawn(async move {
+                    sleep(dur).await;
+                })
             })
-        }).collect();
-        for h in handles { h.await; }
+            .collect();
+        for h in handles {
+            h.await;
+        }
     }
 
     let t0 = Instant::now();
-    let handles: Vec<_> = (0..TIMER_CONC).map(|_| {
-        spawn(async move {
-            for _ in 0..TIMER_CONC_ITERS_PER_TASK {
-                sleep(dur).await;
-            }
+    let handles: Vec<_> = (0..TIMER_CONC)
+        .map(|_| {
+            spawn(async move {
+                for _ in 0..TIMER_CONC_ITERS_PER_TASK {
+                    sleep(dur).await;
+                }
+            })
         })
-    }).collect();
-    for h in handles { h.await; }
+        .collect();
+    for h in handles {
+        h.await;
+    }
     let elapsed = t0.elapsed();
 
     bench_result(
@@ -527,17 +565,24 @@ async fn bench_concurrent_timer(prefix: &str) -> BenchResult {
 /// Buffered 4 KiB reads from a pre-filled file.
 async fn bench_disk_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     let path = bench_dir.join(format!("{prefix}_read"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open read file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open read file");
 
     // Pre-fill with 4 KiB.
     let data = vec![0xABu8; DISK_BUF_SIZE];
-    do_buffered_write(fd, &data).await.expect("pre-fill read file");
+    do_buffered_write(fd, &data)
+        .await
+        .expect("pre-fill read file");
 
     let warmup = DISK_READ_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
@@ -556,19 +601,28 @@ async fn bench_disk_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    rec.finish(&format!("{prefix}_read_4k"), "sqpoll_disk_read", Some(DISK_BUF_SIZE))
+    rec.finish(
+        &format!("{prefix}_read_4k"),
+        "sqpoll_disk_read",
+        Some(DISK_BUF_SIZE),
+    )
 }
 
 /// Buffered 4 KiB writes to a file.
 async fn bench_disk_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let path = bench_dir.join(format!("{prefix}_write"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open write file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open write file");
 
     let data = vec![0xABu8; DISK_BUF_SIZE];
 
@@ -587,19 +641,28 @@ async fn bench_disk_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    rec.finish(&format!("{prefix}_write_4k"), "sqpoll_disk_write", Some(DISK_BUF_SIZE))
+    rec.finish(
+        &format!("{prefix}_write_4k"),
+        "sqpoll_disk_write",
+        Some(DISK_BUF_SIZE),
+    )
 }
 
 /// Write 4 KiB + fsync in a loop.
 async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
     let path = bench_dir.join(format!("{prefix}_fsync"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open fsync file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open fsync file");
 
     let data = vec![0xABu8; DISK_BUF_SIZE];
 
@@ -620,7 +683,11 @@ async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    rec.finish(&format!("{prefix}_fsync_4k"), "sqpoll_disk_fsync", Some(DISK_BUF_SIZE))
+    rec.finish(
+        &format!("{prefix}_fsync_4k"),
+        "sqpoll_disk_fsync",
+        Some(DISK_BUF_SIZE),
+    )
 }
 
 // ── Concurrent disk workloads ─────────────────────────────────────────────────
@@ -636,42 +703,57 @@ async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
 async fn bench_concurrent_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     let total = DISK_CONC * DISK_CONC_ITERS_PER_TASK;
     let path = bench_dir.join(format!("{prefix}_conc_read"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open concurrent read file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open concurrent read file");
 
     // Pre-fill with enough data so each task reads a distinct 4 KiB block.
     let file_size = DISK_CONC as usize * DISK_BUF_SIZE;
     let data = vec![0xABu8; file_size];
-    do_buffered_write(fd, &data).await.expect("pre-fill concurrent read file");
+    do_buffered_write(fd, &data)
+        .await
+        .expect("pre-fill concurrent read file");
 
     // Warmup: one batch of concurrent reads.
     {
-        let handles: Vec<_> = (0..DISK_CONC).map(|i| {
-            let offset = (i as usize * DISK_BUF_SIZE) as u64;
-            spawn(async move {
-                let buf = acquire_buf(&current_buf_pool()).expect("buf");
-                let _ = read_buf(fd, offset, buf).await.unwrap();
+        let handles: Vec<_> = (0..DISK_CONC)
+            .map(|i| {
+                let offset = (i as usize * DISK_BUF_SIZE) as u64;
+                spawn(async move {
+                    let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                    let _ = read_buf(fd, offset, buf).await.unwrap();
+                })
             })
-        }).collect();
-        for h in handles { h.await; }
+            .collect();
+        for h in handles {
+            h.await;
+        }
     }
 
     let t0 = Instant::now();
-    let handles: Vec<_> = (0..DISK_CONC).map(|i| {
-        let offset = (i as usize * DISK_BUF_SIZE) as u64;
-        spawn(async move {
-            for _ in 0..DISK_CONC_ITERS_PER_TASK {
-                let buf = acquire_buf(&current_buf_pool()).expect("buf");
-                let _ = read_buf(fd, offset, buf).await.unwrap();
-            }
+    let handles: Vec<_> = (0..DISK_CONC)
+        .map(|i| {
+            let offset = (i as usize * DISK_BUF_SIZE) as u64;
+            spawn(async move {
+                for _ in 0..DISK_CONC_ITERS_PER_TASK {
+                    let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                    let _ = read_buf(fd, offset, buf).await.unwrap();
+                }
+            })
         })
-    }).collect();
-    for h in handles { h.await; }
+        .collect();
+    for h in handles {
+        h.await;
+    }
     let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
@@ -690,35 +772,48 @@ async fn bench_concurrent_read(prefix: &str, bench_dir: &Path) -> BenchResult {
 async fn bench_concurrent_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let total = DISK_CONC * DISK_CONC_ITERS_PER_TASK;
     let path = bench_dir.join(format!("{prefix}_conc_write"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open concurrent write file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open concurrent write file");
 
     // Warmup.
     {
         let data = [0xABu8; DISK_BUF_SIZE];
-        let handles: Vec<_> = (0..DISK_CONC).map(|_| {
-            spawn(async move {
-                do_buffered_write(fd, &data).await.unwrap();
+        let handles: Vec<_> = (0..DISK_CONC)
+            .map(|_| {
+                spawn(async move {
+                    do_buffered_write(fd, &data).await.unwrap();
+                })
             })
-        }).collect();
-        for h in handles { h.await; }
+            .collect();
+        for h in handles {
+            h.await;
+        }
     }
 
     let data = [0xABu8; DISK_BUF_SIZE];
     let t0 = Instant::now();
-    let handles: Vec<_> = (0..DISK_CONC).map(|_| {
-        spawn(async move {
-            for _ in 0..DISK_CONC_ITERS_PER_TASK {
-                do_buffered_write(fd, &data).await.unwrap();
-            }
+    let handles: Vec<_> = (0..DISK_CONC)
+        .map(|_| {
+            spawn(async move {
+                for _ in 0..DISK_CONC_ITERS_PER_TASK {
+                    do_buffered_write(fd, &data).await.unwrap();
+                }
+            })
         })
-    }).collect();
-    for h in handles { h.await; }
+        .collect();
+    for h in handles {
+        h.await;
+    }
     let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
@@ -738,13 +833,18 @@ async fn bench_concurrent_write(prefix: &str, bench_dir: &Path) -> BenchResult {
 /// Serial random 4 KiB reads across a 64 MiB file.
 async fn bench_random_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     let path = bench_dir.join(format!("{prefix}_rand_read"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open random read file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open random read file");
 
     prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
 
@@ -768,19 +868,28 @@ async fn bench_random_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    rec.finish(&format!("{prefix}_rand_read_4k"), "sqpoll_disk_rand", Some(DISK_BUF_SIZE))
+    rec.finish(
+        &format!("{prefix}_rand_read_4k"),
+        "sqpoll_disk_rand",
+        Some(DISK_BUF_SIZE),
+    )
 }
 
 /// Serial random 4 KiB writes across a 64 MiB file.
 async fn bench_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let path = bench_dir.join(format!("{prefix}_rand_write"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open random write file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open random write file");
 
     prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
 
@@ -803,48 +912,65 @@ async fn bench_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let _ = close(fd).await;
     let _ = std::fs::remove_file(&path);
 
-    rec.finish(&format!("{prefix}_rand_write_4k"), "sqpoll_disk_rand", Some(DISK_BUF_SIZE))
+    rec.finish(
+        &format!("{prefix}_rand_write_4k"),
+        "sqpoll_disk_rand",
+        Some(DISK_BUF_SIZE),
+    )
 }
 
 /// 64 concurrent tasks each doing random 4 KiB reads across a 64 MiB file.
 async fn bench_concurrent_random_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     let total = DISK_RANDOM_CONC * DISK_RANDOM_CONC_ITERS_PER_TASK;
     let path = bench_dir.join(format!("{prefix}_conc_rand_read"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open concurrent random read file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open concurrent random read file");
 
     prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
 
     // Warmup: one batch.
     {
-        let handles: Vec<_> = (0..DISK_RANDOM_CONC).map(|i| {
-            spawn(async move {
-                let mut rng = 0xDEAD_0000u64 + i;
-                let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-                let buf = acquire_buf(&current_buf_pool()).expect("buf");
-                let _ = read_buf(fd, off, buf).await.unwrap();
+        let handles: Vec<_> = (0..DISK_RANDOM_CONC)
+            .map(|i| {
+                spawn(async move {
+                    let mut rng = 0xDEAD_0000u64 + i;
+                    let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+                    let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                    let _ = read_buf(fd, off, buf).await.unwrap();
+                })
             })
-        }).collect();
-        for h in handles { h.await; }
+            .collect();
+        for h in handles {
+            h.await;
+        }
     }
 
     let t0 = Instant::now();
-    let handles: Vec<_> = (0..DISK_RANDOM_CONC).map(|i| {
-        spawn(async move {
-            let mut rng = 0xCAFE_0000u64 + i;
-            for _ in 0..DISK_RANDOM_CONC_ITERS_PER_TASK {
-                let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-                let buf = acquire_buf(&current_buf_pool()).expect("buf");
-                let _ = read_buf(fd, off, buf).await.unwrap();
-            }
+    let handles: Vec<_> = (0..DISK_RANDOM_CONC)
+        .map(|i| {
+            spawn(async move {
+                let mut rng = 0xCAFE_0000u64 + i;
+                for _ in 0..DISK_RANDOM_CONC_ITERS_PER_TASK {
+                    let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+                    let buf = acquire_buf(&current_buf_pool()).expect("buf");
+                    let _ = read_buf(fd, off, buf).await.unwrap();
+                }
+            })
         })
-    }).collect();
-    for h in handles { h.await; }
+        .collect();
+    for h in handles {
+        h.await;
+    }
     let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
@@ -863,13 +989,18 @@ async fn bench_concurrent_random_read(prefix: &str, bench_dir: &Path) -> BenchRe
 async fn bench_concurrent_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let total = DISK_RANDOM_CONC * DISK_RANDOM_CONC_ITERS_PER_TASK;
     let path = bench_dir.join(format!("{prefix}_conc_rand_write"));
-    let fd = open(&path, OpenFlags {
-        read: true,
-        write: true,
-        create: true,
-        truncate: true,
-        ..Default::default()
-    }).await.expect("open concurrent random write file");
+    let fd = open(
+        &path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open concurrent random write file");
 
     prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
 
@@ -877,27 +1008,35 @@ async fn bench_concurrent_random_write(prefix: &str, bench_dir: &Path) -> BenchR
 
     // Warmup.
     {
-        let handles: Vec<_> = (0..DISK_RANDOM_CONC).map(|i| {
-            spawn(async move {
-                let mut rng = 0xDEAD_0000u64 + i;
-                let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-                do_buffered_write_at(fd, &data, off).await.unwrap();
+        let handles: Vec<_> = (0..DISK_RANDOM_CONC)
+            .map(|i| {
+                spawn(async move {
+                    let mut rng = 0xDEAD_0000u64 + i;
+                    let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+                    do_buffered_write_at(fd, &data, off).await.unwrap();
+                })
             })
-        }).collect();
-        for h in handles { h.await; }
+            .collect();
+        for h in handles {
+            h.await;
+        }
     }
 
     let t0 = Instant::now();
-    let handles: Vec<_> = (0..DISK_RANDOM_CONC).map(|i| {
-        spawn(async move {
-            let mut rng = 0xCAFE_0000u64 + i;
-            for _ in 0..DISK_RANDOM_CONC_ITERS_PER_TASK {
-                let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-                do_buffered_write_at(fd, &data, off).await.unwrap();
-            }
+    let handles: Vec<_> = (0..DISK_RANDOM_CONC)
+        .map(|i| {
+            spawn(async move {
+                let mut rng = 0xCAFE_0000u64 + i;
+                for _ in 0..DISK_RANDOM_CONC_ITERS_PER_TASK {
+                    let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
+                    do_buffered_write_at(fd, &data, off).await.unwrap();
+                }
+            })
         })
-    }).collect();
-    for h in handles { h.await; }
+        .collect();
+    for h in handles {
+        h.await;
+    }
     let elapsed = t0.elapsed();
 
     let _ = close(fd).await;
@@ -939,12 +1078,16 @@ async fn bench_task_batch(prefix: &str) -> BenchResult {
 
     // Warmup.
     let handles: Vec<_> = (0..TASK_BATCH_SIZE).map(|_| spawn(async {})).collect();
-    for h in handles { h.await; }
+    for h in handles {
+        h.await;
+    }
 
     let t0 = Instant::now();
     for _ in 0..batches {
         let handles: Vec<_> = (0..TASK_BATCH_SIZE).map(|_| spawn(async {})).collect();
-        for h in handles { h.await; }
+        for h in handles {
+            h.await;
+        }
     }
     let total = batches * TASK_BATCH_SIZE;
     bench_result(
@@ -995,23 +1138,31 @@ async fn bench_task_io_batch(prefix: &str) -> BenchResult {
 
     // Warmup: one batch.
     {
-        let handles: Vec<_> = (0..TASK_IO_BATCH_SIZE).map(|_| {
-            spawn(async move {
-                do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
+        let handles: Vec<_> = (0..TASK_IO_BATCH_SIZE)
+            .map(|_| {
+                spawn(async move {
+                    do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
+                })
             })
-        }).collect();
-        for h in handles { h.await; }
+            .collect();
+        for h in handles {
+            h.await;
+        }
         drain_pipe(pipe_r, bytes_per_batch).await;
     }
 
     let t0 = Instant::now();
     for _ in 0..batches {
-        let handles: Vec<_> = (0..TASK_IO_BATCH_SIZE).map(|_| {
-            spawn(async move {
-                do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
+        let handles: Vec<_> = (0..TASK_IO_BATCH_SIZE)
+            .map(|_| {
+                spawn(async move {
+                    do_buffered_pipe_write(pipe_w, &[0xABu8; 64]).await.unwrap();
+                })
             })
-        }).collect();
-        for h in handles { h.await; }
+            .collect();
+        for h in handles {
+            h.await;
+        }
         drain_pipe(pipe_r, bytes_per_batch).await;
     }
     let elapsed = t0.elapsed();
@@ -1160,12 +1311,17 @@ fn sqpoll_cpu() -> Option<u32> {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
-    if cpus >= 2 { Some(1) } else { None }
+    if cpus >= 2 {
+        Some(1)
+    } else {
+        None
+    }
 }
 
 fn main() {
     // Set up a temp directory for disk benchmarks.
-    let bench_dir = std::env::temp_dir().join(format!("monterey_sqpoll_bench_{}", std::process::id()));
+    let bench_dir =
+        std::env::temp_dir().join(format!("monterey_sqpoll_bench_{}", std::process::id()));
     std::fs::create_dir_all(&bench_dir).expect("create bench temp dir");
 
     let mut all_results = Vec::new();

@@ -103,7 +103,10 @@ fn main() {
                 }
 
                 eprint!("{stderr}");
-                eprintln!("{name}/{size}B: failed (exit code {:?})", output.status.code());
+                eprintln!(
+                    "{name}/{size}B: failed (exit code {:?})",
+                    output.status.code()
+                );
                 break;
             }
 
@@ -142,8 +145,14 @@ fn print_xdp_table(results: &[BenchResult]) {
     for r in results {
         let pkts = format_commas(r.iterations);
         let pps = format_pps(r.ops_per_sec);
-        let mbps = r.mb_per_sec.map(|v| format!("{v:.1}")).unwrap_or("-".into());
-        let pkt_size = r.bytes_per_op.map(|b| format!("{b}B")).unwrap_or("-".into());
+        let mbps = r
+            .mb_per_sec
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or("-".into());
+        let pkt_size = r
+            .bytes_per_op
+            .map(|b| format!("{b}B"))
+            .unwrap_or("-".into());
         println!(
             "{:<20}{:>12}{:>10}{:>14.1}{:>14}{:>12}{:>13.0}",
             r.name, pkts, pkt_size, r.ns_per_op, pps, mbps, r.ops_per_sec,
@@ -152,7 +161,6 @@ fn print_xdp_table(results: &[BenchResult]) {
     println!("{}", "=".repeat(width));
     println!();
 }
-
 
 fn interface_exists(name: &str) -> bool {
     std::fs::metadata(format!("/sys/class/net/{name}")).is_ok()
@@ -170,13 +178,22 @@ fn set_static_arp() {
     // resolve 10.99.0.1 without ARP.
     let _ = std::process::Command::new("ip")
         .args([
-            "netns", "exec", "monterey-xdp",
-            "ip", "neigh", "replace", DEST_ADDR,
-            "lladdr", &mac, "nud", "permanent", "dev", "xdp1",
+            "netns",
+            "exec",
+            "monterey-xdp",
+            "ip",
+            "neigh",
+            "replace",
+            DEST_ADDR,
+            "lladdr",
+            &mac,
+            "nud",
+            "permanent",
+            "dev",
+            "xdp1",
         ])
         .output();
 }
-
 
 /// Parse a single-line result from the child process.
 fn parse_bench_output(output: &str) -> Option<BenchResult> {
@@ -191,7 +208,11 @@ fn parse_bench_output(output: &str) -> Option<BenchResult> {
     let bytes_per_op: usize = parts[4].parse().ok()?;
     let elapsed = Duration::from_nanos(total_ns);
     Some(bench_result_with_throughput(
-        parts[0], parts[1], iterations, elapsed, bytes_per_op,
+        parts[0],
+        parts[1],
+        iterations,
+        elapsed,
+        bytes_per_op,
     ))
 }
 

@@ -175,10 +175,7 @@ impl FixedFileTable {
     /// Build the flat array of raw fds for `IORING_REGISTER_FILES`.
     /// Unoccupied slots use -1 (the kernel sentinel for sparse tables).
     pub fn as_raw_fds(&self) -> Vec<RawFd> {
-        self.fds
-            .iter()
-            .map(|slot| slot.unwrap_or(-1))
-            .collect()
+        self.fds.iter().map(|slot| slot.unwrap_or(-1)).collect()
     }
 
     pub fn registered_count(&self) -> usize {

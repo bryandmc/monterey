@@ -6,19 +6,23 @@
 
 #![allow(clippy::missing_safety_doc)]
 
+pub mod chain;
 pub mod cqe;
-pub mod ring;
 pub mod registered;
+pub mod ring;
 pub mod sqe;
 pub mod submit;
-pub mod chain;
 
-pub use ring::{Reactor, RingConfig, SqPollConfig, IoPollConfig, IoStrategy, RingFdTable, instant_to_timespec};
+pub use chain::{submit_linked_chain, ChainError, ChainFuture, LinkedChain};
+pub use cqe::{
+    decode_user_data, encode_user_data, CompletionSlab, OpType, RawCqe, SlotId, TimespecIdx,
+};
 pub use io_uring::types::Timespec;
-pub use cqe::{OpType, CompletionSlab, SlotId, RawCqe, TimespecIdx, encode_user_data, decode_user_data};
-pub use chain::{LinkedChain, ChainFuture, ChainError, submit_linked_chain};
 pub use registered::{FixedFd, FixedFileTable};
-pub use submit::{YieldOnCompletion, MultiCompletion, check_io_result, submit_sqe};
+pub use ring::{
+    instant_to_timespec, IoPollConfig, IoStrategy, Reactor, RingConfig, RingFdTable, SqPollConfig,
+};
+pub use submit::{check_io_result, submit_sqe, MultiCompletion, YieldOnCompletion};
 
 use std::cell::{Cell, UnsafeCell};
 use std::rc::Rc;
@@ -27,8 +31,7 @@ use std::rc::Rc;
 pub type XdpPollFn = Box<dyn FnMut() -> bool>;
 
 use monterey_buffers::{
-    ProvidedBufRing, WaitingBufferPool, SharedWaitingPool, SharedBufferPool,
-    fixed::FixedBufferPool,
+    fixed::FixedBufferPool, ProvidedBufRing, SharedBufferPool, SharedWaitingPool, WaitingBufferPool,
 };
 
 // ── CoreContext ──────────────────────────────────────────────────────────────
@@ -118,7 +121,10 @@ pub fn take_core_context() -> Option<Box<CoreContext>> {
 pub fn with_reactor_mut<R>(f: impl FnOnce(&mut Reactor) -> R) -> R {
     CORE_CTX.with(|c| {
         let ptr = c.get();
-        assert!(!ptr.is_null(), "with_reactor_mut: not on a monterey core thread");
+        assert!(
+            !ptr.is_null(),
+            "with_reactor_mut: not on a monterey core thread"
+        );
         // SAFETY: single-threaded, no aliased &mut — event loop releases before run_ready().
         let reactor = unsafe { &mut *(*ptr).reactor.get() };
         f(reactor)
@@ -133,7 +139,10 @@ pub fn with_reactor_mut<R>(f: impl FnOnce(&mut Reactor) -> R) -> R {
 pub fn with_reactor<R>(f: impl FnOnce(&Reactor) -> R) -> R {
     CORE_CTX.with(|c| {
         let ptr = c.get();
-        assert!(!ptr.is_null(), "with_reactor: not on a monterey core thread");
+        assert!(
+            !ptr.is_null(),
+            "with_reactor: not on a monterey core thread"
+        );
         // SAFETY: single-threaded.
         let reactor = unsafe { &*(*ptr).reactor.get() };
         f(reactor)
@@ -164,7 +173,10 @@ pub fn try_with_reactor_mut<R>(f: impl FnOnce(&mut Reactor) -> R) -> Option<R> {
 pub fn current_provided_ring() -> Rc<ProvidedBufRing> {
     CORE_CTX.with(|c| {
         let ptr = c.get();
-        assert!(!ptr.is_null(), "current_provided_ring: not on a monterey core thread");
+        assert!(
+            !ptr.is_null(),
+            "current_provided_ring: not on a monterey core thread"
+        );
         // SAFETY: single-threaded, ptr is valid.
         unsafe { (*ptr).provided_ring.clone() }
     })
@@ -178,7 +190,10 @@ pub fn current_provided_ring() -> Rc<ProvidedBufRing> {
 pub fn current_waiting_pool() -> SharedWaitingPool {
     CORE_CTX.with(|c| {
         let ptr = c.get();
-        assert!(!ptr.is_null(), "current_waiting_pool: not on a monterey core thread");
+        assert!(
+            !ptr.is_null(),
+            "current_waiting_pool: not on a monterey core thread"
+        );
         // SAFETY: single-threaded, ptr is valid.
         unsafe { (*ptr).waiting_pool.clone() }
     })
@@ -233,7 +248,10 @@ pub unsafe fn reactor_ref_from_ptr(ptr: *mut CoreContext) -> &'static Reactor {
 pub fn register_xdp_poll_fn(f: XdpPollFn) {
     CORE_CTX.with(|c| {
         let ptr = c.get();
-        assert!(!ptr.is_null(), "register_xdp_poll_fn: not on a monterey core thread");
+        assert!(
+            !ptr.is_null(),
+            "register_xdp_poll_fn: not on a monterey core thread"
+        );
         // SAFETY: single-threaded, no concurrent access.
         unsafe { (*(*ptr).xdp_poll_fns.get()).push(f) };
     })
