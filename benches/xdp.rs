@@ -26,7 +26,7 @@ use monterey::{spawn, Runtime, RuntimeConfig, XdpConfig, XdpPollMode, XdpRxStrea
 
 const WARMUP_SECS: u64 = 2;
 const MEASURE_SECS: u64 = 5;
-const PACKET_SIZE: usize = 64;
+const PACKET_SIZES: &[usize] = &[64, 1024];
 const UDP_PORT: u16 = 9999;
 const DEST_ADDR: &str = "10.99.0.1";
 const SEND_BATCH: usize = 64;
@@ -47,7 +47,13 @@ fn main() {
     // Re-exec single-benchmark mode (forked by the parent).
     if let Some(pos) = args.iter().position(|a| a == "--run") {
         let bench_name = args.get(pos + 1).expect("--run requires a benchmark name");
-        run_single_benchmark(bench_name);
+        let size = args
+            .iter()
+            .position(|a| a == "--size")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|s| s.parse::<usize>().ok())
+            .expect("--size requires a packet size");
+        run_single_benchmark(bench_name, size);
         return;
     }
 
@@ -71,42 +77,44 @@ fn main() {
     let exe = std::env::current_exe().expect("current_exe");
 
     for name in &benchmarks {
-        let mut result = None;
+        for &size in PACKET_SIZES {
+            let mut result = None;
 
-        // Retry up to 10 times if the child fails (e.g. EBUSY from XDP cleanup).
-        for attempt in 0..10 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_secs(1));
-            }
-
-            let output = std::process::Command::new(&exe)
-                .args(["--run", name])
-                .output()
-                .expect("fork benchmark");
-
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(r) = parse_bench_output(&stdout) {
-                if !stderr.is_empty() {
-                    eprint!("{stderr}");
+            // Retry up to 10 times if the child fails (e.g. EBUSY from XDP cleanup).
+            for attempt in 0..10 {
+                if attempt > 0 {
+                    std::thread::sleep(Duration::from_secs(1));
                 }
-                result = Some(r);
+
+                let output = std::process::Command::new(&exe)
+                    .args(["--run", name, "--size", &size.to_string()])
+                    .output()
+                    .expect("fork benchmark");
+
+                let stderr = String::from_utf8_lossy(&output.stderr);
+
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(r) = parse_bench_output(&stdout) {
+                    if !stderr.is_empty() {
+                        eprint!("{stderr}");
+                    }
+                    result = Some(r);
+                    break;
+                }
+
+                // Child failed — check if retryable.
+                if stderr.contains("Device or resource busy") && attempt < 9 {
+                    continue; // XDP not yet cleaned up, retry.
+                }
+
+                eprint!("{stderr}");
+                eprintln!("{name}/{size}B: failed (exit code {:?})", output.status.code());
                 break;
             }
 
-            // Child failed — check if retryable.
-            if stderr.contains("Device or resource busy") && attempt < 9 {
-                continue; // XDP not yet cleaned up, retry.
+            if let Some(r) = result {
+                results.push(r);
             }
-
-            eprint!("{stderr}");
-            eprintln!("{name}: failed (exit code {:?})", output.status.code());
-            break;
-        }
-
-        if let Some(r) = result {
-            results.push(r);
         }
     }
 
@@ -129,7 +137,7 @@ fn format_pps(pps: f64) -> String {
 fn print_xdp_table(results: &[BenchResult]) {
     let width = 98;
     println!();
-    println!("monterey XDP receive benchmark ({}B packets)", PACKET_SIZE);
+    println!("monterey XDP receive benchmark");
     println!("{}", "=".repeat(width));
     println!(
         "{:<20}{:>12}{:>10}{:>14}{:>14}{:>12}{:>13}",
@@ -194,7 +202,7 @@ fn parse_bench_output(output: &str) -> Option<BenchResult> {
 
 // ── Single benchmark runner (child process) ─────────────────────────────────
 
-fn run_single_benchmark(name: &str) {
+fn run_single_benchmark(name: &str, size: usize) {
     if !interface_exists("xdp0") {
         eprintln!("xdp: skipping — xdp0 interface not found");
         std::process::exit(1);
@@ -211,7 +219,7 @@ fn run_single_benchmark(name: &str) {
         init_fn: Some(Arc::new(move || {
             let name = bench_name.clone();
             spawn(async move {
-                run_one_benchmark(&name).await;
+                run_one_benchmark(&name, size).await;
             });
         })),
         ..RuntimeConfig::default()
@@ -221,7 +229,7 @@ fn run_single_benchmark(name: &str) {
     join.join().expect("runtime error");
 }
 
-async fn run_one_benchmark(name: &str) {
+async fn run_one_benchmark(name: &str, size: usize) {
     let xdp_config = XdpConfig {
         interface: "xdp0".into(),
         queue_id: 0,
@@ -240,7 +248,7 @@ async fn run_one_benchmark(name: &str) {
     let socket = Rc::new(RefCell::new(socket));
     let mut rx = XdpRxStream::new(socket, XdpPollMode::BusyPoll);
 
-    let mut sender = spawn_sender();
+    let mut sender = spawn_sender(size);
 
     // Synchronous warmup: drain while sender ramps up (no async yield).
     let warmup_end = Instant::now() + Duration::from_millis(500);
@@ -249,8 +257,8 @@ async fn run_one_benchmark(name: &str) {
     }
 
     let result = match name {
-        "try_recv" => bench_try_recv(&mut rx),
-        "drain_batch" => bench_drain_batch(&mut rx),
+        "try_recv" => bench_try_recv(&mut rx, size),
+        "drain_batch" => bench_drain_batch(&mut rx, size),
         other => {
             eprintln!("unknown benchmark: {other}");
             std::process::exit(1);
@@ -278,16 +286,24 @@ async fn run_one_benchmark(name: &str) {
 fn run_sender() {
     pin_sender_away_from_receiver();
 
+    let args: Vec<String> = std::env::args().collect();
+    let size = args
+        .iter()
+        .position(|a| a == "--size")
+        .and_then(|p| args.get(p + 1))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(64);
+
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind sender");
     sock.connect(format!("{DEST_ADDR}:{UDP_PORT}"))
         .expect("connect sender");
     let fd = sock.as_raw_fd();
     // Batch-send via sendmmsg — one syscall per SEND_BATCH packets.
-    let mut payload = [0xABu8; PACKET_SIZE];
+    let mut payload = vec![0xABu8; size];
     let mut iovecs: [libc::iovec; SEND_BATCH] = unsafe { std::mem::zeroed() };
     for iov in iovecs.iter_mut() {
         iov.iov_base = payload.as_mut_ptr() as *mut libc::c_void;
-        iov.iov_len = PACKET_SIZE;
+        iov.iov_len = size;
     }
 
     let mut msgs: [libc::mmsghdr; SEND_BATCH] = unsafe { std::mem::zeroed() };
@@ -321,10 +337,10 @@ fn pin_sender_away_from_receiver() {
     }
 }
 
-fn spawn_sender() -> std::process::Child {
+fn spawn_sender(size: usize) -> std::process::Child {
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = std::process::Command::new(&exe);
-    cmd.arg("--sender");
+    cmd.args(["--sender", "--size", &size.to_string()]);
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::inherit());
     // Enter the network namespace directly via setns() in pre_exec,
@@ -354,7 +370,7 @@ fn spawn_sender() -> std::process::Child {
 // loop has nothing to contribute. Yielding would cause the event loop's idle
 // path to block on submit_and_wait, killing throughput.
 
-fn bench_try_recv(rx: &mut XdpRxStream) -> BenchResult {
+fn bench_try_recv(rx: &mut XdpRxStream, size: usize) -> BenchResult {
     // Warmup.
     let warmup_end = Instant::now() + Duration::from_secs(WARMUP_SECS);
     while Instant::now() < warmup_end {
@@ -372,10 +388,11 @@ fn bench_try_recv(rx: &mut XdpRxStream) -> BenchResult {
     }
     let elapsed = start.elapsed();
 
-    bench_result_with_throughput("try_recv", "xdp_rx", count, elapsed, PACKET_SIZE)
+    let name = format!("try_recv/{size}B");
+    bench_result_with_throughput(&name, "xdp_rx", count, elapsed, size)
 }
 
-fn bench_drain_batch(rx: &mut XdpRxStream) -> BenchResult {
+fn bench_drain_batch(rx: &mut XdpRxStream, size: usize) -> BenchResult {
     // Warmup.
     let warmup_end = Instant::now() + Duration::from_secs(WARMUP_SECS);
     while Instant::now() < warmup_end {
@@ -392,5 +409,6 @@ fn bench_drain_batch(rx: &mut XdpRxStream) -> BenchResult {
     }
     let elapsed = start.elapsed();
 
-    bench_result_with_throughput("drain_batch", "xdp_rx", count, elapsed, PACKET_SIZE)
+    let name = format!("drain_batch/{size}B");
+    bench_result_with_throughput(&name, "xdp_rx", count, elapsed, size)
 }
