@@ -1547,3 +1547,26 @@ fn yield_now_preserves_priority() {
         });
     });
 }
+
+#[test]
+fn spawn_blocking_basic() {
+    run_async_test(|| async {
+        // Simple value return.
+        let val = monterey::spawn_blocking(|| 42u64).await;
+        assert_eq!(val, 42);
+
+        // CPU-bound work.
+        let sum = monterey::spawn_blocking(|| {
+            (0..100_000u64).sum::<u64>()
+        })
+        .await;
+        assert_eq!(sum, (0..100_000u64).sum::<u64>());
+
+        // Multiple concurrent spawn_blocking calls.
+        let h1 = monterey::spawn_blocking(|| 10u64);
+        let h2 = monterey::spawn_blocking(|| 20u64);
+        let h3 = monterey::spawn_blocking(|| 30u64);
+        let (r1, r2, r3) = futures::future::join3(h1, h2, h3).await;
+        assert_eq!(r1 + r2 + r3, 60);
+    });
+}

@@ -28,6 +28,8 @@
 //! }
 //! ```
 
+mod blocking;
+
 use std::io;
 use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
@@ -35,6 +37,9 @@ use std::thread;
 use monterey_reactor::with_reactor_mut;
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
+
+// Blocking / spawn_blocking.
+pub use blocking::{spawn_blocking, BlockingJoinHandle};
 
 // Buffer management.
 pub use monterey_buffers::{
@@ -362,6 +367,9 @@ impl Runtime {
         let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(core_count));
         let barrier = Arc::new(StdBarrier::new(core_count));
 
+        // Initialize per-core external wake arrays (idempotent — safe across multiple starts).
+        monterey_executor::init_external_wake_arrays();
+
         let mut threads = Vec::with_capacity(core_count);
 
         for core_id in 0..core_count {
@@ -370,11 +378,18 @@ impl Runtime {
             let ring = config.ring.clone();
             let buffers = config.buffers.clone();
 
-            // Convert the shared Arc<dyn Fn()> into a per-core Box<dyn FnOnce()>.
-            let init_fn = config.init_fn.as_ref().map(|f| {
-                let f = Arc::clone(f);
-                Box::new(move || f()) as Box<dyn FnOnce() + Send>
-            });
+            // Wrap the user's init_fn to also spawn the eventfd reader task.
+            let user_init = config.init_fn.as_ref().map(|f| Arc::clone(f));
+            let init_fn = {
+                Box::new(move || {
+                    // Spawn the eventfd reader task for external wake support.
+                    blocking::spawn_eventfd_reader(core_id);
+                    // Run the user's init function, if any.
+                    if let Some(f) = user_init {
+                        f();
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            };
 
             let core_cfg = CoreConfig {
                 core_id,
@@ -382,7 +397,7 @@ impl Runtime {
                 ring,
                 buffers,
                 scheduler: Box::new(|| Box::new(PriorityScheduler::default())),
-                init_fn,
+                init_fn: Some(init_fn),
             };
 
             let thread = thread::Builder::new()

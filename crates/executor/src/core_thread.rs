@@ -9,8 +9,22 @@ use monterey_reactor::{
     install_core_context, take_core_context, CoreContext, RingConfig, RingFdTable, RING_FD_TABLE,
 };
 
+use monterey_reactor::FixedFd;
+
 use crate::executor::Executor;
+use crate::waker::WAKE_EVENTFDS;
 use crate::{Scheduler, CORE_ID, CURRENT_EXECUTOR};
+
+thread_local! {
+    /// The FixedFd for this core's eventfd (for the eventfd reader task).
+    /// Set during core init, read by the runtime's blocking module.
+    pub static EVENTFD_FIXED: std::cell::Cell<Option<FixedFd>> = const { std::cell::Cell::new(None) };
+
+    /// The raw fd for this core's eventfd (for external threads to write to).
+    /// Thread-local ensures each runtime's core thread has its own fd,
+    /// even when multiple runtimes share the same process.
+    pub static EVENTFD_RAW: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+}
 
 /// Per-core configuration derived from `RuntimeConfig`.
 pub struct CoreConfig {
@@ -82,15 +96,34 @@ pub fn core_main(config: CoreConfig, ring_fd_table: Arc<RingFdTable>, init_barri
     // 5. Reset NUMA policy — all buffer memory is now on the local node.
     drop(_numa);
 
-    // 6. Publish our ring fd and wait for all cores to be ready.
+    // 6. Create eventfd for external wake support (spawn_blocking, etc.).
+    //    The raw fd is kept open — external threads write to it via libc::write().
+    //    The FixedFd is used by the eventfd reader task for async reads.
+    let eventfd_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    assert!(eventfd_raw >= 0, "eventfd creation failed");
+    let eventfd_fixed = reactor
+        .register_files(&[eventfd_raw])
+        .expect("eventfd register_files failed")
+        .into_iter()
+        .next()
+        .unwrap();
+    // Store raw fd in the global array so external threads can signal this core.
+    if let Some(fds) = WAKE_EVENTFDS.get() {
+        fds[config.core_id].store(eventfd_raw, std::sync::atomic::Ordering::Release);
+    }
+    // Store FixedFd and raw fd in thread-locals for the eventfd reader task.
+    EVENTFD_FIXED.with(|f| f.set(Some(eventfd_fixed)));
+    EVENTFD_RAW.with(|f| f.set(eventfd_raw));
+
+    // 7. Publish our ring fd and wait for all cores to be ready.
     ring_fd_table.publish(config.core_id, reactor.ring_fd());
     init_barrier.wait();
     // After the barrier, all ring fds are available for MSG_RING.
 
-    // 7. Wrap fixed pool in WaitingBufferPool (adds async wait-on-exhaustion).
+    // 8. Wrap fixed pool in WaitingBufferPool (adds async wait-on-exhaustion).
     let waiting_pool = WaitingBufferPool::new(fixed_pool);
 
-    // 8. Install consolidated CoreContext (replaces 3 separate TLS vars).
+    // 9. Install consolidated CoreContext (replaces 3 separate TLS vars).
     let ctx = Box::new(CoreContext::new(reactor, provided_ring, waiting_pool));
     let ctx_ptr = install_core_context(ctx);
 
@@ -256,7 +289,16 @@ pub fn core_main(config: CoreConfig, ring_fd_table: Arc<RingFdTable>, init_barri
     drop(provided_ring); // ProvidedBufRing::drop → munmap
     drop(waiting_pool); // WaitingBufferPool Rc
 
-    // 7. Clear remaining thread-locals (no ordering constraints).
+    // 7. Close the eventfd raw fd and reset the global slot.
+    let core_id = CORE_ID.with(|id| id.get());
+    if let Some(fds) = WAKE_EVENTFDS.get() {
+        let raw = fds[core_id].swap(-1, std::sync::atomic::Ordering::Release);
+        if raw >= 0 {
+            unsafe { libc::close(raw) };
+        }
+    }
+
+    // 8. Clear remaining thread-locals (no ordering constraints).
     RING_FD_TABLE.with(|t| *t.borrow_mut() = None);
 }
 

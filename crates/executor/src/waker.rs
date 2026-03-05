@@ -11,12 +11,80 @@
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
 use std::task::{RawWaker, RawWakerVTable, Waker};
 
 use crate::task::TaskId;
 use crate::CORE_ID;
 
 use monterey_reactor::{try_with_reactor_mut, RING_FD_TABLE};
+
+// ── External wake support ────────────────────────────────────────────────────
+//
+// Allows non-monterey OS threads (e.g. spawn_blocking threads) to wake
+// monterey tasks. Each core has an eventfd + a shared wake queue. External
+// threads push to the queue and write to the eventfd; the core's eventfd
+// reader task drains the queue into the thread-local PENDING_WAKES.
+
+/// Maximum number of cores supported for external wake arrays.
+const MAX_CORES: usize = 256;
+
+/// Per-core eventfd raw fds. Written by external threads via `libc::write()`.
+/// Pre-allocated for MAX_CORES; each core fills its slot during init.
+pub static WAKE_EVENTFDS: OnceLock<Vec<std::sync::atomic::AtomicI32>> = OnceLock::new();
+
+/// Per-core queue of task IDs pushed by external threads.
+pub static EXTERNAL_WAKES: OnceLock<Vec<Mutex<Vec<TaskId>>>> = OnceLock::new();
+
+/// Initialize the external wake arrays (idempotent — safe to call multiple times).
+pub fn init_external_wake_arrays() {
+    WAKE_EVENTFDS
+        .get_or_init(|| {
+            (0..MAX_CORES)
+                .map(|_| std::sync::atomic::AtomicI32::new(-1))
+                .collect()
+        });
+    EXTERNAL_WAKES
+        .get_or_init(|| {
+            (0..MAX_CORES)
+                .map(|_| Mutex::new(Vec::new()))
+                .collect()
+        });
+}
+
+/// Sentinel value for CORE_ID on non-monterey threads.
+const EXTERNAL_SENTINEL: usize = usize::MAX;
+
+/// Wake a task from a non-monterey thread.
+///
+/// Pushes the task ID to the per-core external wake queue and signals
+/// the core's eventfd so the blocked `submit_and_wait` unblocks.
+fn external_wake(home_core: usize, task_id: TaskId) {
+    if let Some(queues) = EXTERNAL_WAKES.get() {
+        queues[home_core].lock().unwrap().push(task_id);
+    }
+    if let Some(fds) = WAKE_EVENTFDS.get() {
+        let fd = fds[home_core].load(std::sync::atomic::Ordering::Acquire);
+        if fd >= 0 {
+            let val: u64 = 1;
+            unsafe {
+                libc::write(fd, &val as *const u64 as *const libc::c_void, 8);
+            }
+        }
+    }
+}
+
+/// Drain the external wake queue for the given core into thread-local PENDING_WAKES.
+///
+/// Called from the eventfd reader task on each core.
+pub fn drain_external_wakes(core_id: usize) {
+    if let Some(queues) = EXTERNAL_WAKES.get() {
+        let wakes: Vec<TaskId> = queues[core_id].lock().unwrap().drain(..).collect();
+        for task_id in wakes {
+            push_wake(task_id);
+        }
+    }
+}
 
 // ── Thread-local wake queue ───────────────────────────────────────────────────
 
@@ -85,7 +153,10 @@ fn do_wake(ptr: *const ()) {
     let (home_core, task_id) = decode_waker_data(ptr);
     let current_core = CORE_ID.with(|id| id.get());
 
-    if current_core == home_core {
+    if current_core == EXTERNAL_SENTINEL {
+        // External thread (spawn_blocking, etc.): shared queue + eventfd signal.
+        external_wake(home_core, task_id);
+    } else if current_core == home_core {
         // Fast path: same core, direct thread-local push.
         push_wake(task_id);
     } else {
@@ -140,6 +211,8 @@ mod tests {
 
     #[test]
     fn create_waker_wake() {
+        // Set CORE_ID so do_wake takes the fast path (not external_wake).
+        CORE_ID.with(|id| id.set(0));
         // Clear any previous state.
         PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
 
@@ -153,6 +226,7 @@ mod tests {
 
         // Clean up.
         PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
+        CORE_ID.with(|id| id.set(usize::MAX));
     }
 
     #[test]
@@ -176,6 +250,7 @@ mod tests {
 
     #[test]
     fn waker_clone() {
+        CORE_ID.with(|id| id.set(0));
         PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
 
         let w1 = create_waker(TaskId(7));
@@ -189,6 +264,7 @@ mod tests {
         });
 
         PENDING_WAKES.with(|q| unsafe { (*q.get()).clear() });
+        CORE_ID.with(|id| id.set(usize::MAX));
     }
 
     #[test]

@@ -14,7 +14,7 @@ pub mod task;
 pub mod typed_msg;
 pub mod waker;
 
-pub use core_thread::{core_main, CoreConfig};
+pub use core_thread::{core_main, CoreConfig, EVENTFD_FIXED, EVENTFD_RAW};
 pub use executor::Executor;
 pub use scheduler::{
     FifoScheduler, PriorityScheduler, Scheduler, PRIORITY_HIGH, PRIORITY_IDLE, PRIORITY_LEVELS,
@@ -23,7 +23,10 @@ pub use scheduler::{
 pub use spawn::{spawn, spawn_background, spawn_with_priority, yield_now, JoinHandle};
 pub use spawn_on::{spawn_on, spawn_on_with_priority, RemoteJoinHandle};
 pub use task::{Task, TaskId, TaskState};
-pub use waker::{create_waker, CURRENT_TASK_ID};
+pub use waker::{
+    create_waker, drain_external_wakes, init_external_wake_arrays, CURRENT_TASK_ID,
+    EXTERNAL_WAKES, WAKE_EVENTFDS,
+};
 
 thread_local! {
     // Thread-local reference to the current core's executor.
@@ -50,5 +53,5 @@ thread_local! {
 
 thread_local! {
     // Current core ID — set once during core init, read by `current_core_id()`.
-    pub static CORE_ID: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub static CORE_ID: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
