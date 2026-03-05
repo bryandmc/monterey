@@ -38,18 +38,12 @@ pub static EXTERNAL_WAKES: OnceLock<Vec<Mutex<Vec<TaskId>>>> = OnceLock::new();
 
 /// Initialize the external wake arrays (idempotent — safe to call multiple times).
 pub fn init_external_wake_arrays() {
-    WAKE_EVENTFDS
-        .get_or_init(|| {
-            (0..MAX_CORES)
-                .map(|_| std::sync::atomic::AtomicI32::new(-1))
-                .collect()
-        });
-    EXTERNAL_WAKES
-        .get_or_init(|| {
-            (0..MAX_CORES)
-                .map(|_| Mutex::new(Vec::new()))
-                .collect()
-        });
+    WAKE_EVENTFDS.get_or_init(|| {
+        (0..MAX_CORES)
+            .map(|_| std::sync::atomic::AtomicI32::new(-1))
+            .collect()
+    });
+    EXTERNAL_WAKES.get_or_init(|| (0..MAX_CORES).map(|_| Mutex::new(Vec::new())).collect());
 }
 
 /// Sentinel value for CORE_ID on non-monterey threads.

@@ -24,8 +24,8 @@ pub use spawn::{spawn, spawn_background, spawn_with_priority, yield_now, JoinHan
 pub use spawn_on::{spawn_on, spawn_on_with_priority, RemoteJoinHandle};
 pub use task::{Task, TaskId, TaskState};
 pub use waker::{
-    create_waker, drain_external_wakes, init_external_wake_arrays, CURRENT_TASK_ID,
-    EXTERNAL_WAKES, WAKE_EVENTFDS,
+    create_waker, drain_external_wakes, init_external_wake_arrays, CURRENT_TASK_ID, EXTERNAL_WAKES,
+    WAKE_EVENTFDS,
 };
 
 thread_local! {

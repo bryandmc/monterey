@@ -1,0 +1,12 @@
+[package]
+name = "monterey-xdp-net"
+description = "Userspace UDP/IPv4 network stack over AF_XDP for the monterey runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+monterey-xdp.workspace = true
+monterey-channel.workspace = true
+monterey-executor.workspace = true
+monterey-timer.workspace = true

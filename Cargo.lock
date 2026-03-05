@@ -199,6 +199,7 @@ dependencies = [
  "monterey-sync",
  "monterey-timer",
  "monterey-xdp",
+ "monterey-xdp-net",
  "nix",
  "slab",
  "tokio",
@@ -298,6 +299,16 @@ dependencies = [
  "monterey-buffers",
  "monterey-executor",
  "monterey-reactor",
+]
+
+[[package]]
+name = "monterey-xdp-net"
+version = "0.1.0"
+dependencies = [
+ "monterey-channel",
+ "monterey-executor",
+ "monterey-timer",
+ "monterey-xdp",
 ]
 
 [[package]]

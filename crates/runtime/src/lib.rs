@@ -117,6 +117,11 @@ pub use monterey_xdp::{
     XdpProgram, XdpRxStream, XdpSocket, XdpTx, XdpTxFrame,
 };
 
+// XDP userspace network stack (UDP/IPv4 over AF_XDP).
+pub use monterey_xdp_net::{
+    MacAddr, ReceivedDatagram, UdpPeer, XdpBuf, XdpNetConfig, XdpNetStack, XdpUdpSocket,
+};
+
 // ── Message types (cross-core) ────────────────────────────────────────────────
 
 /// Message type discriminants encoded in the MSG_RING CQE `res` field.

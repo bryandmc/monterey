@@ -1556,10 +1556,7 @@ fn spawn_blocking_basic() {
         assert_eq!(val, 42);
 
         // CPU-bound work.
-        let sum = monterey::spawn_blocking(|| {
-            (0..100_000u64).sum::<u64>()
-        })
-        .await;
+        let sum = monterey::spawn_blocking(|| (0..100_000u64).sum::<u64>()).await;
         assert_eq!(sum, (0..100_000u64).sum::<u64>());
 
         // Multiple concurrent spawn_blocking calls.

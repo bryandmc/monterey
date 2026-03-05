@@ -21,6 +21,7 @@ monterey-sync.workspace = true
 monterey-fs.workspace = true
 monterey-timer.workspace = true
 monterey-xdp.workspace = true
+monterey-xdp-net.workspace = true
 
 [dev-dependencies]
 flume = { version = "0.11", features = ["async"] }
@@ -57,6 +58,10 @@ path = "../../examples/spawn_blocking.rs"
 [[example]]
 name = "xdp_recv"
 path = "../../examples/xdp_recv.rs"
+
+[[example]]
+name = "xdp_udp_echo"
+path = "../../examples/xdp_udp_echo.rs"
 
 [[bench]]
 name = "nvme_iops"

@@ -11,6 +11,7 @@ members = [
     "crates/fs",
     "crates/timer",
     "crates/xdp",
+    "crates/xdp-net",
 ]
 resolver = "2"
 
@@ -49,6 +50,7 @@ monterey-sync     = { path = "crates/sync" }
 monterey-fs       = { path = "crates/fs" }
 monterey-timer    = { path = "crates/timer" }
 monterey-xdp      = { path = "crates/xdp" }
+monterey-xdp-net  = { path = "crates/xdp-net" }
 monterey-runtime  = { path = "crates/runtime" }
 
 [profile.release]

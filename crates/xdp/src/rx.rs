@@ -44,7 +44,7 @@ impl XdpRxStream {
     }
 
     /// Shared waker reference — used by the busy-poll callback to wake this stream.
-    pub(crate) fn waker_ref(&self) -> Rc<RefCell<Option<Waker>>> {
+    pub fn waker_ref(&self) -> Rc<RefCell<Option<Waker>>> {
         self.waker.clone()
     }
 
