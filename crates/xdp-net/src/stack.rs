@@ -129,9 +129,15 @@ pub struct XdpNetStack {
 
 impl XdpNetStack {
     /// Create and start the XDP network stack.
+    ///
+    /// If `config.mac` is `MacAddr::ZERO`, the MAC is auto-detected from the interface.
     pub async fn new(config: XdpNetConfig) -> io::Result<Self> {
         let our_ip = config.ip;
-        let our_mac = config.mac;
+        let our_mac = if config.mac == MacAddr::ZERO {
+            crate::config::read_interface_mac(&config.xdp.interface)?
+        } else {
+            config.mac
+        };
         let gateway_mac = config.gateway_mac;
         let max_payload_size = config.max_payload_size;
 

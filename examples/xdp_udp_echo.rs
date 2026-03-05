@@ -16,9 +16,7 @@
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-use monterey::{
-    spawn, MacAddr, Runtime, RuntimeConfig, XdpConfig, XdpNetConfig, XdpNetStack, XdpPollMode,
-};
+use monterey::{spawn, Runtime, RuntimeConfig, XdpConfig, XdpNetConfig, XdpNetStack, XdpPollMode};
 
 fn main() -> std::io::Result<()> {
     let interface = std::env::args()
@@ -54,7 +52,7 @@ async fn echo_server(interface: String, port: u16) {
             ..XdpConfig::default()
         },
         ip: Ipv4Addr::new(10, 99, 0, 1),
-        mac: MacAddr([0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01]),
+        // mac defaults to MacAddr::ZERO → auto-detected from interface
         ..XdpNetConfig::default()
     })
     .await

@@ -31,7 +31,7 @@ pub mod stack;
 pub mod udp;
 
 // Public API re-exports.
-pub use config::XdpNetConfig;
+pub use config::{read_interface_mac, XdpNetConfig};
 pub use header::{MacAddr, UdpPeer};
 pub use stack::XdpNetStack;
 pub use udp::{ReceivedDatagram, XdpBuf, XdpUdpSocket};
