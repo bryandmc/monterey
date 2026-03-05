@@ -29,6 +29,7 @@
 pub mod bpf;
 pub mod config;
 pub mod frame;
+pub mod interrupt;
 pub mod poll;
 pub mod program;
 pub mod ring;

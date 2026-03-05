@@ -153,9 +153,17 @@ impl XdpNetStack {
         let rx = XdpRxStream::new(socket.clone(), xdp_config.poll_mode);
         let tx = XdpTx::new(socket.clone());
 
-        // Register busy-poll if configured.
-        if xdp_config.poll_mode == XdpPollMode::BusyPoll {
-            monterey_xdp::poll::register_busy_poll(socket.clone(), rx.waker_ref());
+        // Register poll mode.
+        match xdp_config.poll_mode {
+            XdpPollMode::BusyPoll => {
+                monterey_xdp::poll::register_busy_poll(socket.clone(), rx.waker_ref());
+            }
+            XdpPollMode::Interrupt => {
+                monterey_xdp::interrupt::register_interrupt_poll(
+                    socket.borrow().fd(),
+                    rx.waker_ref(),
+                );
+            }
         }
 
         let inner = Rc::new(RefCell::new(StackInner {

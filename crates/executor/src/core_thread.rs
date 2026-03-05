@@ -246,10 +246,11 @@ pub fn core_main(config: CoreConfig, ring_fd_table: Arc<RingFdTable>, init_barri
                 // IOPOLL ring has in-flight ops — spin-poll the device CQ.
                 let _ = reactor.submit_and_wait_iopoll(1);
             } else if has_xdp {
-                // XDP busy-poll: non-blocking submit, then loop back.
-                if reactor.has_pending() {
-                    let _ = reactor.submit();
-                }
+                // XDP busy-poll: non-blocking flush of deferred task_work
+                // (GETEVENTS) so timer CQEs are delivered. The syscall also
+                // triggers kernel softirq processing (NAPI), ensuring veth
+                // and NIC packets reach the XDP Rx ring.
+                let _ = reactor.submit_and_flush();
             } else {
                 let _ = reactor.submit_and_wait(1);
             }

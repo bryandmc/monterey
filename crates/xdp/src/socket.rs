@@ -278,8 +278,7 @@ impl XdpSocket {
             .pop()
             .unwrap();
 
-        // 14. Close the raw process fd — kernel holds a ref via the fixed file
-        //     table and the mmap'd ring regions.
+        // Close the raw fd — all further I/O uses the FixedFd.
         unsafe {
             libc::close(raw_fd);
         }

@@ -138,6 +138,11 @@ name = "xdp"
 path = "../../benches/xdp.rs"
 harness = false
 
+[[bench]]
+name = "xdp_udp"
+path = "../../benches/xdp_udp.rs"
+harness = false
+
 [[bin]]
 name = "nvme_bench"
 path = "../../tools/nvme_bench.rs"
