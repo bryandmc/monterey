@@ -414,31 +414,33 @@ impl Reactor {
     ///
     /// Converts the 64-byte `Entry` to a 128-byte `Entry128` (the ring's native
     /// SQE size). The extra 64 bytes are zeroed automatically.
+    ///
+    /// If the SQ ring is full, flushes pending SQEs first and retries.
+    /// This handles SQPOLL backpressure where the kernel thread hasn't yet
+    /// consumed previous submissions.
     pub fn push_sqe(&mut self, sqe: squeue::Entry) {
         let sqe128 = squeue::Entry128::from(sqe);
-        // SAFETY: the SQE is fully initialized; we own the ring exclusively.
-        unsafe {
-            self.ring
-                .submission()
-                .push(&sqe128)
-                .expect("SQ full — ring_size too small");
-        }
-        self.pending_sqes += 1;
-
-        if self.pending_sqes >= self.submit_threshold {
-            self.submit().expect("mid-turn submit failed");
-        }
+        self.push_sqe128(sqe128);
     }
 
     /// Push a 128-byte SQE (for URING_CMD / NVMe passthrough).
+    ///
+    /// If the SQ ring is full, flushes pending SQEs first and retries.
     pub fn push_sqe128(&mut self, sqe: squeue::Entry128) {
-        // SAFETY: the 128-byte SQE is fully initialized; we own the ring exclusively.
-        unsafe {
-            self.ring
-                .submission()
-                .push(&sqe)
-                .expect("SQ full — ring_size too small");
+        // SAFETY: the SQE is fully initialized; we own the ring exclusively.
+        let pushed = unsafe { self.ring.submission().push(&sqe).is_ok() };
+
+        if !pushed {
+            // SQ ring full — flush to the kernel and retry.
+            self.flush_sq();
+            unsafe {
+                self.ring
+                    .submission()
+                    .push(&sqe)
+                    .expect("SQ still full after flush — ring_size too small");
+            }
         }
+
         self.pending_sqes += 1;
 
         if self.pending_sqes >= self.submit_threshold {
@@ -447,12 +449,21 @@ impl Reactor {
     }
 
     /// Push an SQE into the IOPOLL ring (for O_DIRECT file I/O).
+    ///
+    /// If the IOPOLL SQ ring is full, flushes it first.
     pub fn push_sqe_iopoll(&mut self, sqe: squeue::Entry) {
         let sqe128 = squeue::Entry128::from(sqe);
         if let Some(ref mut iopoll) = self.iopoll_ring {
-            // SAFETY: the SQE is fully initialized; we own the IOPOLL ring exclusively.
-            unsafe {
-                iopoll.submission().push(&sqe128).expect("IOPOLL SQ full");
+            let pushed = unsafe { iopoll.submission().push(&sqe128).is_ok() };
+            if !pushed {
+                let _ = iopoll.submit();
+                self.pending_iopoll_sqes = 0;
+                unsafe {
+                    iopoll
+                        .submission()
+                        .push(&sqe128)
+                        .expect("IOPOLL SQ still full after flush");
+                }
             }
             self.pending_iopoll_sqes += 1;
             self.iopoll_inflight += 1;
@@ -464,16 +475,49 @@ impl Reactor {
 
     /// Push a 128-byte SQE into the IOPOLL ring (for NVMe passthrough I/O).
     /// Falls back to the main ring if IOPOLL is not configured.
+    ///
+    /// If the IOPOLL SQ ring is full, flushes it first.
     pub fn push_sqe128_iopoll(&mut self, sqe: squeue::Entry128) {
         if let Some(ref mut iopoll) = self.iopoll_ring {
-            // SAFETY: the 128-byte SQE is fully initialized; we own the IOPOLL ring exclusively.
-            unsafe {
-                iopoll.submission().push(&sqe).expect("IOPOLL SQ full");
+            let pushed = unsafe { iopoll.submission().push(&sqe).is_ok() };
+            if !pushed {
+                let _ = iopoll.submit();
+                self.pending_iopoll_sqes = 0;
+                unsafe {
+                    iopoll
+                        .submission()
+                        .push(&sqe)
+                        .expect("IOPOLL SQ still full after flush");
+                }
             }
             self.pending_iopoll_sqes += 1;
             self.iopoll_inflight += 1;
         } else {
             self.push_sqe128(sqe);
+        }
+    }
+
+    /// Flush the SQ ring to make room for more SQEs.
+    ///
+    /// With SQPOLL, this wakes the kernel thread to consume pending SQEs.
+    /// With DEFER_TASKRUN, this submits pending SQEs synchronously.
+    /// Called automatically by `push_sqe` when the ring is full.
+    fn flush_sq(&mut self) {
+        // Use submit_and_wait(0) which properly handles SQPOLL wakeup
+        // via the io-uring crate's SQ_NEED_WAKEUP check.
+        let _ = self.ring.submit();
+        self.pending_sqes = 0;
+
+        if self.sqpoll {
+            // SQPOLL: the kthread needs time to process the SQEs.
+            // Spin briefly, re-reading the SQ head each iteration,
+            // until at least some capacity is freed.
+            for _ in 0..1000 {
+                if !self.ring.submission().is_full() {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
         }
     }
 

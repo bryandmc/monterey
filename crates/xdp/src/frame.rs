@@ -173,11 +173,6 @@ impl XdpTxFrame {
     pub(crate) fn mark_submitted(&mut self) {
         self.submitted = true;
     }
-
-    /// The frame index (for internal use).
-    pub(crate) fn frame_idx(&self) -> u32 {
-        self.frame_idx
-    }
 }
 
 impl Drop for XdpTxFrame {

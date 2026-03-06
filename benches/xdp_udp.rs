@@ -17,8 +17,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use monterey::{
-    recv_from, send_to, spawn, udp_bind, Runtime, RuntimeConfig, XdpConfig, XdpNetConfig,
-    XdpNetStack, XdpPollMode,
+    recv_from, send_to, spawn, udp_bind, RingConfig, Runtime, RuntimeConfig, SqPollConfig,
+    XdpConfig, XdpNetConfig, XdpNetStack, XdpPollMode,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -86,6 +86,7 @@ fn main() {
             benchmarks.push(("kernel-throughput", size));
             benchmarks.push(("xdp-throughput", size));
             benchmarks.push(("xdp-int-throughput", size));
+            benchmarks.push(("xdp-sqpoll-throughput", size));
         }
     }
     if latency {
@@ -93,6 +94,7 @@ fn main() {
             benchmarks.push(("kernel-latency", size));
             benchmarks.push(("xdp-latency", size));
             benchmarks.push(("xdp-int-latency", size));
+            benchmarks.push(("xdp-sqpoll-latency", size));
         }
     }
 
@@ -133,10 +135,7 @@ fn main() {
             }
 
             eprint!("{stderr}");
-            eprintln!(
-                "FAILED (exit code {:?})",
-                output.status.code()
-            );
+            eprintln!("FAILED (exit code {:?})", output.status.code());
             break;
         }
 
@@ -194,14 +193,8 @@ fn print_udp_table(results: &[BenchResult]) {
             .map(|b| format!("{b}B"))
             .unwrap_or("-".into());
         if has_latency {
-            let p50 = r
-                .p50_ns
-                .map(|v| format_latency(v))
-                .unwrap_or("-".into());
-            let p99 = r
-                .p99_ns
-                .map(|v| format_latency(v))
-                .unwrap_or("-".into());
+            let p50 = r.p50_ns.map(|v| format_latency(v)).unwrap_or("-".into());
+            let p99 = r.p99_ns.map(|v| format_latency(v)).unwrap_or("-".into());
             println!(
                 "{:<24}{:>12}{:>10}{:>14.1}{:>14}{:>12}{:>12}{:>12}",
                 r.name, pkts, pkt_size, r.ns_per_op, pps, mbps, p50, p99,
@@ -232,14 +225,22 @@ fn run_child_with_timeout(
         .args(["--run", name, "--size", &size.to_string()])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .process_group(0) // New process group so we can kill all descendants.
         .spawn()
         .expect("fork benchmark");
+
+    let pgid = child.id() as i32;
 
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                // Child finished — collect output.
+                // Child finished — kill any remaining descendants (sender
+                // blast/echo that inherited this process group).
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+                // Collect output.
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 if let Some(mut out) = child.stdout.take() {
@@ -257,9 +258,12 @@ fn run_child_with_timeout(
             Ok(None) => {
                 // Still running.
                 if Instant::now() > deadline {
-                    let _ = child.kill();
+                    // Kill the entire process group (child + sender blast/echo).
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
                     let _ = child.wait();
-                    // Print child stderr for debugging.
+                    // Collect child stderr for debugging.
                     let mut stderr = Vec::new();
                     if let Some(mut err) = child.stderr.take() {
                         std::io::Read::read_to_end(&mut err, &mut stderr).ok();
@@ -284,8 +288,19 @@ fn set_static_arp() {
     };
     let _ = std::process::Command::new("ip")
         .args([
-            "netns", "exec", "monterey-xdp", "ip", "neigh", "replace", DEST_ADDR, "lladdr", &mac,
-            "nud", "permanent", "dev", "xdp1",
+            "netns",
+            "exec",
+            "monterey-xdp",
+            "ip",
+            "neigh",
+            "replace",
+            DEST_ADDR,
+            "lladdr",
+            &mac,
+            "nud",
+            "permanent",
+            "dev",
+            "xdp1",
         ])
         .output();
 }
@@ -325,7 +340,9 @@ fn run_single_benchmark(name: &str, size: usize) {
     set_static_arp();
 
     let bench_name = name.to_string();
-    let config = RuntimeConfig {
+    let use_sqpoll = name.contains("sqpoll");
+
+    let mut config = RuntimeConfig {
         core_count: 1,
         init_fn: Some(Arc::new(move || {
             let name = bench_name.clone();
@@ -336,19 +353,43 @@ fn run_single_benchmark(name: &str, size: usize) {
         ..RuntimeConfig::default()
     };
 
+    if use_sqpoll {
+        config.ring = RingConfig {
+            sqpoll: Some(SqPollConfig {
+                idle_ms: 1000,
+                cpu_affinity: sqpoll_cpu(),
+            }),
+            iopoll: None,
+            ..RingConfig::default()
+        };
+    }
+
     let (_handle, join) = Runtime::start(config).expect("runtime start");
     join.join().expect("runtime error");
 }
 
+/// Pick a CPU for the SQPOLL kernel thread that won't collide with core 0.
+fn sqpoll_cpu() -> Option<u32> {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus >= 2 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
 async fn run_one_benchmark(name: &str, size: usize) {
-    eprintln!("[child] starting {name}/{size}B");
     let result = match name {
         "xdp-throughput" => bench_xdp_throughput(size, XdpPollMode::BusyPoll, "xdp").await,
-        "xdp-int-throughput" => {
-            bench_xdp_throughput(size, XdpPollMode::Interrupt, "xdp-int").await
+        "xdp-int-throughput" => bench_xdp_throughput(size, XdpPollMode::Interrupt, "xdp-int").await,
+        "xdp-sqpoll-throughput" => {
+            bench_xdp_throughput(size, XdpPollMode::BusyPoll, "xdp-sqpoll").await
         }
         "xdp-latency" => bench_xdp_latency(size, XdpPollMode::BusyPoll, "xdp").await,
         "xdp-int-latency" => bench_xdp_latency(size, XdpPollMode::Interrupt, "xdp-int").await,
+        "xdp-sqpoll-latency" => bench_xdp_latency(size, XdpPollMode::BusyPoll, "xdp-sqpoll").await,
         "kernel-throughput" => bench_kernel_throughput(size).await,
         "kernel-latency" => bench_kernel_latency(size).await,
         other => {
@@ -496,7 +537,7 @@ fn spawn_sender_blast(size: usize) -> std::process::Child {
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(["--sender-blast", "--size", &size.to_string()]);
     cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::inherit());
+    cmd.stderr(std::process::Stdio::null());
     enter_namespace(&mut cmd);
     cmd.spawn().expect("spawn sender blast")
 }
@@ -512,7 +553,7 @@ fn spawn_sender_echo(size: usize) -> std::process::Child {
         &LATENCY_ITERS.to_string(),
     ]);
     cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::inherit());
+    cmd.stderr(std::process::Stdio::null());
     enter_namespace(&mut cmd);
     cmd.spawn().expect("spawn sender echo")
 }
@@ -538,7 +579,6 @@ fn enter_namespace(cmd: &mut std::process::Command) {
 // ── Throughput benchmarks ────────────────────────────────────────────────────
 
 async fn bench_xdp_throughput(size: usize, poll_mode: XdpPollMode, label: &str) -> BenchResult {
-    eprintln!("[child] {label}-throughput: creating stack");
     let stack = XdpNetStack::new(XdpNetConfig {
         xdp: XdpConfig {
             interface: "xdp0".into(),
@@ -553,30 +593,32 @@ async fn bench_xdp_throughput(size: usize, poll_mode: XdpPollMode, label: &str) 
     .expect("failed to create XDP network stack");
 
     let mut udp = stack.bind_udp(UDP_PORT).expect("bind UDP");
-    eprintln!("[child] {label}-throughput: spawning sender");
     let mut sender = spawn_sender_blast(size);
 
-    // Warmup.
-    eprintln!("[child] {label}-throughput: warmup");
-    let warmup_end = Instant::now() + Duration::from_secs(WARMUP_SECS);
-    while Instant::now() < warmup_end {
-        match monterey::timeout(Duration::from_secs(10), udp.recv_from()).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                eprintln!("{label}-throughput: recv error during warmup: {e}");
-                break;
-            }
-            Err(_) => {
-                eprintln!("{label}-throughput: no packets received within 10s");
-                let _ = sender.kill();
-                let _ = sender.wait();
-                std::process::exit(1);
-            }
+    // Wait for first packet (with timeout to detect missing sender).
+    match monterey::timeout(Duration::from_secs(10), udp.recv_from()).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            eprintln!("{label}-throughput: recv error: {e}");
+            let _ = sender.kill();
+            let _ = sender.wait();
+            std::process::exit(1);
+        }
+        Err(_) => {
+            eprintln!("{label}-throughput: no packets received within 10s");
+            let _ = sender.kill();
+            let _ = sender.wait();
+            std::process::exit(1);
         }
     }
 
+    // Warmup (no per-packet timeout — avoids SQ ring pressure under SQPOLL).
+    let warmup_end = Instant::now() + Duration::from_secs(WARMUP_SECS);
+    while Instant::now() < warmup_end {
+        let _ = udp.recv_from().await;
+    }
+
     // Measure.
-    eprintln!("[child] {label}-throughput: measuring");
     let mut count: u64 = 0;
     let start = Instant::now();
     let measure_end = start + Duration::from_secs(MEASURE_SECS);
@@ -595,17 +637,14 @@ async fn bench_xdp_throughput(size: usize, poll_mode: XdpPollMode, label: &str) 
 }
 
 async fn bench_kernel_throughput(size: usize) -> BenchResult {
-    eprintln!("[child] kernel-throughput: binding");
     let addr: SocketAddr = format!("10.99.0.1:{UDP_PORT}").parse().unwrap();
     let fd = udp_bind(addr).await.expect("udp_bind");
 
-    eprintln!("[child] kernel-throughput: spawning sender");
     let mut sender = spawn_sender_blast(size);
 
     let mut buf = vec![0u8; size + 128];
 
     // Wait for the first packet (with timeout to avoid hanging forever).
-    eprintln!("[child] kernel-throughput: waiting for first packet");
     if monterey::timeout(Duration::from_secs(10), recv_from(fd, &mut buf))
         .await
         .is_err()
@@ -616,22 +655,20 @@ async fn bench_kernel_throughput(size: usize) -> BenchResult {
         std::process::exit(1);
     }
 
-    // Warmup: use timeout-bounded recv so we don't hang if packets stop.
-    eprintln!("[child] kernel-throughput: warmup");
+    // Warmup.
     let warmup_end = Instant::now() + Duration::from_secs(WARMUP_SECS);
     while Instant::now() < warmup_end {
         let _ = monterey::timeout(Duration::from_secs(1), recv_from(fd, &mut buf)).await;
     }
 
     // Measure.
-    eprintln!("[child] kernel-throughput: measuring");
     let mut count: u64 = 0;
     let start = Instant::now();
     let measure_end = start + Duration::from_secs(MEASURE_SECS);
     while Instant::now() < measure_end {
         match monterey::timeout(Duration::from_millis(100), recv_from(fd, &mut buf)).await {
             Ok(Ok(_)) => count += 1,
-            _ => {} // Timeout — check time and retry.
+            _ => {}
         }
     }
     let elapsed = start.elapsed();
@@ -646,7 +683,6 @@ async fn bench_kernel_throughput(size: usize) -> BenchResult {
 // ── Latency benchmarks ──────────────────────────────────────────────────────
 
 async fn bench_xdp_latency(size: usize, poll_mode: XdpPollMode, label: &str) -> BenchResult {
-    eprintln!("[child] {label}-latency: creating stack");
     let stack = XdpNetStack::new(XdpNetConfig {
         xdp: XdpConfig {
             interface: "xdp0".into(),
@@ -664,92 +700,46 @@ async fn bench_xdp_latency(size: usize, poll_mode: XdpPollMode, label: &str) -> 
 
     // Spawn the echo sender. It sends packets and measures RTT itself.
     // We just need to echo back what we receive.
-    eprintln!("[child] {label}-latency: spawning sender");
     let mut sender = spawn_sender_echo(size);
 
     // Echo loop: receive datagrams and send them back.
     // The sender measures RTT; we just echo until the sender finishes.
-    eprintln!("[child] {label}-latency: echoing (waiting for first packet)");
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut echo_count: u64 = 0;
-    let mut send_errors: u64 = 0;
-    let mut last_log = Instant::now();
     while Instant::now() < deadline {
         match monterey::timeout(Duration::from_secs(5), udp.recv_from()).await {
             Ok(Ok(msg)) => {
-                if echo_count == 0 {
-                    eprintln!(
-                        "[child] {label}-latency: first packet from {}:{} mac={} payload={}B",
-                        msg.peer.ip, msg.peer.port, msg.peer.mac, msg.payload.len()
-                    );
-                }
-                match udp.send_to_with_mac(&msg.payload, &msg.peer) {
-                    Ok(_) => {}
-                    Err(e) => {
-                        send_errors += 1;
-                        if send_errors <= 3 {
-                            eprintln!(
-                                "[child] {label}-latency: send error #{send_errors}: {e}"
-                            );
-                        }
-                    }
-                }
-                echo_count += 1;
-                if last_log.elapsed() >= Duration::from_secs(2) {
-                    eprintln!(
-                        "[child] {label}-latency: echoed {echo_count} packets ({send_errors} send errors)"
-                    );
-                    last_log = Instant::now();
-                }
+                let _ = udp.send_to_with_mac(&msg.payload, &msg.peer);
             }
-            Ok(Err(e)) => {
-                eprintln!("[child] {label}-latency: recv error: {e}");
-                break;
-            }
-            Err(_) => {
-                eprintln!("[child] {label}-latency: recv timeout after {echo_count} packets");
-                break;
-            }
+            _ => break,
         }
     }
-    eprintln!(
-        "[child] {label}-latency: done — echoed {echo_count} packets, {send_errors} send errors"
-    );
 
     // Kill sender (no-op if already exited) and collect output.
     let _ = sender.kill();
     let output = sender.wait_with_output().expect("wait sender");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    eprintln!("[child] {label}-latency: sender stdout={stdout:?}");
 
     parse_sender_latency(&stdout, size, label)
 }
 
 async fn bench_kernel_latency(size: usize) -> BenchResult {
-    eprintln!("[child] kernel-latency: binding");
     let addr: SocketAddr = format!("10.99.0.1:{UDP_PORT}").parse().unwrap();
     let fd = udp_bind(addr).await.expect("udp_bind");
 
-    // Spawn the echo sender.
-    eprintln!("[child] kernel-latency: spawning sender");
     let mut sender = spawn_sender_echo(size);
 
     let mut buf = vec![0u8; size + 128];
 
     // Echo loop with timeout. Sender finishes → no more packets → timeout → break.
-    eprintln!("[child] kernel-latency: echoing");
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut echo_count: u64 = 0;
     while Instant::now() < deadline {
         match monterey::timeout(Duration::from_secs(5), recv_from(fd, &mut buf)).await {
             Ok(Ok((n, peer))) => {
                 let _ = send_to(fd, &buf[..n], peer).await;
-                echo_count += 1;
             }
             _ => break,
         }
     }
-    eprintln!("[child] kernel-latency: echoed {echo_count} packets, collecting sender output");
 
     // Kill sender (no-op if already exited) and collect output.
     let _ = sender.kill();

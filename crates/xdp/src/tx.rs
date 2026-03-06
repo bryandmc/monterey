@@ -16,12 +16,18 @@ use crate::socket::XdpSocket;
 /// transmitted frames from the completion ring.
 pub struct XdpTx {
     socket: Rc<RefCell<XdpSocket>>,
+    /// Scratch buffer for completion draining — grows to max burst size
+    /// and stays, avoiding per-call allocation.
+    scratch: Vec<u64>,
 }
 
 impl XdpTx {
     /// Create a new transmit handle.
     pub fn new(socket: Rc<RefCell<XdpSocket>>) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            scratch: Vec::new(),
+        }
     }
 
     /// Allocate a frame for transmit from the UMEM free stack.
@@ -60,28 +66,24 @@ impl XdpTx {
     /// Drain the completion ring, recycling transmitted frames back to UMEM.
     ///
     /// Returns the number of frames recycled.
-    pub fn poll_completions(&self) -> u32 {
+    pub fn poll_completions(&mut self) -> u32 {
+        self.scratch.clear();
         let mut sock = self.socket.borrow_mut();
         let frame_size = sock.umem().frame_size() as u64;
 
-        let mut recycled = 0u32;
-        let addrs: Vec<u64> = {
-            let mut addrs = Vec::new();
-            sock.completion_ring().drain(|addr| {
-                addrs.push(addr);
-            });
-            addrs
-        };
+        sock.completion_ring().drain(|addr| {
+            self.scratch.push(addr);
+        });
 
-        for addr in &addrs {
+        let recycled = self.scratch.len() as u32;
+        for &addr in &self.scratch {
             let frame_idx = (addr / frame_size) as u32;
             sock.umem_mut().release_frame(frame_idx);
-            recycled += 1;
         }
 
         // Refill the fill ring with the recycled frame addresses.
-        if !addrs.is_empty() {
-            sock.fill_ring().submit_batch(&addrs);
+        if !self.scratch.is_empty() {
+            sock.fill_ring().submit_batch(&self.scratch);
         }
 
         recycled

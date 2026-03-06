@@ -262,7 +262,7 @@ async fn run_one_benchmark(name: &str, size: usize) {
     };
 
     let socket = Rc::new(RefCell::new(socket));
-    let mut rx = XdpRxStream::new(socket, XdpPollMode::BusyPoll);
+    let mut rx = XdpRxStream::new(socket);
 
     let mut sender = spawn_sender(size);
 

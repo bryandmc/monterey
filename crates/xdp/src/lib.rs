@@ -22,7 +22,7 @@
 //! let socket = Rc::new(RefCell::new(XdpSocket::open(&config).await.unwrap()));
 //!
 //! // Create Rx stream and Tx handle
-//! let mut rx = XdpRxStream::new(socket.clone(), config.poll_mode);
+//! let mut rx = XdpRxStream::new(socket.clone());
 //! let tx = XdpTx::new(socket.clone());
 //! ```
 

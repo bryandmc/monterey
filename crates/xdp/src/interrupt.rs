@@ -23,13 +23,11 @@ pub fn register_interrupt_poll(fd: FixedFd, rx_waker: Rc<RefCell<Option<Waker>>>
     let multi = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(OpType::Io);
 
-        let sqe = io_uring::opcode::PollAdd::new(
-            io_uring::types::Fixed(fd.index()),
-            libc::POLLIN as u32,
-        )
-        .multi(true)
-        .build()
-        .user_data(ud);
+        let sqe =
+            io_uring::opcode::PollAdd::new(io_uring::types::Fixed(fd.index()), libc::POLLIN as u32)
+                .multi(true)
+                .build()
+                .user_data(ud);
 
         reactor.push_sqe(sqe);
 

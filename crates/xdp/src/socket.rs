@@ -1,15 +1,19 @@
 //! AF_XDP socket setup and lifecycle.
 //!
-//! `XdpSocket::open()` performs async setup via io_uring: socket creation,
+//! `XdpSocket::open()` performs setup via libc syscalls: socket creation,
 //! UMEM registration (setsockopt), ring mmap, BPF program loading, and bind.
 //! After bind, the raw fd is registered into the io_uring fixed file table
 //! and the process fd is closed. All subsequent I/O uses the `FixedFd`.
+//!
+//! All setup operations use direct syscalls (not io_uring ops) because
+//! AF_XDP sockets require a raw fd for getsockopt/mmap/bpf, and the
+//! operations are non-blocking. This also ensures SQPOLL compatibility.
 
 use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
 
-use monterey_reactor::{submit_sqe, try_with_reactor_mut, with_reactor_mut, FixedFd};
+use monterey_reactor::{try_with_reactor_mut, with_reactor_mut, FixedFd};
 
 use crate::config::{XdpBindFlags, XdpConfig};
 use crate::program::XdpProgram;
@@ -82,8 +86,8 @@ unsafe impl Send for XdpSocket {}
 impl XdpSocket {
     /// Open an AF_XDP socket with the given configuration.
     ///
-    /// All I/O operations (socket creation, setsockopt, bind) go through
-    /// io_uring. Call from a monterey task for NUMA-local UMEM allocation.
+    /// Setup uses direct libc syscalls (socket, setsockopt, mmap, bind, bpf).
+    /// Call from a monterey task for NUMA-local UMEM allocation.
     pub async fn open(config: &XdpConfig) -> io::Result<Self> {
         assert!(
             !config.interface.is_empty(),
@@ -98,12 +102,11 @@ impl XdpSocket {
             return Err(io::Error::last_os_error());
         }
 
-        // 2. Create AF_XDP socket via IORING_OP_SOCKET (raw fd — needed for
-        //    getsockopt/mmap/bpf steps that have no io_uring opcodes).
-        let raw_fd = create_xdp_socket().await?;
+        // 2. Create AF_XDP socket (raw fd — needed for setsockopt/mmap/bpf).
+        let raw_fd = create_xdp_socket()?;
 
         // All subsequent errors must close raw_fd.
-        match Self::setup(raw_fd, config, ifindex).await {
+        match Self::setup(raw_fd, config, ifindex) {
             Ok(sock) => Ok(sock),
             Err(e) => {
                 unsafe {
@@ -128,9 +131,9 @@ impl XdpSocket {
             return Err(io::Error::last_os_error());
         }
 
-        let raw_fd = create_xdp_socket().await?;
+        let raw_fd = create_xdp_socket()?;
 
-        match Self::setup_with_program(raw_fd, config, ifindex, program).await {
+        match Self::setup_with_program(raw_fd, config, ifindex, program) {
             Ok(sock) => Ok(sock),
             Err(e) => {
                 unsafe {
@@ -141,7 +144,7 @@ impl XdpSocket {
         }
     }
 
-    async fn setup(raw_fd: RawFd, config: &XdpConfig, ifindex: u32) -> io::Result<Self> {
+    fn setup(raw_fd: RawFd, config: &XdpConfig, ifindex: u32) -> io::Result<Self> {
         // 3. Allocate UMEM
         let mut umem = Umem::new(&config.umem)?;
 
@@ -260,7 +263,7 @@ impl XdpSocket {
         }
         fill.submit_batch(&addrs);
 
-        // 12. Bind the socket via IORING_OP_BIND (uses raw fd).
+        // 12. Bind the socket (uses raw fd).
         let sxdp = SockaddrXdp {
             sxdp_family: AF_XDP as u16,
             sxdp_flags: match config.bind_flags {
@@ -271,7 +274,7 @@ impl XdpSocket {
             sxdp_queue_id: config.queue_id,
             sxdp_shared_umem_fd: 0,
         };
-        bind_xdp(raw_fd, &sxdp).await?;
+        bind_xdp(raw_fd, &sxdp)?;
 
         // 13. Register raw fd into io_uring fixed file table → FixedFd.
         let fd = with_reactor_mut(|reactor| reactor.register_files(&[raw_fd]))?
@@ -299,7 +302,7 @@ impl XdpSocket {
         })
     }
 
-    async fn setup_with_program(
+    fn setup_with_program(
         raw_fd: RawFd,
         config: &XdpConfig,
         ifindex: u32,
@@ -413,7 +416,7 @@ impl XdpSocket {
             sxdp_queue_id: config.queue_id,
             sxdp_shared_umem_fd: 0,
         };
-        bind_xdp(raw_fd, &sxdp).await?;
+        bind_xdp(raw_fd, &sxdp)?;
 
         let fd = with_reactor_mut(|reactor| reactor.register_files(&[raw_fd]))?
             .pop()
@@ -527,16 +530,23 @@ impl Drop for XdpSocket {
     }
 }
 
-// ── io_uring helpers ────────────────────────────────────────────────────────
+// ── Socket creation / bind (libc — SQPOLL-compatible) ───────────────────────
 
-/// Create an AF_XDP socket via `IORING_OP_SOCKET`.
+/// Create an AF_XDP socket via `libc::socket()`.
 ///
 /// Returns a raw fd (not direct-installed) because subsequent setup steps
 /// (getsockopt, mmap, bpf) require a process fd.
-async fn create_xdp_socket() -> io::Result<RawFd> {
-    let sqe = io_uring::opcode::Socket::new(AF_XDP, libc::SOCK_RAW, 0).build();
-    let (raw_fd, _) = submit_sqe(sqe).await?;
-    Ok(raw_fd)
+///
+/// Uses a direct syscall rather than `IORING_OP_SOCKET` because:
+/// 1. AF_XDP socket creation is non-blocking — no latency benefit from the ring.
+/// 2. The rest of the XDP setup path (setsockopt, mmap, bpf) already uses libc.
+/// 3. SQPOLL mode may not properly handle raw-fd-returning IORING_OP_SOCKET.
+fn create_xdp_socket() -> io::Result<RawFd> {
+    let fd = unsafe { libc::socket(AF_XDP, libc::SOCK_RAW, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
 }
 
 /// Set an AF_XDP socket option via `libc::setsockopt`.
@@ -564,15 +574,23 @@ fn setsockopt_xdp_u32(raw_fd: RawFd, optname: libc::c_int, val: u32) -> io::Resu
     setsockopt_xdp(raw_fd, optname, &val)
 }
 
-/// Bind an AF_XDP socket via `IORING_OP_BIND` on a raw fd.
-async fn bind_xdp(raw_fd: RawFd, sxdp: &SockaddrXdp) -> io::Result<()> {
-    let sqe = io_uring::opcode::Bind::new(
-        io_uring::types::Fd(raw_fd),
-        sxdp as *const SockaddrXdp as *const libc::sockaddr,
-        std::mem::size_of::<SockaddrXdp>() as u32,
-    )
-    .build();
-    submit_sqe(sqe).await?;
+/// Bind an AF_XDP socket via `libc::bind()`.
+///
+/// Uses a direct syscall rather than `IORING_OP_BIND` because:
+/// 1. AF_XDP bind is non-blocking — no latency benefit from the ring.
+/// 2. Consistent with the rest of the XDP setup path (libc throughout).
+/// 3. SQPOLL mode may not properly handle IORING_OP_BIND with raw fds.
+fn bind_xdp(raw_fd: RawFd, sxdp: &SockaddrXdp) -> io::Result<()> {
+    let ret = unsafe {
+        libc::bind(
+            raw_fd,
+            sxdp as *const SockaddrXdp as *const libc::sockaddr,
+            std::mem::size_of::<SockaddrXdp>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 

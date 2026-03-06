@@ -150,7 +150,7 @@ impl XdpNetStack {
         let socket = XdpSocket::open(&xdp_config).await?;
         let socket = Rc::new(RefCell::new(socket));
 
-        let rx = XdpRxStream::new(socket.clone(), xdp_config.poll_mode);
+        let rx = XdpRxStream::new(socket.clone());
         let tx = XdpTx::new(socket.clone());
 
         // Register poll mode.

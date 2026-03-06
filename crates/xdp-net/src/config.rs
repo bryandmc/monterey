@@ -36,12 +36,8 @@ impl Default for XdpNetConfig {
 /// Read the MAC address of a network interface from sysfs.
 pub fn read_interface_mac(interface: &str) -> io::Result<MacAddr> {
     let path = format!("/sys/class/net/{interface}/address");
-    let contents = std::fs::read_to_string(&path).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("failed to read MAC from {path}: {e}"),
-        )
-    })?;
+    let contents = std::fs::read_to_string(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to read MAC from {path}: {e}")))?;
     parse_mac(contents.trim()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,

@@ -9,7 +9,6 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use crate::config::XdpPollMode;
 use crate::frame::XdpFrame;
 use crate::socket::XdpSocket;
 
@@ -23,7 +22,6 @@ use crate::socket::XdpSocket;
 pub struct XdpRxStream {
     socket: Rc<RefCell<XdpSocket>>,
     waker: Rc<RefCell<Option<Waker>>>,
-    poll_mode: XdpPollMode,
     /// Stashed received frames from the last Rx ring drain.
     pending: Vec<XdpFrame>,
     /// Scratch buffer for `drain_batch()` — stores fill ring addresses.
@@ -33,11 +31,10 @@ pub struct XdpRxStream {
 
 impl XdpRxStream {
     /// Create a new receive stream.
-    pub fn new(socket: Rc<RefCell<XdpSocket>>, poll_mode: XdpPollMode) -> Self {
+    pub fn new(socket: Rc<RefCell<XdpSocket>>) -> Self {
         Self {
             waker: Rc::new(RefCell::new(None)),
             socket,
-            poll_mode,
             pending: Vec::new(),
             batch_scratch: Vec::new(),
         }

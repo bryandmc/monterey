@@ -15,6 +15,10 @@ use crate::socket::XdpSocket;
 /// packets are found), drains the completion ring (recycling frames),
 /// and refills the fill ring.
 pub fn register_busy_poll(socket: Rc<RefCell<XdpSocket>>, rx_waker: Rc<RefCell<Option<Waker>>>) {
+    // Scratch buffer hoisted out of the hot loop — grows to max burst size
+    // and stays, avoiding per-turn allocation.
+    let mut addrs = Vec::new();
+
     let poll_fn: Box<dyn FnMut() -> bool> = Box::new(move || {
         let mut did_work = false;
 
@@ -30,9 +34,9 @@ pub fn register_busy_poll(socket: Rc<RefCell<XdpSocket>>, rx_waker: Rc<RefCell<O
 
         // Drain completion ring → recycle frames → refill fill ring.
         {
+            addrs.clear();
             let mut sock = socket.borrow_mut();
             let frame_size = sock.umem().frame_size() as u64;
-            let mut addrs = Vec::new();
             sock.completion_ring().drain(|addr| {
                 addrs.push(addr);
             });
