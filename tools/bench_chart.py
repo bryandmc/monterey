@@ -59,6 +59,9 @@ COLORS = {
     "sync_uncontended":   "#E8963E",
     "sync_contended":     "#E05555",
     "sync_signal":        "#9B59B6",
+    "xdp_rx":             "#4A90D9",
+    "throughput":         "#4A90D9",
+    "latency":            "#4A90D9",
 }
 
 DEFAULT_COLOR = "#888888"
@@ -108,6 +111,18 @@ def _bar_color(category: str, name: str) -> str:
         if "futex" in name or "condvar" in name:
             return "#4A90D9"  # blue for futex-backed
         return "#E05555"      # red for userspace
+    if category == "xdp_rx":
+        if "drain_batch" in name:
+            return "#4A90D9"  # blue for batch
+        return "#E05555"      # red for try_recv
+    if category in ("throughput", "latency"):
+        if name.startswith("xdp-sqpoll"):
+            return "#9B59B6"  # purple for SQPOLL
+        if name.startswith("xdp-int"):
+            return "#50C878"  # green for interrupt
+        if name.startswith("xdp"):
+            return "#4A90D9"  # blue for busypoll
+        return "#E05555"      # red for kernel
     return COLORS.get(category, DEFAULT_COLOR)
 
 
@@ -162,6 +177,9 @@ def make_bar_chart(category: str, benchmarks: list[dict], width: int = 800) -> s
         "sync_uncontended": "sync_uncontended: userspace (red) vs futex (blue) — uncontended lock/unlock",
         "sync_contended": "sync_contended: userspace (red) vs futex (blue) — contended lock",
         "sync_signal": "sync_signal: userspace Notify (red) vs futex Condvar (blue) — ping-pong",
+        "xdp_rx": "xdp_rx: try_recv (red) vs drain_batch (blue) — raw AF_XDP receive",
+        "throughput": "throughput: kernel (red) / busypoll (blue) / interrupt (green) / SQPOLL (purple) — UDP pps",
+        "latency": "latency: kernel (red) / busypoll (blue) / interrupt (green) / SQPOLL (purple) — UDP echo RTT",
     }
     title = TITLES.get(category, category)
     lines.append(
