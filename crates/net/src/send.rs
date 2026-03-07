@@ -142,6 +142,32 @@ pub struct ZcSendResult {
     pub was_zero_copy: bool,
 }
 
+/// Send data from multiple provided buffers in a single SQE (`SendBundle`).
+///
+/// Takes a buffer group ID and a total byte count. The kernel sends data from
+/// consecutive provided buffers starting from the first available in the group.
+///
+/// The buffers are consumed by the kernel and recycled automatically.
+pub async fn send_bundle(fd: FixedFd, buf_group: u16, len: u32) -> io::Result<usize> {
+    let slot_id = with_reactor_mut(|reactor| {
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        let sqe = io_uring::opcode::SendBundle::new(
+            io_uring::types::Fixed(fd.index()),
+            buf_group,
+        )
+        .len(len)
+        .build()
+        .user_data(ud);
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
+    Ok(check_io_result(result)? as usize)
+}
+
 /// Zero-copy send with usage reporting (`IORING_SEND_ZC_REPORT_USAGE`).
 ///
 /// Sets the report-usage flag so the kernel indicates in the notification CQE

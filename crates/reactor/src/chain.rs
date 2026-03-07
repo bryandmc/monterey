@@ -1,9 +1,13 @@
-//! Linked SQE chains (`IOSQE_IO_LINK`).
+//! Linked SQE chains (`IOSQE_IO_LINK`) with `CQE_SKIP_SUCCESS`.
 //!
 //! `LinkedChain` is a value-typed builder that accumulates SQEs locally
 //! without holding any borrow on the `Reactor`. This makes it safe to
 //! build chains across `.await` boundaries. The chain is submitted atomically
 //! in a single `submit()` call.
+//!
+//! Intermediate SQEs use `IOSQE_CQE_SKIP_SUCCESS | IOSQE_IO_LINK` with
+//! `user_data(0)` so only the final SQE generates a CQE on success. This
+//! reduces CQ ring pressure and slab slot usage from N to 1 per chain.
 
 use std::future::Future;
 use std::io;
@@ -35,28 +39,32 @@ impl LinkedChain {
     }
 
     /// Submit the chain to the reactor atomically.
-    /// Sets `IOSQE_IO_LINK` on all but the last SQE, assigns `user_data` tokens,
-    /// allocates slab slots, and pushes all SQEs.
     ///
-    /// Returns a `ChainFuture` that completes when all CQEs have arrived.
+    /// Intermediate SQEs get `IOSQE_IO_LINK | IOSQE_CQE_SKIP_SUCCESS` with
+    /// `user_data(0)` — no slab slot allocated. Only the **last** SQE gets a
+    /// real slab slot and user_data.
+    ///
+    /// On success: only 1 CQE generated (last op).
+    /// On failure: the failing intermediate generates an error CQE (discarded
+    /// via `user_data(0)`), and the last SQE gets `-ECANCELED`.
     pub fn submit(mut self, reactor: &mut Reactor) -> ChainFuture {
         let len = self.sqes.len();
         assert!(len > 0, "cannot submit an empty chain");
 
-        let mut slots = Vec::with_capacity(len);
-        let mut user_datas = Vec::with_capacity(len);
+        // Only allocate a slab slot for the last SQE.
+        let (ud, slot_id) = reactor.alloc_completion(crate::cqe::OpType::Io);
 
         for (i, sqe) in self.sqes.iter_mut().enumerate() {
-            let (ud, slot_id) = reactor.alloc_completion(crate::cqe::OpType::Io);
-            *sqe = sqe.clone().user_data(ud);
-
             if i < len - 1 {
-                // Chain this SQE to the next.
-                *sqe = sqe.clone().flags(squeue::Flags::IO_LINK);
+                // Intermediate: link to next, skip CQE on success, no slot.
+                *sqe = sqe
+                    .clone()
+                    .flags(squeue::Flags::IO_LINK | squeue::Flags::SKIP_SUCCESS)
+                    .user_data(0);
+            } else {
+                // Last: real user_data, no link flag.
+                *sqe = sqe.clone().user_data(ud);
             }
-
-            slots.push(slot_id);
-            user_datas.push(ud);
         }
 
         for sqe in &self.sqes {
@@ -64,8 +72,8 @@ impl LinkedChain {
         }
 
         ChainFuture {
-            slots,
-            user_datas,
+            slot_id,
+            user_data: ud,
             completed: false,
         }
     }
@@ -77,53 +85,41 @@ impl Default for LinkedChain {
     }
 }
 
-/// Future that waits for all CQEs in a linked chain.
+/// Future that waits for the final CQE in a linked chain.
 ///
-/// If dropped before completion, cancels all outstanding operations.
+/// Only tracks a single slab slot (the last SQE). Intermediate SQEs
+/// use `CQE_SKIP_SUCCESS` so they don't generate CQEs on success.
+///
+/// If dropped before completion, cancels the outstanding operation.
 pub struct ChainFuture {
-    slots: Vec<SlotId>,
-    user_datas: Vec<u64>,
+    slot_id: SlotId,
+    user_data: u64,
     completed: bool,
 }
 
 impl Future for ChainFuture {
-    type Output = Result<Vec<(i32, u32)>, ChainError>;
+    type Output = Result<(i32, u32), ChainError>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         with_reactor(|reactor| {
             let slab = reactor.slab();
 
-            let mut results = Vec::with_capacity(this.slots.len());
+            match slab.poll(this.slot_id, cx) {
+                Poll::Ready((result, flags)) => {
+                    slab.release(this.slot_id);
+                    this.completed = true;
 
-            for slot_id in &this.slots {
-                match slab.poll(*slot_id, cx) {
-                    Poll::Ready((result, flags)) => {
-                        results.push((result, flags));
-                    }
-                    Poll::Pending => {
-                        return Poll::Pending;
+                    if result < 0 {
+                        Poll::Ready(Err(ChainError {
+                            error: io::Error::from_raw_os_error(-result),
+                        }))
+                    } else {
+                        Poll::Ready(Ok((result, flags)))
                     }
                 }
+                Poll::Pending => Poll::Pending,
             }
-
-            // All completed — release all slab slots.
-            for slot_id in &this.slots {
-                slab.release(*slot_id);
-            }
-            this.completed = true;
-
-            // Check for errors.
-            for (i, (result, _)) in results.iter().enumerate() {
-                if *result < 0 {
-                    return Poll::Ready(Err(ChainError {
-                        index: i,
-                        error: io::Error::from_raw_os_error(-result),
-                    }));
-                }
-            }
-
-            Poll::Ready(Ok(results))
         })
     }
 }
@@ -133,26 +129,25 @@ impl Drop for ChainFuture {
         if self.completed {
             return;
         }
-        // Cancel in-flight operations and release slab slots.
         try_with_reactor_mut(|reactor| {
-            for &ud in &self.user_datas {
-                reactor.cancel_op(ud);
-            }
+            reactor.cancel_op(self.user_data);
         });
     }
 }
 
-/// Error from a linked chain — reports the first failed command.
+/// Error from a linked chain.
+///
+/// With `CQE_SKIP_SUCCESS`, we lose the specific intermediate error code —
+/// if an intermediate fails, the last SQE gets `-ECANCELED`. The chain
+/// semantics are "all or nothing."
 #[derive(Debug)]
 pub struct ChainError {
-    /// Index of the first command that failed.
-    pub index: usize,
     pub error: io::Error,
 }
 
 impl std::fmt::Display for ChainError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "chain command {} failed: {}", self.index, self.error)
+        write!(f, "chain failed: {}", self.error)
     }
 }
 

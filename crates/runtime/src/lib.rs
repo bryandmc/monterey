@@ -56,7 +56,7 @@ pub use monterey_reactor::{
 // Reactor / io_uring layer (low-level; most apps don't need these directly).
 pub use monterey_reactor::{
     submit_linked_chain, submit_sqe, ChainError, ChainFuture, FixedFd, IoPollConfig, IoStrategy,
-    LinkedChain, RingConfig, SqPollConfig, RING_FD_TABLE,
+    LinkedChain, NapiConfig, RingConfig, SqPollConfig, RING_FD_TABLE,
 };
 
 // Executor and task system.
@@ -82,10 +82,11 @@ pub use monterey_nvme::{
 
 // Network I/O.
 pub use monterey_net::{
-    accept, accept_once, close, recv, recv_from, recv_once, recv_zc, send, send_fixed, send_to,
-    send_zc, send_zc_report, setsockopt, shutdown, tcp_connect, tcp_listen, tcp_listen_reuseport,
-    udp_bind, udp_connect, AcceptStream, LazySocketAddr, RecvStream, Shutdown, ZcRxBuf, ZcRxConfig,
-    ZcRxIfq, ZcRxStream, ZcSendResult,
+    accept, accept_once, close, recv, recv_bundle, recv_bundle_once, recv_from, recv_once, recv_zc,
+    send, send_bundle, send_fixed, send_to, send_zc, send_zc_report, setsockopt, shutdown,
+    tcp_connect, tcp_listen, tcp_listen_reuseport, udp_bind, udp_connect, AcceptStream,
+    LazySocketAddr, RecvBundleStream, RecvStream, Shutdown, ZcRxBuf, ZcRxConfig, ZcRxIfq,
+    ZcRxStream, ZcSendResult,
 };
 
 // Local channels.

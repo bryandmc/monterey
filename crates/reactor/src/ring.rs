@@ -74,6 +74,18 @@ pub struct RingConfig {
 
     /// I/O strategy controlling the submit step. Default: `Throughput`.
     pub io_strategy: IoStrategy,
+
+    /// NAPI busy-poll configuration. Default: `None` (disabled).
+    ///
+    /// When enabled, the kernel busy-polls the NIC's NAPI context before
+    /// falling back to interrupts, reducing network receive latency by
+    /// 30-40%. Only effective on NICs that support NAPI.
+    pub napi: Option<NapiConfig>,
+
+    /// Minimum wait time in microseconds before returning from submit_and_wait.
+    /// Enables completion batching: the kernel waits this long for multiple
+    /// completions before returning with just one. Default: `None` (disabled).
+    pub min_wait_usec: Option<u32>,
 }
 
 impl Default for RingConfig {
@@ -85,6 +97,8 @@ impl Default for RingConfig {
             submit_threshold: 64,
             max_fixed_files: 1024,
             io_strategy: IoStrategy::default(),
+            napi: None,
+            min_wait_usec: None,
         }
     }
 }
@@ -109,6 +123,15 @@ impl Default for IoPollConfig {
     fn default() -> Self {
         Self { ring_size: 256 }
     }
+}
+
+/// NAPI busy-poll configuration for network receive latency reduction.
+#[derive(Clone, Debug)]
+pub struct NapiConfig {
+    /// Busy-poll timeout in microseconds. Typical: 50-100µs.
+    pub busy_poll_to: u32,
+    /// Prefer busy polling over interrupt-driven receive.
+    pub prefer_busy_poll: bool,
 }
 
 // ── Cross-core ring fd table ───────────────────────────────────────────────────
@@ -190,6 +213,9 @@ pub struct Reactor {
 
     /// I/O strategy for the event loop's submit step.
     io_strategy: IoStrategy,
+
+    /// Min wait timeout for completion batching (microseconds).
+    min_wait_usec: Option<u32>,
 }
 
 impl Reactor {
@@ -197,6 +223,13 @@ impl Reactor {
     pub fn new(core_id: usize, config: &RingConfig) -> io::Result<Self> {
         // Build the main ring with all unconditional flags.
         let main_ring = Self::build_main_ring(config)?;
+
+        // Register NAPI busy-poll if configured (best-effort).
+        if let Some(ref napi) = config.napi {
+            if let Err(e) = register_napi(main_ring_fd(&main_ring), napi) {
+                eprintln!("monterey: NAPI registration failed (non-fatal): {e}");
+            }
+        }
 
         // Pre-register a sparse fixed file table so that subsequent
         // register_files() calls can use register_files_update() without
@@ -237,6 +270,7 @@ impl Reactor {
             sqpoll: config.sqpoll.is_some(),
             timespec_pool: TimespecPool::new(256),
             io_strategy: config.io_strategy,
+            min_wait_usec: config.min_wait_usec,
         })
     }
 
@@ -246,6 +280,10 @@ impl Reactor {
         // IORING_SETUP_CQE32 are set automatically by the type parameters.
         let mut builder = MainRing::builder();
         builder.setup_single_issuer(); // Compatible with both modes.
+
+        // SUBMIT_ALL: if one SQE in a batch fails, continue processing the
+        // rest rather than silently dropping them (which would hang tasks).
+        builder.setup_submit_all();
 
         if let Some(ref sq) = config.sqpoll {
             // SQPOLL: kernel thread polls the SQ ring. Incompatible with both
@@ -266,6 +304,7 @@ impl Reactor {
         IoPollRing::builder()
             .setup_iopoll() // IORING_SETUP_IOPOLL — kernel polls for completions
             .setup_single_issuer()
+            .setup_submit_all()
             .build(config.ring_size)
     }
 
@@ -333,6 +372,10 @@ impl Reactor {
     /// containing both provided-ring (small) and fixed-pool (large) buffers
     /// in a single `IORING_REGISTER_BUFFERS` call.
     ///
+    /// For the IOPOLL ring, attempts `IORING_REGISTER_CLONE_BUFFERS` first
+    /// (O(1) vs O(buffer_size)), falling back to a full register if the
+    /// kernel doesn't support it.
+    ///
     /// # Safety (caller contract)
     ///
     /// The memory backing each iovec must remain valid until
@@ -344,9 +387,13 @@ impl Reactor {
         }
         // Mirror to IOPOLL ring so ReadFixed/WriteFixed work on both rings.
         if let Some(ref iopoll) = self.iopoll_ring {
-            // SAFETY: same iovecs — valid for the lifetime of the pools.
-            unsafe {
-                iopoll.submitter().register_buffers(iovecs)?;
+            // Try clone_buffers first (Linux 6.12+, O(1) init).
+            if clone_buffers(self.ring_fd(), iopoll_ring_fd(iopoll)).is_err() {
+                // Fallback: full register.
+                // SAFETY: same iovecs — valid for the lifetime of the pools.
+                unsafe {
+                    iopoll.submitter().register_buffers(iovecs)?;
+                }
             }
         }
         Ok(())
@@ -365,15 +412,26 @@ impl Reactor {
 
     /// Register a provided buffer ring with the main ring.
     ///
+    /// When `incremental` is true, the kernel uses `IOU_PBUF_RING_INC` mode:
+    /// buffers are partially consumed and reused across successive receives.
+    ///
     /// # Safety
     ///
     /// The ring memory at `ring_addr` must remain valid until `unregister_buf_ring`
     /// is called or the ring is destroyed.
-    pub fn register_buf_ring(&self, ring_addr: u64, entries: u16, bgid: u16) -> io::Result<()> {
+    pub fn register_buf_ring(
+        &self,
+        ring_addr: u64,
+        entries: u16,
+        bgid: u16,
+        incremental: bool,
+    ) -> io::Result<()> {
+        const IOU_PBUF_RING_INC: u16 = 2;
+        let flags = if incremental { IOU_PBUF_RING_INC } else { 0 };
         unsafe {
             self.ring
                 .submitter()
-                .register_buf_ring_with_flags(ring_addr, entries, bgid, 0)?;
+                .register_buf_ring_with_flags(ring_addr, entries, bgid, flags)?;
         }
         Ok(())
     }
@@ -572,8 +630,16 @@ impl Reactor {
     }
 
     /// Submit and block until at least `min` completions arrive on the main ring.
+    ///
+    /// When `min_wait_usec` is configured, uses `submit_with_args` with
+    /// the min-wait timeout for better completion batching.
     pub fn submit_and_wait(&mut self, min: usize) -> io::Result<usize> {
-        self.ring.submit_and_wait(min)
+        if let Some(usec) = self.min_wait_usec {
+            let args = types::SubmitArgs::new().min_wait_usec(usec);
+            self.ring.submitter().submit_with_args(min, &args)
+        } else {
+            self.ring.submit_and_wait(min)
+        }
     }
 
     /// Submit and block with a timeout.
@@ -942,6 +1008,100 @@ impl Reactor {
     /// Register a ZC RX interface queue on the main ring.
     pub fn register_ifq(&self, ifq_reg: &io_uring::types::io_uring_zcrx_ifq_reg) -> io::Result<()> {
         self.ring.submitter().register_ifq(ifq_reg)
+    }
+}
+
+// ── Ring fd helpers ───────────────────────────────────────────────────────────
+
+/// Get the raw fd of the main ring (before it's stored in Reactor).
+fn main_ring_fd(ring: &MainRing) -> RawFd {
+    use std::os::unix::io::AsRawFd as _;
+    ring.as_raw_fd()
+}
+
+/// Get the raw fd of an IOPOLL ring.
+fn iopoll_ring_fd(ring: &IoPollRing) -> RawFd {
+    use std::os::unix::io::AsRawFd as _;
+    ring.as_raw_fd()
+}
+
+/// Register NAPI busy-poll on a ring via `IORING_REGISTER_NAPI`.
+fn register_napi(ring_fd: RawFd, config: &NapiConfig) -> io::Result<()> {
+    const IORING_REGISTER_NAPI: libc::c_uint = 27;
+    const IO_URING_NAPI_REGISTER_OP: u8 = 0;
+
+    #[repr(C)]
+    struct NapiArg {
+        busy_poll_to: u32,
+        prefer_busy_poll: u8,
+        opcode: u8,
+        pad: [u8; 2],
+        op_param: u32,
+        resv: u32,
+    }
+
+    let mut arg = NapiArg {
+        busy_poll_to: config.busy_poll_to,
+        prefer_busy_poll: config.prefer_busy_poll as u8,
+        opcode: IO_URING_NAPI_REGISTER_OP,
+        pad: [0; 2],
+        op_param: 0,
+        resv: 0,
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            ring_fd,
+            IORING_REGISTER_NAPI,
+            &mut arg as *mut _,
+            1u32,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Clone buffer registrations from one ring to another via
+/// `IORING_REGISTER_CLONE_BUFFERS`. O(1) vs O(buffer_size).
+///
+/// Falls back gracefully: returns `Err` if the kernel doesn't support it.
+fn clone_buffers(src_ring_fd: RawFd, dst_ring_fd: RawFd) -> io::Result<()> {
+    const IORING_REGISTER_CLONE_BUFFERS: libc::c_uint = 30;
+
+    #[repr(C)]
+    struct CloneBuffersArg {
+        src_fd: u32,
+        flags: u32,
+        src_off: u32,
+        dst_off: u32,
+        nr: u32,
+        pad: [u32; 3],
+    }
+
+    let mut arg = CloneBuffersArg {
+        src_fd: src_ring_fd as u32,
+        flags: 0,
+        src_off: 0,
+        dst_off: 0,
+        nr: 0,
+        pad: [0; 3],
+    };
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            dst_ring_fd,
+            IORING_REGISTER_CLONE_BUFFERS,
+            &mut arg as *mut _,
+            0u32,
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

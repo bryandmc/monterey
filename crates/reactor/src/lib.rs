@@ -20,7 +20,8 @@ pub use cqe::{
 pub use io_uring::types::Timespec;
 pub use registered::{FixedFd, FixedFileTable};
 pub use ring::{
-    instant_to_timespec, IoPollConfig, IoStrategy, Reactor, RingConfig, RingFdTable, SqPollConfig,
+    instant_to_timespec, IoPollConfig, IoStrategy, NapiConfig, Reactor, RingConfig, RingFdTable,
+    SqPollConfig,
 };
 pub use submit::{check_io_result, submit_sqe, MultiCompletion, YieldOnCompletion};
 

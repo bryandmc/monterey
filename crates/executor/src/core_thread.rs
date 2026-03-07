@@ -88,6 +88,7 @@ pub fn core_main(config: CoreConfig, ring_fd_table: Arc<RingFdTable>, init_barri
             provided_ring.ring_addr(),
             provided_ring.entries(),
             provided_ring.group_id(),
+            config.buffers.incremental_ring,
         )
         .expect("provided buffer ring registration failed");
     provided_ring.fill_initial();

@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use monterey::{
     accept_once, acquire_buf, close, current_buf_pool, fsync, oneshot, open, pipe, read_buf, send,
-    send_fixed, shutdown, sleep, spawn, submit_sqe, tcp_connect, tcp_listen, FixedFd, OpenFlags,
-    RingConfig, Runtime, RuntimeConfig, Shutdown, SqPollConfig,
+    send_fixed, shutdown, sleep, spawn, submit_sqe, tcp_connect, tcp_listen, write_buf_n, FixedFd,
+    OpenFlags, RingConfig, Runtime, RuntimeConfig, Shutdown, SqPollConfig,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -608,7 +608,7 @@ async fn bench_disk_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     )
 }
 
-/// Buffered 4 KiB writes to a file.
+/// 4 KiB writes to a file using WRITE_FIXED (registered buffer).
 async fn bench_disk_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let path = bench_dir.join(format!("{prefix}_write"));
     let fd = open(
@@ -624,17 +624,18 @@ async fn bench_disk_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     .await
     .expect("open write file");
 
-    let data = vec![0xABu8; DISK_BUF_SIZE];
+    let mut buf = acquire_buf(&current_buf_pool()).expect("buf");
+    buf.as_mut_slice()[..DISK_BUF_SIZE].fill(0xAB);
 
     let warmup = DISK_WRITE_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        do_buffered_write(fd, &data).await.unwrap();
+        write_buf_n(fd, 0, &buf, DISK_BUF_SIZE as u32).await.unwrap();
     }
 
     let mut rec = LatencyRecorder::with_capacity(DISK_WRITE_ITERS as usize);
     for _ in 0..DISK_WRITE_ITERS {
         let t0 = Instant::now();
-        do_buffered_write(fd, &data).await.unwrap();
+        write_buf_n(fd, 0, &buf, DISK_BUF_SIZE as u32).await.unwrap();
         rec.record(t0.elapsed().as_nanos() as u64);
     }
 
@@ -648,7 +649,7 @@ async fn bench_disk_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     )
 }
 
-/// Write 4 KiB + fsync in a loop.
+/// WRITE_FIXED 4 KiB + fsync in a loop.
 async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
     let path = bench_dir.join(format!("{prefix}_fsync"));
     let fd = open(
@@ -664,18 +665,19 @@ async fn bench_disk_fsync(prefix: &str, bench_dir: &Path) -> BenchResult {
     .await
     .expect("open fsync file");
 
-    let data = vec![0xABu8; DISK_BUF_SIZE];
+    let mut buf = acquire_buf(&current_buf_pool()).expect("buf");
+    buf.as_mut_slice()[..DISK_BUF_SIZE].fill(0xAB);
 
     let warmup = DISK_FSYNC_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        do_buffered_write(fd, &data).await.unwrap();
+        write_buf_n(fd, 0, &buf, DISK_BUF_SIZE as u32).await.unwrap();
         fsync(fd).await.unwrap();
     }
 
     let mut rec = LatencyRecorder::with_capacity(DISK_FSYNC_ITERS as usize);
     for _ in 0..DISK_FSYNC_ITERS {
         let t0 = Instant::now();
-        do_buffered_write(fd, &data).await.unwrap();
+        write_buf_n(fd, 0, &buf, DISK_BUF_SIZE as u32).await.unwrap();
         fsync(fd).await.unwrap();
         rec.record(t0.elapsed().as_nanos() as u64);
     }
@@ -768,7 +770,7 @@ async fn bench_concurrent_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     )
 }
 
-/// 64 concurrent tasks each doing buffered 4 KiB writes.
+/// 64 concurrent tasks each doing 4 KiB WRITE_FIXED.
 async fn bench_concurrent_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let total = DISK_CONC * DISK_CONC_ITERS_PER_TASK;
     let path = bench_dir.join(format!("{prefix}_conc_write"));
@@ -787,11 +789,12 @@ async fn bench_concurrent_write(prefix: &str, bench_dir: &Path) -> BenchResult {
 
     // Warmup.
     {
-        let data = [0xABu8; DISK_BUF_SIZE];
         let handles: Vec<_> = (0..DISK_CONC)
             .map(|_| {
                 spawn(async move {
-                    do_buffered_write(fd, &data).await.unwrap();
+                    let mut buf = acquire_buf(&current_buf_pool()).expect("buf");
+                    buf.as_mut_slice()[..DISK_BUF_SIZE].fill(0xAB);
+                    write_buf_n(fd, 0, &buf, DISK_BUF_SIZE as u32).await.unwrap();
                 })
             })
             .collect();
@@ -800,13 +803,14 @@ async fn bench_concurrent_write(prefix: &str, bench_dir: &Path) -> BenchResult {
         }
     }
 
-    let data = [0xABu8; DISK_BUF_SIZE];
     let t0 = Instant::now();
     let handles: Vec<_> = (0..DISK_CONC)
         .map(|_| {
             spawn(async move {
+                let mut buf = acquire_buf(&current_buf_pool()).expect("buf");
+                buf.as_mut_slice()[..DISK_BUF_SIZE].fill(0xAB);
                 for _ in 0..DISK_CONC_ITERS_PER_TASK {
-                    do_buffered_write(fd, &data).await.unwrap();
+                    write_buf_n(fd, 0, &buf, DISK_BUF_SIZE as u32).await.unwrap();
                 }
             })
         })
@@ -875,7 +879,7 @@ async fn bench_random_read(prefix: &str, bench_dir: &Path) -> BenchResult {
     )
 }
 
-/// Serial random 4 KiB writes across a 64 MiB file.
+/// Serial random 4 KiB writes across a 64 MiB file using WRITE_FIXED.
 async fn bench_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let path = bench_dir.join(format!("{prefix}_rand_write"));
     let fd = open(
@@ -893,19 +897,21 @@ async fn bench_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
 
     prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
 
-    let data = [0xABu8; DISK_BUF_SIZE];
+    let mut buf = acquire_buf(&current_buf_pool()).expect("buf");
+    buf.as_mut_slice()[..DISK_BUF_SIZE].fill(0xAB);
+
     let warmup = DISK_RANDOM_WRITE_ITERS / WARMUP_FRACTION;
     let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
     for _ in 0..warmup {
         let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-        do_buffered_write_at(fd, &data, off).await.unwrap();
+        write_buf_n(fd, off, &buf, DISK_BUF_SIZE as u32).await.unwrap();
     }
 
     let mut rec = LatencyRecorder::with_capacity(DISK_RANDOM_WRITE_ITERS as usize);
     for _ in 0..DISK_RANDOM_WRITE_ITERS {
         let t0 = Instant::now();
         let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-        do_buffered_write_at(fd, &data, off).await.unwrap();
+        write_buf_n(fd, off, &buf, DISK_BUF_SIZE as u32).await.unwrap();
         rec.record(t0.elapsed().as_nanos() as u64);
     }
 
@@ -985,7 +991,7 @@ async fn bench_concurrent_random_read(prefix: &str, bench_dir: &Path) -> BenchRe
     )
 }
 
-/// 64 concurrent tasks each doing random 4 KiB writes across a 64 MiB file.
+/// 64 concurrent tasks each doing random 4 KiB WRITE_FIXED across a 64 MiB file.
 async fn bench_concurrent_random_write(prefix: &str, bench_dir: &Path) -> BenchResult {
     let total = DISK_RANDOM_CONC * DISK_RANDOM_CONC_ITERS_PER_TASK;
     let path = bench_dir.join(format!("{prefix}_conc_rand_write"));
@@ -1004,8 +1010,6 @@ async fn bench_concurrent_random_write(prefix: &str, bench_dir: &Path) -> BenchR
 
     prefill_file(fd, DISK_RANDOM_FILE_SIZE).await;
 
-    let data = [0xABu8; DISK_BUF_SIZE];
-
     // Warmup.
     {
         let handles: Vec<_> = (0..DISK_RANDOM_CONC)
@@ -1013,7 +1017,9 @@ async fn bench_concurrent_random_write(prefix: &str, bench_dir: &Path) -> BenchR
                 spawn(async move {
                     let mut rng = 0xDEAD_0000u64 + i;
                     let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-                    do_buffered_write_at(fd, &data, off).await.unwrap();
+                    let mut buf = acquire_buf(&current_buf_pool()).expect("buf");
+                    buf.as_mut_slice()[..DISK_BUF_SIZE].fill(0xAB);
+                    write_buf_n(fd, off, &buf, DISK_BUF_SIZE as u32).await.unwrap();
                 })
             })
             .collect();
@@ -1027,9 +1033,11 @@ async fn bench_concurrent_random_write(prefix: &str, bench_dir: &Path) -> BenchR
         .map(|i| {
             spawn(async move {
                 let mut rng = 0xCAFE_0000u64 + i;
+                let mut buf = acquire_buf(&current_buf_pool()).expect("buf");
+                buf.as_mut_slice()[..DISK_BUF_SIZE].fill(0xAB);
                 for _ in 0..DISK_RANDOM_CONC_ITERS_PER_TASK {
                     let off = random_offset(&mut rng, DISK_RANDOM_FILE_SIZE);
-                    do_buffered_write_at(fd, &data, off).await.unwrap();
+                    write_buf_n(fd, off, &buf, DISK_BUF_SIZE as u32).await.unwrap();
                 }
             })
         })

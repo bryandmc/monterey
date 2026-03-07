@@ -190,12 +190,16 @@ impl Drop for ProvidedBufRing {
 
 /// A reference to data received from a provided buffer ring.
 ///
-/// The buffer is automatically returned to the ring when dropped.
+/// The buffer is automatically returned to the ring when dropped, unless
+/// `buf_more` is set (incremental mode: kernel still holds the buffer).
 pub struct ProvidedBufRef {
     ring: Rc<ProvidedBufRing>,
     ptr: *const u8,
     len: usize,
     buf_id: u16,
+    /// When true (`IORING_CQE_F_BUF_MORE`), the kernel still has space in
+    /// this buffer and will reuse it for the next receive. Do NOT recycle.
+    buf_more: bool,
 }
 
 impl ProvidedBufRef {
@@ -209,6 +213,27 @@ impl ProvidedBufRef {
             ptr,
             len,
             buf_id,
+            buf_more: false,
+        }
+    }
+
+    /// Create a buffer reference with the `BUF_MORE` flag from a CQE.
+    ///
+    /// When `buf_more` is true, the buffer is NOT recycled on drop — the
+    /// kernel still holds it for incremental consumption.
+    pub fn from_cqe_inc(
+        ring: Rc<ProvidedBufRing>,
+        len: usize,
+        buf_id: u16,
+        buf_more: bool,
+    ) -> Self {
+        let ptr = ring.buf_ptr(buf_id);
+        Self {
+            ring,
+            ptr,
+            len,
+            buf_id,
+            buf_more,
         }
     }
 
@@ -257,13 +282,18 @@ impl ProvidedBufRef {
             ptr: buf.ptr,
             len: buf.len,
             buf_id: buf.buf_id,
+            buf_more: buf.buf_more,
         }
     }
 }
 
 impl Drop for ProvidedBufRef {
     fn drop(&mut self) {
-        self.ring.recycle(self.buf_id);
+        // With IOU_PBUF_RING_INC, buf_more means the kernel still holds this
+        // buffer for incremental reuse — do not recycle it.
+        if !self.buf_more {
+            self.ring.recycle(self.buf_id);
+        }
     }
 }
 
@@ -288,6 +318,7 @@ pub struct DetachedBuf {
     ptr: *const u8,
     len: usize,
     buf_id: u16,
+    buf_more: bool,
 }
 
 impl DetachedBuf {
@@ -322,7 +353,9 @@ impl DetachedBuf {
 
 impl Drop for DetachedBuf {
     fn drop(&mut self) {
-        self.ring.recycle(self.buf_id);
+        if !self.buf_more {
+            self.ring.recycle(self.buf_id);
+        }
     }
 }
 

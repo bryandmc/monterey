@@ -53,8 +53,8 @@ pub mod udp;
 pub mod zcrx;
 
 pub use accept::{accept, accept_once, AcceptStream, LazySocketAddr};
-pub use recv::{recv, recv_once, RecvStream};
-pub use send::{send, send_fixed, send_zc, send_zc_report, ZcSendResult};
+pub use recv::{recv, recv_bundle, recv_bundle_once, recv_once, RecvBundleStream, RecvStream};
+pub use send::{send, send_bundle, send_fixed, send_zc, send_zc_report, ZcSendResult};
 pub use shutdown::{close, shutdown, Shutdown};
 pub use tcp::{setsockopt, tcp_connect, tcp_listen, tcp_listen_reuseport};
 pub use udp::{recv_from, send_to, udp_bind, udp_connect};

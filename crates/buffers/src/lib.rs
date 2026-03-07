@@ -56,6 +56,13 @@ pub struct BufferConfig {
     pub ring_group_id: u16,
     /// Huge page policy for buffer memory allocations. Default: `Auto`.
     pub huge_pages: HugePages,
+    /// Enable incremental provided buffer consumption (`IOU_PBUF_RING_INC`).
+    ///
+    /// When true, the kernel tracks an offset within each provided buffer and
+    /// reuses it across successive receives until it's fully consumed. Fewer,
+    /// larger buffers are needed. The buffer is NOT recycled until the CQE
+    /// clears the `BUF_MORE` flag. Default: `false`.
+    pub incremental_ring: bool,
 }
 
 impl Default for BufferConfig {
@@ -68,6 +75,7 @@ impl Default for BufferConfig {
             ring_buf_size: 4096,
             ring_group_id: 0,
             huge_pages: HugePages::Auto,
+            incremental_ring: false,
         }
     }
 }
