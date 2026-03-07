@@ -3,6 +3,7 @@
 //! Used for network recv and any I/O where the kernel selects the buffer
 //! at completion time (multishot recv, variable-length reads).
 
+use std::cell::Cell;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
@@ -31,6 +32,13 @@ pub struct ProvidedBufRing {
     /// Pointer to the ring tail (located at `&ring_ptr[0].resv`).
     /// The kernel reads this atomically.
     tail: *const AtomicU16,
+    /// Per-buffer consumed offset for incremental mode (`IOU_PBUF_RING_INC`).
+    ///
+    /// When the kernel reuses a buffer incrementally, successive receives
+    /// write at advancing offsets within the same buffer. This array tracks
+    /// the cumulative consumed bytes per buffer so `from_cqe_inc()` can
+    /// compute the correct data pointer. Reset to 0 on `recycle()`.
+    inc_offsets: Vec<Cell<usize>>,
     _marker: PhantomData<*mut ()>, // !Send
 }
 
@@ -85,6 +93,8 @@ impl ProvidedBufRing {
         // SAFETY: ring_ptr is valid, properly aligned, and we own the memory.
         let tail = unsafe { BufRingEntry::tail(ring_ptr) } as *const AtomicU16;
 
+        let inc_offsets = (0..entry_count).map(|_| Cell::new(0)).collect();
+
         Ok(Self {
             entries,
             buf_size,
@@ -94,6 +104,7 @@ impl ProvidedBufRing {
             buf_base,
             buf_mmap_len,
             tail,
+            inc_offsets,
             _marker: PhantomData,
         })
     }
@@ -146,8 +157,26 @@ impl ProvidedBufRing {
         unsafe { self.buf_base.add(buf_id as usize * self.buf_size) }
     }
 
+    /// Consume `len` bytes from the incremental offset for `buf_id`.
+    ///
+    /// Returns the byte offset within the buffer where this receive's data
+    /// starts. Advances the tracked offset by `len` for the next receive.
+    ///
+    /// Used by [`ProvidedBufRef::from_cqe_inc()`] to compute the correct
+    /// pointer when `IOU_PBUF_RING_INC` is active and the kernel reuses
+    /// the same buffer across successive receives.
+    pub fn consume_inc(&self, buf_id: u16, len: usize) -> usize {
+        let cell = &self.inc_offsets[buf_id as usize];
+        let offset = cell.get();
+        cell.set(offset + len);
+        offset
+    }
+
     /// Return a buffer to the ring for reuse by the kernel.
     pub fn recycle(&self, buf_id: u16) {
+        // Reset incremental offset (no-op when not using INC mode).
+        self.inc_offsets[buf_id as usize].set(0);
+
         let entries = self.entries;
         let tail = unsafe { &*self.tail };
 
@@ -221,13 +250,19 @@ impl ProvidedBufRef {
     ///
     /// When `buf_more` is true, the buffer is NOT recycled on drop — the
     /// kernel still holds it for incremental consumption.
+    ///
+    /// Tracks the cumulative offset within the buffer so successive receives
+    /// into the same buffer (`IOU_PBUF_RING_INC`) return the correct slice.
     pub fn from_cqe_inc(
         ring: Rc<ProvidedBufRing>,
         len: usize,
         buf_id: u16,
         buf_more: bool,
     ) -> Self {
-        let ptr = ring.buf_ptr(buf_id);
+        let offset = ring.consume_inc(buf_id, len);
+        // SAFETY: buf_ptr(buf_id) is valid; offset + len <= buf_size is
+        // guaranteed by the kernel's incremental buffer accounting.
+        let ptr = unsafe { ring.buf_ptr(buf_id).add(offset) };
         Self {
             ring,
             ptr,

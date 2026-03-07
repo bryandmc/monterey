@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use monterey::{
     accept_once, acquire_buf, acquire_buf_async, bounded, close, current_buf_pool, fdatasync,
-    fsync, mkdir, on_typed_message, open, pipe, read, readv, readv_direct, recv, recv_once, rename,
-    rmdir, send, send_fixed, send_typed, send_zc_report, shutdown, sleep, spawn_background,
-    spawn_with_priority, splice, statx, tcp_connect, tcp_listen, timeout, unlink, write_direct,
-    write_provided, writev, writev_direct, yield_now, BufferConfig, OpenFlags, RingConfig, Runtime,
-    RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig, StatxMask, PRIORITY_HIGH, PRIORITY_IDLE,
-    PRIORITY_NORMAL,
+    fsync, mkdir, on_typed_message, open, pipe, read, readv, readv_direct, recv, recv_bundle_once,
+    recv_once, rename, rmdir, send, send_fixed, send_typed, send_zc_report, shutdown,
+    sleep, spawn_background, spawn_with_priority, splice, statx, tcp_connect, tcp_listen, timeout,
+    unlink, write_direct, write_provided, writev, writev_direct, yield_now, BufferConfig, IoChain,
+    NapiConfig, OpenFlags, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig,
+    StatxMask, PRIORITY_HIGH, PRIORITY_IDLE, PRIORITY_NORMAL,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -1566,4 +1566,481 @@ fn spawn_blocking_basic() {
         let (r1, r2, r3) = futures::future::join3(h1, h2, h3).await;
         assert_eq!(r1 + r2 + r3, 60);
     });
+}
+
+// ── NAPI busy-poll tests ──────────────────────────────────────────────────────
+
+#[test]
+fn napi_config_tcp_echo() {
+    // Verify NAPI configuration doesn't break normal TCP operation.
+    // NAPI registration is best-effort (eprintln on failure), so this test
+    // exercises the code path regardless of whether the NIC supports NAPI.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            napi: Some(NapiConfig {
+                busy_poll_to: 100,
+                prefer_busy_poll: true,
+            }),
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            send(client, b"napi echo").await.expect("send failed");
+
+            let response = read(client, 0).await.expect("read response failed");
+            tx.send(response.as_slice().to_vec()).await.ok();
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let data = read(conn, 0).await.expect("server read failed");
+        assert_eq!(data.as_slice(), b"napi echo");
+
+        send_fixed(conn, &data).await.expect("echo send failed");
+        close(conn).await.ok();
+        close(listener).await.ok();
+
+        let response = rx.recv().await.expect("channel recv failed");
+        assert_eq!(&response, b"napi echo");
+    });
+}
+
+#[test]
+fn napi_config_multishot_recv() {
+    // NAPI + multishot recv: verify the combination works correctly.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            napi: Some(NapiConfig {
+                busy_poll_to: 50,
+                prefer_busy_poll: false,
+            }),
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            for msg in &[b"one".as_slice(), b"two".as_slice(), b"three".as_slice()] {
+                send(client, msg).await.expect("send failed");
+                sleep(Duration::from_millis(10)).await;
+            }
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let mut stream = recv(conn, 0);
+        let mut received = Vec::new();
+
+        loop {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(bref)) => received.extend_from_slice(bref.as_slice()),
+                Some(Err(e)) => panic!("recv error: {e}"),
+                None => break,
+            }
+        }
+
+        assert_eq!(&received, b"onetwothree");
+
+        drop(stream);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+// ── Recv bundle tests ─────────────────────────────────────────────────────────
+
+#[test]
+fn recv_bundle_once_basic() {
+    // recv_bundle_once: send data, receive it via bundle recv (single-shot).
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            send(client, b"bundle recv test data")
+                .await
+                .expect("send failed");
+            // Small delay to ensure data is available before bundle recv.
+            sleep(Duration::from_millis(20)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+
+        // Give the sender time to deliver.
+        sleep(Duration::from_millis(30)).await;
+
+        let bufs = recv_bundle_once(conn, 0).await.expect("recv_bundle_once failed");
+        assert!(!bufs.is_empty(), "expected at least one buffer from bundle recv");
+
+        // Reconstruct the received data from all bundle buffers.
+        let mut received = Vec::new();
+        for buf in &bufs {
+            received.extend_from_slice(buf.as_slice());
+        }
+        assert_eq!(&received, b"bundle recv test data");
+
+        drop(bufs);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+// ── IoChain (CQE_SKIP_SUCCESS) tests ─────────────────────────────────────────
+
+#[test]
+fn iochain_write_fsync() {
+    // IoChain: write → fdatasync should complete as a single linked chain.
+    // With CQE_SKIP_SUCCESS, only the last SQE generates a CQE.
+    let path = test_path("iochain_fsync");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
+
+            let pool = current_buf_pool();
+            let mut buf = acquire_buf(&pool).expect("acquire buf");
+            let data = b"chain write + fsync test";
+            buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+
+            // Linked chain: write → fdatasync (2 SQEs, 1 CQE with SKIP_SUCCESS).
+            IoChain::new()
+                .write_fixed(fd, 0, &buf, data.len() as u32)
+                .fdatasync(fd)
+                .submit()
+                .await
+                .expect("IoChain write+fdatasync failed");
+
+            // Read back and verify.
+            let result = read(fd, 0).await.expect("read failed");
+            assert_eq!(&result.as_slice()[..data.len()], &data[..]);
+
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+#[test]
+fn iochain_three_op_chain() {
+    // IoChain: write → fdatasync → write (3-op chain).
+    // Exercises the SKIP_SUCCESS optimization on two intermediate SQEs.
+    let path = test_path("iochain_three_op");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
+
+            let pool = current_buf_pool();
+
+            // First buffer: initial data.
+            let mut buf1 = acquire_buf(&pool).expect("acquire buf1");
+            let data1 = b"first write data____";
+            buf1.as_mut_slice()[..data1.len()].copy_from_slice(data1);
+
+            // Second buffer: header/footer data.
+            let mut buf2 = acquire_buf(&pool).expect("acquire buf2");
+            let data2 = b"HDR_";
+            buf2.as_mut_slice()[..data2.len()].copy_from_slice(data2);
+
+            // 3-op chain: write data → fdatasync → write header.
+            IoChain::new()
+                .write_fixed(fd, 4, &buf1, data1.len() as u32)
+                .fdatasync(fd)
+                .write_fixed(fd, 0, &buf2, data2.len() as u32)
+                .submit()
+                .await
+                .expect("IoChain 3-op chain failed");
+
+            // Read back and verify: "HDR_" at offset 0, then "first write data____" at offset 4.
+            let result = read(fd, 0).await.expect("read failed");
+            assert_eq!(&result.as_slice()[..4], b"HDR_");
+            assert_eq!(&result.as_slice()[4..4 + data1.len()], &data1[..]);
+
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+// ── Min wait timeout test ─────────────────────────────────────────────────────
+
+#[test]
+fn min_wait_usec_tcp_echo() {
+    // Verify min_wait_usec doesn't break normal operation.
+    // The kernel batches completions for at least the specified duration.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            min_wait_usec: Some(100), // 100µs min wait for completion batching.
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            send(client, b"min_wait echo").await.expect("send failed");
+
+            let response = read(client, 0).await.expect("read response failed");
+            tx.send(response.as_slice().to_vec()).await.ok();
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let data = read(conn, 0).await.expect("server read failed");
+        assert_eq!(data.as_slice(), b"min_wait echo");
+
+        send_fixed(conn, &data).await.expect("echo send failed");
+        close(conn).await.ok();
+        close(listener).await.ok();
+
+        let response = rx.recv().await.expect("channel recv failed");
+        assert_eq!(&response, b"min_wait echo");
+    });
+}
+
+// ── Incremental provided buffer test ──────────────────────────────────────────
+
+#[test]
+fn incremental_buffer_recv() {
+    // Test incremental provided buffer mode (IOU_PBUF_RING_INC).
+    // With incremental mode, the kernel reuses the same buffer across
+    // successive receives, writing at advancing offsets. The ProvidedBufRing
+    // tracks cumulative offsets so each ProvidedBufRef points to the correct
+    // slice within the buffer.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            // Send several small distinct messages. With incremental mode,
+            // these may share the same provided buffer at different offsets.
+            send(client, b"msg1").await.expect("send 1 failed");
+            sleep(Duration::from_millis(10)).await;
+            send(client, b"msg2").await.expect("send 2 failed");
+            sleep(Duration::from_millis(10)).await;
+            send(client, b"msg3").await.expect("send 3 failed");
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let mut stream = recv(conn, 0);
+        let mut received = Vec::new();
+
+        loop {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(bref)) => received.extend_from_slice(bref.as_slice()),
+                Some(Err(e)) => panic!("recv error: {e}"),
+                None => break,
+            }
+        }
+
+        assert_eq!(&received, b"msg1msg2msg3");
+
+        drop(stream);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+// ── Combined features test ────────────────────────────────────────────────────
+
+#[test]
+fn napi_with_min_wait_and_incremental() {
+    // Stress test: enable NAPI, min_wait, and incremental buffers together.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        ring: RingConfig {
+            napi: Some(NapiConfig {
+                busy_poll_to: 50,
+                prefer_busy_poll: false,
+            }),
+            min_wait_usec: Some(50),
+            ..RingConfig::default()
+        },
+        buffers: BufferConfig {
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            // Send a larger payload to exercise buffer handling.
+            let payload = vec![0xABu8; 8192];
+            send(client, &payload).await.expect("send failed");
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let mut stream = recv(conn, 0);
+        let mut received = Vec::new();
+
+        loop {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(bref)) => received.extend_from_slice(bref.as_slice()),
+                Some(Err(e)) => panic!("recv error: {e}"),
+                None => break,
+            }
+        }
+
+        assert_eq!(received.len(), 8192);
+        assert!(received.iter().all(|&b| b == 0xAB));
+
+        tx.send(received).await.ok();
+        let _ = rx.recv().await;
+
+        drop(stream);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+#[test]
+fn sqpoll_with_iochain() {
+    // SQPOLL + IoChain: verify linked chain with CQE_SKIP_SUCCESS completes
+    // without error under SQPOLL mode. The chain exercises the code path where
+    // intermediate SQEs have SKIP_SUCCESS set and the SQPOLL kernel thread
+    // processes them.
+    let path = test_path("sqpoll_iochain");
+    let _ = std::fs::remove_file(&path);
+
+    let mut config = sqpoll_config();
+    config.ring.iopoll = None; // Need non-O_DIRECT files for this test.
+
+    let ran = try_run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(
+                &path,
+                OpenFlags {
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
+
+            let pool = current_buf_pool();
+            let mut buf = acquire_buf(&pool).expect("acquire buf");
+            let data = b"sqpoll chain test";
+            buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+
+            // Chain: write → fdatasync (2 SQEs, 1 CQE with SKIP_SUCCESS).
+            IoChain::new()
+                .write_fixed(fd, 0, &buf, data.len() as u32)
+                .fdatasync(fd)
+                .submit()
+                .await
+                .expect("IoChain under SQPOLL failed");
+
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
+    });
+
+    if !ran {
+        eprintln!("sqpoll_with_iochain: skipped (SQPOLL requires CAP_SYS_NICE)");
+    }
 }
