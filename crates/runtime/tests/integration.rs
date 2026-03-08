@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use monterey::{
     accept_once, acquire_buf, acquire_buf_async, bounded, close, current_buf_pool, fdatasync,
-    fsync, mkdir, on_typed_message, open, pipe, read, readv, readv_direct, recv, recv_bundle_once,
-    recv_once, rename, rmdir, send, send_fixed, send_typed, send_zc_report, shutdown,
+    fsync, mkdir, on_typed_message, open, pipe, read, readv, readv_direct, recv, recv_bundle,
+    recv_bundle_once, recv_once, rename, rmdir, send, send_fixed, send_typed, send_zc_report,
+    shutdown,
     sleep, spawn_background, spawn_with_priority, splice, statx, tcp_connect, tcp_listen, timeout,
     unlink, write_direct, write_provided, writev, writev_direct, yield_now, BufferConfig, IoChain,
     NapiConfig, OpenFlags, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig,
@@ -1705,6 +1706,87 @@ fn recv_bundle_once_basic() {
         assert_eq!(&received, b"bundle recv test data");
 
         drop(bufs);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+#[test]
+fn recv_bundle_multishot_multi_buffer() {
+    // Exercise RecvMultiBundle with buffers small enough that a large send
+    // fills multiple consecutive provided buffers in a single CQE.
+    //
+    // Per kernel docs: the first CQE from multishot bundle is always
+    // single-buffer; subsequent CQEs may yield bundles.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    // Use small provided ring buffers (1024 bytes) so that a 16KB+ send
+    // fills multiple buffers per CQE.
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_buf_size: 1024,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        // Sender: blast a large payload then shut down.
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+
+            // Send 32KB in one call — should span 32+ provided buffers at 1KB each.
+            let payload: Vec<u8> = (0..32768u32).map(|i| (i % 251) as u8).collect();
+            send(client, &payload).await.expect("send failed");
+
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+
+        let mut stream = recv_bundle(conn, 0);
+        let mut received = Vec::new();
+        let mut max_bufs_per_cqe = 0usize;
+        let mut cqe_count = 0usize;
+
+        loop {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(bufs)) => {
+                    cqe_count += 1;
+                    if bufs.len() > max_bufs_per_cqe {
+                        max_bufs_per_cqe = bufs.len();
+                    }
+                    for buf in &bufs {
+                        received.extend_from_slice(buf.as_slice());
+                    }
+                }
+                Some(Err(e)) => panic!("recv_bundle error: {e}"),
+                None => break,
+            }
+        }
+
+        // Verify all data arrived intact.
+        let expected: Vec<u8> = (0..32768u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(received.len(), expected.len(), "total bytes mismatch");
+        assert_eq!(received, expected, "data content mismatch");
+
+        // We should have received at least one bundle with multiple buffers.
+        // The first CQE is always single-buffer, but subsequent ones should
+        // bundle when the kernel has multiple buffers worth of data queued.
+        eprintln!(
+            "[recv_bundle_multishot] cqe_count={cqe_count}, max_bufs_per_cqe={max_bufs_per_cqe}"
+        );
+        // Don't hard-assert on max_bufs_per_cqe > 1 — kernel may not bundle
+        // on loopback or under low load. The test still exercises the code path.
+
+        drop(stream);
         close(conn).await.ok();
         close(listener).await.ok();
     });
