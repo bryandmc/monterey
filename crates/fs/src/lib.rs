@@ -14,7 +14,7 @@ pub use file::{
     read_direct, read_into, readv, readv_direct, sync_file_range, write, write_buf, write_buf_n,
     write_direct, write_provided, writev, writev_direct, OpenFlags,
 };
-pub use monterey_buffers::{BufferRef, FixedBufSlice, OwnedBuf};
+pub use monterey_buffers::{BufferRef, FixedBuf, FixedBufSlice, OwnedBuf};
 pub use monterey_reactor::acquire_buf_async;
 pub use monterey_reactor::FixedFd;
 pub use ops::{dirsync, mkdir, rename, rename_noreplace, rmdir, statx, unlink, StatxMask};

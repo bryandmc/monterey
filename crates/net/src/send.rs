@@ -23,24 +23,7 @@ const IORING_SEND_ZC_REPORT_USAGE: u16 = 1;
 /// pinned via `IORING_REGISTER_BUFFERS`. Use this when sending data that
 /// is already in a registered buffer (e.g. from [`monterey_fs::read`]).
 pub async fn send_fixed(fd: FixedFd, data: &BufferRef) -> io::Result<usize> {
-    let slot_id = with_reactor_mut(|reactor| {
-        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
-
-        let sqe = io_uring::opcode::WriteFixed::new(
-            io_uring::types::Fixed(fd.index()),
-            data.as_ptr(),
-            data.len() as u32,
-            data.index(),
-        )
-        .build()
-        .user_data(ud);
-
-        reactor.push_sqe(sqe);
-        slot_id
-    });
-
-    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
-    Ok(check_io_result(result)? as usize)
+    monterey_reactor::write_fixed(fd, data.as_ptr(), data.len() as u32, data.index(), 0).await
 }
 
 /// Send data via `IORING_OP_SEND`.

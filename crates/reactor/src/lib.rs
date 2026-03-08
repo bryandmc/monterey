@@ -8,6 +8,7 @@
 
 pub mod chain;
 pub mod cqe;
+pub mod io;
 pub mod registered;
 pub mod ring;
 pub mod sqe;
@@ -23,6 +24,7 @@ pub use ring::{
     instant_to_timespec, IoPollConfig, IoStrategy, NapiConfig, Reactor, RingConfig, RingFdTable,
     SqPollConfig,
 };
+pub use io::write_fixed;
 pub use submit::{check_io_result, submit_sqe, MultiCompletion, YieldOnCompletion};
 
 use std::cell::{Cell, UnsafeCell};

@@ -1,11 +1,10 @@
 //! Core buffer pool trait and handle types.
 //!
 //! The `BufferPool` trait abstracts over different allocation strategies.
-//! `OwnedBuf` is the mutable owned handle; `BufferRef` is the immutable
-//! post-I/O handle. Both auto-release on drop.
+//! `FixedBuf` is the unified buffer handle with mutable ownership and a
+//! tracked valid-data length. It auto-releases on drop.
 
 use std::cell::RefCell;
-use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 /// Type-erased, ref-counted pool handle.
@@ -23,7 +22,7 @@ pub trait BufferPool {
     /// Returns `None` if the pool is exhausted.
     fn try_acquire_raw(&mut self) -> Option<(u16, *mut u8, usize)>;
 
-    /// Release a buffer back to the pool. Called by `OwnedBuf::drop()`.
+    /// Release a buffer back to the pool. Called by `FixedBuf::drop()`.
     fn release(&mut self, index: u16);
 
     /// The size in bytes of each buffer.
@@ -39,33 +38,39 @@ pub trait BufferPool {
     fn as_iovecs(&self) -> Vec<libc::iovec>;
 }
 
-/// Try to acquire an `OwnedBuf` from a shared pool.
+/// Try to acquire a `FixedBuf` from a shared pool.
 ///
-/// The returned `OwnedBuf` holds a clone of `pool` and releases back to it on drop.
-pub fn acquire_buf(pool: &SharedBufferPool) -> Option<OwnedBuf> {
+/// The returned `FixedBuf` holds a clone of `pool` and releases back to it on drop.
+pub fn acquire_buf(pool: &SharedBufferPool) -> Option<FixedBuf> {
     let (index, ptr, capacity) = pool.borrow_mut().try_acquire_raw()?;
-    Some(OwnedBuf {
+    Some(FixedBuf {
         pool: pool.clone(),
         index,
         ptr,
         capacity,
+        len: 0,
     })
 }
 
-/// Exclusively-owned, mutable handle to a registered buffer.
-/// Used to fill data before a write, or as a read destination.
+/// Unified buffer handle for kernel-registered I/O buffers.
+///
+/// Combines the old `OwnedBuf` (mutable, pre-I/O) and `BufferRef` (immutable,
+/// post-I/O) into a single type. Use `set_len()` after a read to mark the
+/// number of valid bytes, then `as_slice()` to access them.
+///
 /// Returns the buffer to the pool on drop.
-pub struct OwnedBuf {
+pub struct FixedBuf {
     pub(crate) pool: SharedBufferPool,
     pub(crate) index: u16,
     pub(crate) ptr: *mut u8,
     pub(crate) capacity: usize,
+    pub(crate) len: usize,
 }
 
-// SAFETY: OwnedBuf is !Send by virtue of SharedBufferPool (Rc<>) being !Send.
-// This is correct — OwnedBufs must stay on their originating core thread.
+// SAFETY: FixedBuf is !Send by virtue of SharedBufferPool (Rc<>) being !Send.
+// This is correct — FixedBufs must stay on their originating core thread.
 
-impl OwnedBuf {
+impl FixedBuf {
     /// Construct from raw components and a shared pool reference.
     pub fn new(pool: SharedBufferPool, index: u16, ptr: *mut u8, capacity: usize) -> Self {
         Self {
@@ -73,10 +78,11 @@ impl OwnedBuf {
             index,
             ptr,
             capacity,
+            len: 0,
         }
     }
 
-    /// Create a temporary OwnedBuf from a slice (does not register with any pool).
+    /// Create a temporary FixedBuf from a slice (does not register with any pool).
     /// Used in tests and simple examples.
     pub fn from_slice(data: &[u8]) -> Self {
         // Leaks a boxed copy of data. Only for tests/examples.
@@ -85,11 +91,12 @@ impl OwnedBuf {
         let ptr = Box::into_raw(boxed) as *mut u8;
         // Use a no-op pool.
         let pool: SharedBufferPool = Rc::new(RefCell::new(NopPool { ptr, len }));
-        OwnedBuf {
+        FixedBuf {
             pool,
             index: 0,
             ptr,
             capacity: len,
+            len,
         }
     }
 
@@ -98,8 +105,13 @@ impl OwnedBuf {
         self.index
     }
 
-    /// Raw pointer to the buffer's memory.
-    pub fn as_ptr(&self) -> *mut u8 {
+    /// Raw pointer to the buffer's memory (const).
+    pub fn as_ptr(&self) -> *const u8 {
+        self.ptr as *const u8
+    }
+
+    /// Raw mutable pointer to the buffer's memory.
+    pub fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr
     }
 
@@ -108,59 +120,7 @@ impl OwnedBuf {
         self.capacity
     }
 
-    /// Mutable view of the buffer's memory.
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: we have exclusive ownership.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.capacity) }
-    }
-
-    /// Immutable view of the buffer's memory.
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: we own the buffer and it is valid for `capacity` bytes.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.capacity) }
-    }
-
-    /// Convert to an immutable `BufferRef` after I/O completes.
-    /// `len` is the number of valid bytes (from `cqe.result()`).
-    /// Consumes `OwnedBuf` without releasing — the `BufferRef` holds the slot.
-    pub fn into_ref(self, len: usize) -> BufferRef {
-        let buf = ManuallyDrop::new(self);
-        BufferRef {
-            // SAFETY: Move the Rc out of ManuallyDrop instead of cloning.
-            // The ManuallyDrop prevents OwnedBuf::drop (which would release
-            // the buffer back to the pool). ptr::read moves ownership of
-            // the Rc without incrementing the strong count.
-            pool: unsafe { std::ptr::read(&buf.pool) },
-            index: buf.index,
-            ptr: buf.ptr as *const u8,
-            len,
-        }
-    }
-}
-
-impl Drop for OwnedBuf {
-    fn drop(&mut self) {
-        self.pool.borrow_mut().release(self.index);
-    }
-}
-
-/// Immutable, shared-readable handle to data in a registered buffer.
-/// Releasing returns the buffer to the pool.
-pub struct BufferRef {
-    pub(crate) pool: SharedBufferPool,
-    pub(crate) index: u16,
-    pub(crate) ptr: *const u8,
-    pub(crate) len: usize,
-}
-
-impl BufferRef {
-    /// View the valid data in this buffer.
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: ptr is valid for `len` bytes and we have shared ownership.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-
-    /// The number of valid bytes in this buffer.
+    /// The number of valid data bytes in this buffer.
     pub fn len(&self) -> usize {
         self.len
     }
@@ -170,31 +130,66 @@ impl BufferRef {
         self.len == 0
     }
 
-    /// The index of this buffer in the registered buffer table.
-    pub fn index(&self) -> u16 {
-        self.index
+    /// Set the number of valid data bytes.
+    ///
+    /// Call this after a read completes (with the CQE result) to mark how
+    /// many bytes are valid before accessing them via `as_slice()`.
+    ///
+    /// # Panics
+    /// Panics if `n > capacity`.
+    pub fn set_len(&mut self, n: usize) {
+        assert!(
+            n <= self.capacity,
+            "set_len({n}) exceeds buffer capacity ({})",
+            self.capacity
+        );
+        self.len = n;
     }
 
-    /// Raw pointer to the start of the valid data.
-    pub fn as_ptr(&self) -> *const u8 {
-        self.ptr
+    /// View the valid data in this buffer (`[0..len]`).
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr is valid for at least `len` bytes and we have ownership.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// Mutable view of the buffer's full capacity (`[0..capacity]`).
+    ///
+    /// Use this to fill the buffer before a write I/O operation.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: we have exclusive ownership.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.capacity) }
+    }
+
+    /// Backward-compatible conversion: sets `len` and returns self.
+    ///
+    /// Replaces the old `OwnedBuf::into_ref(len) -> BufferRef` pattern.
+    /// Now that `FixedBuf` is unified, this just marks the valid data length.
+    pub fn into_ref(mut self, len: usize) -> FixedBuf {
+        self.set_len(len);
+        self
     }
 }
 
-impl Drop for BufferRef {
+impl Drop for FixedBuf {
     fn drop(&mut self) {
         self.pool.borrow_mut().release(self.index);
     }
 }
 
-impl AsRef<[u8]> for BufferRef {
+impl AsRef<[u8]> for FixedBuf {
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
     }
 }
 
+/// Backward-compatible type alias.
+pub type OwnedBuf = FixedBuf;
+
+/// Backward-compatible type alias.
+pub type BufferRef = FixedBuf;
+
 /// A borrowed slice of a fixed buffer, used as write source data.
-/// Does not own the buffer — the underlying `OwnedBuf` or `BufferRef` does.
+/// Does not own the buffer — the underlying `FixedBuf` does.
 pub struct FixedBufSlice {
     pub(crate) ptr: *const u8,
     pub(crate) len: usize,
@@ -202,11 +197,11 @@ pub struct FixedBufSlice {
 }
 
 impl FixedBufSlice {
-    /// Create a slice from an OwnedBuf with a specific length.
-    pub fn from_owned(buf: &OwnedBuf, len: usize) -> Self {
+    /// Create a slice from a FixedBuf with a specific length.
+    pub fn from_owned(buf: &FixedBuf, len: usize) -> Self {
         assert!(len <= buf.capacity, "slice length exceeds buffer capacity");
         Self {
-            ptr: buf.ptr,
+            ptr: buf.ptr as *const u8,
             len,
             index: buf.index,
         }
@@ -246,7 +241,7 @@ impl FixedBufSlice {
     }
 }
 
-// ── No-op pool for OwnedBuf::from_slice ──────────────────────────────────────
+// ── No-op pool for FixedBuf::from_slice ──────────────────────────────────────
 
 struct NopPool {
     ptr: *mut u8,
@@ -282,26 +277,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn owned_buf_from_slice() {
+    fn fixed_buf_from_slice() {
         let data = b"hello, monterey!";
-        let buf = OwnedBuf::from_slice(data);
+        let buf = FixedBuf::from_slice(data);
         assert_eq!(buf.as_slice(), data);
+        assert_eq!(buf.len(), data.len());
         assert_eq!(buf.capacity(), data.len());
     }
 
     #[test]
-    fn owned_buf_into_ref() {
+    fn fixed_buf_into_ref() {
         let data = b"test data";
-        let buf = OwnedBuf::from_slice(data);
+        let buf = FixedBuf::from_slice(data);
         let bref = buf.into_ref(5);
         assert_eq!(bref.len(), 5);
         assert_eq!(bref.as_slice(), &data[..5]);
     }
 
     #[test]
-    fn buffer_ref_as_slice() {
+    fn fixed_buf_as_slice() {
         let data = b"0123456789";
-        let buf = OwnedBuf::from_slice(data);
+        let buf = FixedBuf::from_slice(data);
         let bref = buf.into_ref(10);
         assert_eq!(bref.as_slice(), data.as_slice());
         assert_eq!(bref.len(), 10);
@@ -309,21 +305,57 @@ mod tests {
     }
 
     #[test]
-    fn buffer_ref_empty() {
-        let buf = OwnedBuf::from_slice(b"x");
+    fn fixed_buf_empty() {
+        let buf = FixedBuf::from_slice(b"x");
         let bref = buf.into_ref(0);
         assert!(bref.is_empty());
         assert_eq!(bref.len(), 0);
     }
 
     #[test]
+    fn fixed_buf_set_len() {
+        let data = b"hello world";
+        let mut buf = FixedBuf::from_slice(data);
+        buf.set_len(5);
+        assert_eq!(buf.len(), 5);
+        assert_eq!(buf.as_slice(), b"hello");
+        buf.set_len(11);
+        assert_eq!(buf.as_slice(), data.as_slice());
+    }
+
+    #[test]
+    #[should_panic(expected = "set_len")]
+    fn fixed_buf_set_len_panics() {
+        let mut buf = FixedBuf::from_slice(b"hi");
+        buf.set_len(100);
+    }
+
+    #[test]
+    fn fixed_buf_as_ref() {
+        let data = b"as_ref test";
+        let buf = FixedBuf::from_slice(data);
+        let slice: &[u8] = buf.as_ref();
+        assert_eq!(slice, data.as_slice());
+    }
+
+    #[test]
     fn fixed_buf_slice_from_owned() {
         let data = b"slice test data here";
-        let buf = OwnedBuf::from_slice(data);
+        let buf = FixedBuf::from_slice(data);
         let slice = FixedBufSlice::from_owned(&buf, 10);
         assert_eq!(slice.len(), 10);
         assert_eq!(slice.as_slice(), &data[..10]);
         assert_eq!(slice.index(), buf.index());
         assert!(!slice.is_empty());
+    }
+
+    // Backward compat: OwnedBuf and BufferRef aliases work.
+    #[test]
+    fn type_aliases_work() {
+        let data = b"alias test";
+        let buf: OwnedBuf = OwnedBuf::from_slice(data);
+        assert_eq!(buf.capacity(), data.len());
+        let bref: BufferRef = buf.into_ref(5);
+        assert_eq!(bref.len(), 5);
     }
 }

@@ -9,7 +9,7 @@ use std::task::Waker;
 use std::task::{Context, Poll};
 
 use crate::fixed::FixedBufferPool;
-use crate::pool::{acquire_buf, BufferPool, OwnedBuf, SharedBufferPool};
+use crate::pool::{acquire_buf, BufferPool, FixedBuf, SharedBufferPool};
 
 /// Ref-counted handle to the per-core `WaitingBufferPool<FixedBufferPool>`.
 pub type SharedWaitingPool = Rc<RefCell<WaitingBufferPool<FixedBufferPool>>>;
@@ -73,9 +73,9 @@ pub struct AcquireFuture<P: BufferPool + 'static> {
 }
 
 impl<P: BufferPool + 'static> Future for AcquireFuture<P> {
-    type Output = OwnedBuf;
+    type Output = FixedBuf;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<OwnedBuf> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<FixedBuf> {
         let shared: SharedBufferPool = self.pool.clone();
         if let Some(buf) = acquire_buf(&shared) {
             Poll::Ready(buf)

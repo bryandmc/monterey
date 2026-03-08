@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::aligned::{AlignedBuffer, MmapRegion};
-use crate::pool::{acquire_buf, BufferPool, OwnedBuf, SharedBufferPool};
+use crate::pool::{acquire_buf, BufferPool, FixedBuf, SharedBufferPool};
 use crate::{BufferConfig, HugePages};
 
 /// Backing storage for the fixed buffer pool — either individual heap
@@ -98,8 +98,8 @@ impl FixedBufferPool {
         }))
     }
 
-    /// Convenience: acquire an `OwnedBuf` from a shared `FixedBufferPool`.
-    pub fn acquire(pool: &Rc<RefCell<Self>>) -> Option<OwnedBuf> {
+    /// Convenience: acquire a `FixedBuf` from a shared `FixedBufferPool`.
+    pub fn acquire(pool: &Rc<RefCell<Self>>) -> Option<FixedBuf> {
         let shared: SharedBufferPool = pool.clone();
         acquire_buf(&shared)
     }
@@ -239,9 +239,9 @@ mod tests {
         let pool = FixedBufferPool::new_shared(&config, 0);
         assert_eq!(pool.borrow().capacity(), 4);
 
-        let buf = FixedBufferPool::acquire(&pool).unwrap();
+        let mut buf = FixedBufferPool::acquire(&pool).unwrap();
         // Write to the mmap-backed buffer.
-        unsafe { buf.as_ptr().write(0xAB) };
+        unsafe { buf.as_mut_ptr().write(0xAB) };
         let idx = buf.index();
         drop(buf);
 
@@ -290,9 +290,9 @@ mod tests {
         assert_eq!(pool.borrow().available(), count);
 
         // Acquire and release a buffer.
-        let buf = FixedBufferPool::acquire(&pool).unwrap();
+        let mut buf = FixedBufferPool::acquire(&pool).unwrap();
         unsafe {
-            buf.as_ptr().write(0xCD);
+            buf.as_mut_ptr().write(0xCD);
             assert_eq!(buf.as_ptr().read(), 0xCD);
         }
         let idx = buf.index();

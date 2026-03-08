@@ -1288,7 +1288,8 @@ fn runtime_auto_hugepages() {
         let mut buf = acquire_buf(&pool).expect("acquire buf");
         let data = b"hugepage auto test";
         buf.as_mut_slice()[..data.len()].copy_from_slice(data);
-        assert_eq!(&buf.as_slice()[..data.len()], &data[..]);
+        buf.set_len(data.len());
+        assert_eq!(buf.as_slice(), &data[..]);
     });
 }
 

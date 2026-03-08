@@ -245,13 +245,13 @@ async fn open_direct_io(cpath: &CPath, raw_flags: i32) -> io::Result<FixedFd> {
 /// O_DIRECT read (bypasses page cache).
 ///
 /// Submitted to the IOPOLL ring if available, falling back to the main ring.
-pub async fn read_direct(fd: FixedFd, offset: u64, buf: OwnedBuf) -> io::Result<BufferRef> {
+pub async fn read_direct(fd: FixedFd, offset: u64, mut buf: OwnedBuf) -> io::Result<BufferRef> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::ReadFixed::new(
             io_uring::types::Fixed(fd.index()),
-            buf.as_ptr(),
+            buf.as_mut_ptr(),
             buf.capacity() as u32,
             buf.index(),
         )
@@ -372,25 +372,7 @@ pub async fn write_buf_n(fd: FixedFd, offset: u64, buf: &OwnedBuf, len: u32) -> 
         len as usize <= buf.capacity(),
         "write_buf_n: len exceeds buffer capacity"
     );
-    let slot_id = with_reactor_mut(|reactor| {
-        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
-
-        let sqe = io_uring::opcode::WriteFixed::new(
-            io_uring::types::Fixed(fd.index()),
-            buf.as_ptr() as *const u8,
-            len,
-            buf.index(),
-        )
-        .offset(offset)
-        .build()
-        .user_data(ud);
-
-        reactor.push_sqe(sqe);
-        slot_id
-    });
-
-    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
-    Ok(check_io_result(result)? as usize)
+    monterey_reactor::write_fixed(fd, buf.as_ptr(), len, buf.index(), offset).await
 }
 
 /// Read up to `len` bytes from a file into a pre-registered buffer using READ_FIXED.
@@ -417,7 +399,7 @@ pub async fn read_buf_n(
 
         let sqe = io_uring::opcode::ReadFixed::new(
             io_uring::types::Fixed(fd.index()),
-            buf.as_ptr(),
+            buf.as_mut_ptr(),
             len,
             buf.index(),
         )
@@ -440,25 +422,8 @@ pub async fn read_buf_n(
 /// skips `copy_from_user` (pages are already pinned). Always uses the
 /// main ring (suitable for page-cache-backed writes).
 pub async fn write_buf(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Result<usize> {
-    let slot_id = with_reactor_mut(|reactor| {
-        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
-
-        let sqe = io_uring::opcode::WriteFixed::new(
-            io_uring::types::Fixed(fd.index()),
-            buf.as_ptr() as *const u8,
-            buf.capacity() as u32,
-            buf.index(),
-        )
-        .offset(offset)
-        .build()
-        .user_data(ud);
-
-        reactor.push_sqe(sqe);
-        slot_id
-    });
-
-    let (result, _flags) = YieldOnCompletion::new(slot_id).await;
-    Ok(check_io_result(result)? as usize)
+    monterey_reactor::write_fixed(fd, buf.as_ptr(), buf.capacity() as u32, buf.index(), offset)
+        .await
 }
 
 /// Buffered read with automatic buffer acquisition (main ring).
@@ -488,13 +453,13 @@ pub async fn read(fd: FixedFd, offset: u64) -> io::Result<BufferRef> {
 /// submitted on the main ring (suitable for page-cache-backed reads).
 ///
 /// Returns a `BufferRef` with the valid bytes read.
-pub async fn read_buf(fd: FixedFd, offset: u64, buf: OwnedBuf) -> io::Result<BufferRef> {
+pub async fn read_buf(fd: FixedFd, offset: u64, mut buf: OwnedBuf) -> io::Result<BufferRef> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::ReadFixed::new(
             io_uring::types::Fixed(fd.index()),
-            buf.as_ptr(),
+            buf.as_mut_ptr(),
             buf.capacity() as u32,
             buf.index(),
         )

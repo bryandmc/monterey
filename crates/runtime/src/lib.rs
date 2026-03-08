@@ -44,7 +44,7 @@ pub use blocking::{spawn_blocking, BlockingJoinHandle};
 // Buffer management.
 pub use monterey_buffers::{
     acquire_buf, AcquireFuture, AlignedBuffer, BufferConfig, BufferPool, BufferRef, DetachedBuf,
-    FixedBufSlice, FixedBufferPool, HugePages, MmapRegion, OwnedBuf, ProvidedBufRef,
+    FixedBuf, FixedBufSlice, FixedBufferPool, HugePages, MmapRegion, OwnedBuf, ProvidedBufRef,
     ProvidedBufRing, SharedBufferPool, SharedWaitingPool, WaitingBufferPool,
 };
 
@@ -55,8 +55,8 @@ pub use monterey_reactor::{
 
 // Reactor / io_uring layer (low-level; most apps don't need these directly).
 pub use monterey_reactor::{
-    submit_linked_chain, submit_sqe, ChainError, ChainFuture, FixedFd, IoPollConfig, IoStrategy,
-    LinkedChain, NapiConfig, RingConfig, SqPollConfig, RING_FD_TABLE,
+    submit_linked_chain, submit_sqe, write_fixed, ChainError, ChainFuture, FixedFd, IoPollConfig,
+    IoStrategy, LinkedChain, NapiConfig, RingConfig, SqPollConfig, RING_FD_TABLE,
 };
 
 // Executor and task system.

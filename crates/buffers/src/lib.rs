@@ -14,7 +14,9 @@ pub mod waiting;
 
 pub use aligned::{AlignedBuffer, MmapRegion};
 pub use fixed::FixedBufferPool;
-pub use pool::{acquire_buf, BufferPool, BufferRef, FixedBufSlice, OwnedBuf, SharedBufferPool};
+pub use pool::{
+    acquire_buf, BufferPool, BufferRef, FixedBuf, FixedBufSlice, OwnedBuf, SharedBufferPool,
+};
 pub use provided::{DetachedBuf, ProvidedBufRef, ProvidedBufRing};
 pub use waiting::{AcquireFuture, SharedWaitingPool, WaitingBufferPool};
 
