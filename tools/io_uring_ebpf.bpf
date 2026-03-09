@@ -1,0 +1,17 @@
+tracepoint:io_uring:io_uring_submit_req {
+  $ud = args->user_data;
+  $optype = ($ud >> 56) & 0xFF;
+  $bufidx = ($ud >> 40) & 0xFFFF;
+  $taskid = $ud & 0xFFFFFFFFFF;
+  $op    = ($ud >> 56) & 0xFF;       /* Top 8 bits: OpType */
+  $slot  = ($ud >> 32) & 0xFFFFFF;   /* Next 24 bits: SlotIdx */
+  $gen   = $ud & 0xFFFFFFFF;         /* Bottom 32 bits: Generation */
+  $op_name = "UNKNOWN";
+
+  /* 2. Map values to strings */
+  if ($op == 0) { $op_name = "IO"; }
+  if ($op == 1) { $op_name = "TIMEOUT"; }
+  if ($op == 2) { $op_name = "MSG"; }
+  if ($op == 3) { $op_name = "FUTEX_W"; }
+  printf("[op: %-12s] sqpoll=%-5s | direct=%-5s | taskid=%-15lu | op_type: %-10s | slot: %-6d gen: %-8d\n", str(args->op_str), args->sq_thread ? "true" : "false", (args->flags & 1) ? "true" : "false", $taskid, $op_name, $slot, $gen);
+}

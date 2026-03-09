@@ -1,0 +1,54 @@
+BEGIN {
+  printf("%-8s %-16s %-12s %s\n", "PID", "COMM", "EVENT", "DETAILS");
+  @modes[1] = "NATIVE";
+  @modes[2] = "COPY";
+  @modes[4] = "ZEROCOPY";
+}
+
+/* 1. Track Socket Creation */
+kprobe:xsk_create {
+  printf("%-8d %-16s %-12s protocol=%d\n", pid, comm, "XSK_OPEN", (int32)arg2);
+}
+
+/* 2. Track UMEM - Using uptr() to safely read user-space memory */
+kprobe:xsk_setsockopt /arg2 == 4/ {
+  $reg = (uint64)arg3;
+  $len = *uptr((uint64*)($reg + 8));
+  $chunk = *uptr((uint32*)($reg + 16));
+  printf("%-8d %-16s %-12s size=%luMB chunk=%u\n", pid, comm, "UMEM_REG", $len >> 20, $chunk);
+}
+
+/* 3. Track Bind - See if you requested ZC but got COPY */
+kprobe:xsk_bind {
+  $f = *(uint16*)(arg1 + 2);
+  $idx = *(uint32*)(arg1 + 4);
+  $q = *(uint32*)(arg1 + 8);
+  $m = @modes[(int64)($f & 0x7)];
+  printf("%-8d %-16s %-12s if=%u qid=%u mode=%s (0x%x)\n",
+         pid, comm, "XSK_BIND", $idx, $q, ($m != "") ? $m : "AUTO", $f);
+}
+
+/* 4. Track Packet Drops - Critical for AF_XDP debugging */
+kprobe:xsk_generic_rcv {
+  @rx_pkts[comm] = count();
+}
+
+kprobe:xsk_consume_skb {
+  printf("%-8d %-16s %-12s Packet dropped (Ring full? No fill descriptors?)\n", pid, comm, "DROP");
+}
+
+/* 5. Track Wakeups - Are we hitting the kernel too often? */
+kprobe:xsk_set_rx_need_wakeup {
+  @wakeups[comm] = count();
+}
+
+kprobe:xsk_release {
+  printf("%-8d %-16s %-12s Socket closed\n", pid, comm, "XSK_CLOSE");
+}
+
+END {
+  printf("\n--- Statistics ---\n");
+  print(@rx_pkts);
+  print(@wakeups);
+  clear(@modes); clear(@rx_pkts); clear(@wakeups);
+}
