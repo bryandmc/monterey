@@ -1,7 +1,4 @@
-//! Task representation and state.
-
-use std::future::Future;
-use std::pin::Pin;
+//! Task types and state.
 
 /// Unique identifier for a task within an executor.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -16,13 +13,4 @@ pub enum TaskState {
     Waiting,
     /// The task's future returned `Poll::Ready` — it is complete.
     Complete,
-}
-
-/// A pinned, boxed future representing one unit of async work.
-pub struct Task {
-    pub id: TaskId,
-    pub future: Pin<Box<dyn Future<Output = ()> + 'static>>,
-    pub state: TaskState,
-    /// Scheduling priority (sticky — preserved across wake cycles).
-    pub priority: usize,
 }

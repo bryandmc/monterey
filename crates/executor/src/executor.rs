@@ -1,10 +1,13 @@
 //! Core executor: task storage, wake dispatch, and the run loop.
 
-use slab::Slab;
+use std::ptr::NonNull;
 use std::task::Context;
 
-use crate::scheduler::{Scheduler, PRIORITY_NORMAL};
-use crate::task::{Task, TaskId, TaskState};
+use slab::Slab;
+
+use crate::raw_task::{RawTask, TaskHeader};
+use crate::scheduler::{Scheduler, PRIORITY_IDLE, PRIORITY_NORMAL};
+use crate::task::{TaskId, TaskState};
 use crate::typed_msg::TypedEnvelope;
 use crate::waker::{create_waker, CURRENT_TASK_ID, PENDING_WAKES};
 
@@ -14,9 +17,14 @@ use crate::waker::{create_waker, CURRENT_TASK_ID, PENDING_WAKES};
 /// to the `Scheduler` — the executor doesn't know or care which task comes next.
 pub struct Executor {
     pub(crate) core_id: usize,
-    pub(crate) tasks: Slab<Task>,
+    pub(crate) tasks: Slab<NonNull<TaskHeader>>,
     pub(crate) scheduler: Box<dyn Scheduler>,
     pub(crate) task_count: usize,
+    /// LIFO slot: cache-hot task from the most recent I/O completion.
+    /// Checked before the scheduler queue in `run_ready()`.
+    /// Stores `(TaskId, priority)` so displaced tasks can be enqueued
+    /// without borrowing the task slab.
+    lifo_slot: Option<(TaskId, usize)>,
     /// Handler for application-level cross-core messages (64-bit payloads).
     pub(crate) app_message_handler: Option<Box<dyn Fn(u64)>>,
     /// Handler for typed cross-core messages ([`TypedEnvelope`] payloads).
@@ -32,10 +40,44 @@ impl Executor {
             tasks: Slab::new(),
             scheduler,
             task_count: 0,
+            lifo_slot: None,
             app_message_handler: None,
             typed_message_handler: None,
             shutdown: false,
         }
+    }
+
+    /// Place a task in the LIFO slot (cache-hot scheduling) or enqueue to
+    /// the scheduler. IDLE-priority tasks bypass the slot to prevent background
+    /// work from preempting I/O completions.
+    fn enqueue_or_lifo(&mut self, task_id: TaskId, priority: usize) {
+        if priority >= PRIORITY_IDLE {
+            self.scheduler.enqueue_at(task_id, priority);
+            return;
+        }
+        if let Some((displaced_id, displaced_priority)) =
+            self.lifo_slot.replace((task_id, priority))
+        {
+            self.scheduler.enqueue_at(displaced_id, displaced_priority);
+        }
+    }
+
+    /// Access the header of a task by slab index.
+    #[inline]
+    #[cfg(test)]
+    fn header(&self, idx: usize) -> &TaskHeader {
+        // SAFETY: single-threaded, pointer is valid while in the slab.
+        unsafe { self.tasks[idx].as_ref() }
+    }
+
+    /// Access the header of a task mutably by slab index.
+    ///
+    /// # Safety
+    /// The pointer in the slab must be valid (always true while the entry exists).
+    #[inline]
+    fn header_mut(&mut self, idx: usize) -> &mut TaskHeader {
+        // SAFETY: single-threaded, pointer is valid while in the slab.
+        unsafe { self.tasks[idx].as_mut() }
     }
 
     /// Spawn a task on this core at the given priority. Returns its `TaskId`.
@@ -44,13 +86,9 @@ impl Executor {
         F: std::future::Future<Output = ()> + 'static,
     {
         let id = TaskId(self.tasks.vacant_key());
-        let task = Task {
-            id,
-            future: Box::pin(future),
-            state: TaskState::Ready,
-            priority,
-        };
-        self.tasks.insert(task);
+        let waker = create_waker(id);
+        let ptr = RawTask::allocate(future, priority as u8, waker);
+        self.tasks.insert(ptr);
         self.scheduler.enqueue_at(id, priority);
         self.task_count += 1;
         id
@@ -68,13 +106,19 @@ impl Executor {
     ///
     /// Re-enqueues at the task's stored priority (sticky scheduling).
     pub fn wake(&mut self, task_id: TaskId) {
-        if let Some(task) = self.tasks.get_mut(task_id.0) {
-            if task.state == TaskState::Waiting {
-                task.state = TaskState::Ready;
-                self.scheduler.enqueue_at(task_id, task.priority);
+        let priority = match self.tasks.get(task_id.0) {
+            Some(ptr) => {
+                // SAFETY: single-threaded, pointer is valid.
+                let header = unsafe { ptr.as_ref() };
+                if header.state != TaskState::Waiting {
+                    return;
+                }
+                header.priority as usize
             }
-            // Already Ready or Complete — no action needed.
-        }
+            None => return,
+        };
+        self.header_mut(task_id.0).state = TaskState::Ready;
+        self.enqueue_or_lifo(task_id, priority);
     }
 
     /// Handle a cross-core MSG_RING CQE.
@@ -152,7 +196,7 @@ impl Executor {
 
     /// True when no tasks are ready to poll.
     pub fn is_idle(&self) -> bool {
-        self.scheduler.is_empty()
+        self.lifo_slot.is_none() && self.scheduler.is_empty()
     }
 
     pub fn task_count(&self) -> usize {
@@ -167,15 +211,22 @@ impl Executor {
     pub fn drain_spawn_queue(&mut self) {
         crate::SPAWN_QUEUE.with(|q| {
             for entry in q.borrow_mut().drain(..) {
+                // Extract data and suppress SpawnEntry::Drop (we're
+                // transferring ownership of the RawTask to the slab).
+                let ptr = entry.ptr;
+                let priority = entry.priority;
+                std::mem::forget(entry);
+
                 let id = TaskId(self.tasks.vacant_key());
-                let task = Task {
-                    id,
-                    future: entry.future,
-                    state: TaskState::Ready,
-                    priority: entry.priority,
-                };
-                self.tasks.insert(task);
-                self.scheduler.enqueue_at(id, entry.priority);
+                let waker = create_waker(id);
+                // Patch the placeholder waker with the real one now that we
+                // know the TaskId/slab index.
+                // SAFETY: ptr is valid, single-threaded.
+                unsafe {
+                    (*ptr.as_ptr()).waker = waker;
+                }
+                self.tasks.insert(ptr);
+                self.scheduler.enqueue_at(id, priority);
                 self.task_count += 1;
             }
         });
@@ -190,13 +241,18 @@ impl Executor {
             // SAFETY: single-threaded, no concurrent access.
             let queue = unsafe { &mut *q.get() };
             while let Some(task_id) = queue.pop_front() {
-                if let Some(task) = self.tasks.get_mut(task_id.0) {
-                    if task.state == TaskState::Waiting {
-                        task.state = TaskState::Ready;
-                        self.scheduler.enqueue_at(task_id, task.priority);
+                let priority = match self.tasks.get(task_id.0) {
+                    Some(ptr) => {
+                        let header = unsafe { ptr.as_ref() };
+                        if header.state != TaskState::Waiting {
+                            continue;
+                        }
+                        header.priority as usize
                     }
-                    // Ready or Complete → no action.
-                }
+                    None => continue,
+                };
+                self.header_mut(task_id.0).state = TaskState::Ready;
+                self.enqueue_or_lifo(task_id, priority);
             }
         });
     }
@@ -211,33 +267,45 @@ impl Executor {
     pub fn run_ready(&mut self) {
         self.drain_pending_wakes();
 
-        while let Some(task_id) = self.scheduler.next() {
+        loop {
+            // Check LIFO slot first (cache-hot from recent I/O completion),
+            // then fall back to the scheduler queue.
+            let task_id = match self.lifo_slot.take() {
+                Some((id, _)) => id,
+                None => match self.scheduler.next() {
+                    Some(id) => id,
+                    None => break,
+                },
+            };
+
             // The task may no longer exist (e.g., completed and removed by a
             // previous iteration). Skip silently.
             if !self.tasks.contains(task_id.0) {
                 continue;
             }
 
-            {
-                let task = &mut self.tasks[task_id.0];
-                let waker = create_waker(task_id);
-                let mut cx = Context::from_waker(&waker);
+            let ptr = self.tasks[task_id.0];
+            // SAFETY: single-threaded, pointer is valid while in the slab.
+            let header = unsafe { ptr.as_ref() };
+            let mut cx = Context::from_waker(&header.waker);
 
-                CURRENT_TASK_ID.with(|id| id.set(task_id.0));
-                let poll_result = task.future.as_mut().poll(&mut cx);
-                CURRENT_TASK_ID.with(|id| id.set(usize::MAX));
+            CURRENT_TASK_ID.with(|id| id.set(task_id.0));
+            // SAFETY: vtable.poll is safe to call with this pointer.
+            let poll_result = unsafe { (header.vtable.poll)(ptr, &mut cx) };
+            CURRENT_TASK_ID.with(|id| id.set(usize::MAX));
 
-                match poll_result {
-                    std::task::Poll::Pending => {
-                        task.state = TaskState::Waiting;
-                    }
-                    std::task::Poll::Ready(()) => {
-                        // Task completed — remove it.
-                        self.scheduler.on_complete(task_id);
-                        self.tasks.remove(task_id.0);
-                        self.task_count -= 1;
-                        // Don't access `task` again — it has been removed.
-                    }
+            match poll_result {
+                std::task::Poll::Pending => {
+                    // SAFETY: single-threaded, pointer is valid.
+                    unsafe { (*ptr.as_ptr()).state = TaskState::Waiting };
+                }
+                std::task::Poll::Ready(()) => {
+                    // Task completed — remove from slab, then drop the allocation.
+                    self.scheduler.on_complete(task_id);
+                    self.tasks.remove(task_id.0);
+                    self.task_count -= 1;
+                    // SAFETY: we own the allocation, remove it from slab first.
+                    unsafe { (header.vtable.drop)(ptr) };
                 }
             }
 
@@ -246,6 +314,21 @@ impl Executor {
             // in the same turn.
             self.drain_pending_wakes();
         }
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        for (_, ptr) in self.tasks.iter() {
+            // SAFETY: each pointer is a valid RawTask allocation.
+            unsafe {
+                let header = ptr.as_ref();
+                (header.vtable.drop)(*ptr);
+            }
+        }
+        // Clear the slab so it doesn't try to drop NonNull pointers
+        // (which are Copy and have no Drop, but we don't want stale entries).
+        self.tasks.clear();
     }
 }
 
@@ -282,9 +365,9 @@ mod tests {
         let id = exec.spawn(std::future::pending::<()>());
         // Task starts as Ready (enqueued by spawn).
         // Simulate running it once so it becomes Waiting.
-        exec.tasks[id.0].state = TaskState::Waiting;
+        exec.header_mut(id.0).state = TaskState::Waiting;
         exec.wake(id);
-        assert_eq!(exec.tasks[id.0].state, TaskState::Ready);
+        assert_eq!(exec.header(id.0).state, TaskState::Ready);
     }
 
     #[test]

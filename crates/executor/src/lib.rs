@@ -7,6 +7,7 @@
 
 pub mod core_thread;
 pub mod executor;
+pub(crate) mod raw_task;
 pub mod scheduler;
 pub mod spawn;
 pub mod spawn_on;
@@ -22,7 +23,7 @@ pub use scheduler::{
 };
 pub use spawn::{spawn, spawn_background, spawn_with_priority, yield_now, JoinHandle};
 pub use spawn_on::{spawn_on, spawn_on_with_priority, RemoteJoinHandle};
-pub use task::{Task, TaskId, TaskState};
+pub use task::{TaskId, TaskState};
 pub use waker::{
     create_waker, drain_external_wakes, init_external_wake_arrays, CURRENT_TASK_ID, EXTERNAL_WAKES,
     WAKE_EVENTFDS,
@@ -38,10 +39,22 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Entry in the thread-local spawn queue: a future paired with its scheduling priority.
+/// Entry in the thread-local spawn queue: a task pointer paired with its scheduling priority.
 pub struct SpawnEntry {
-    pub future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
-    pub priority: usize,
+    pub(crate) ptr: std::ptr::NonNull<raw_task::TaskHeader>,
+    pub(crate) priority: usize,
+}
+
+impl Drop for SpawnEntry {
+    fn drop(&mut self) {
+        // If the spawn queue is abandoned (e.g., core shutdown before drain),
+        // drop the task allocation to avoid leaking.
+        // SAFETY: ptr is a valid RawTask allocation.
+        unsafe {
+            let header = self.ptr.as_ref();
+            (header.vtable.drop)(self.ptr);
+        }
+    }
 }
 
 thread_local! {

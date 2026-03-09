@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use crate::raw_task::RawTask;
 use crate::scheduler::{PRIORITY_IDLE, PRIORITY_NORMAL};
 use crate::SPAWN_QUEUE;
 
@@ -111,11 +112,12 @@ where
         state,
     };
 
+    // Allocate with a placeholder (noop) waker — the real waker is patched
+    // by drain_spawn_queue() once the TaskId/slab index is known.
+    let ptr = RawTask::allocate(wrapper, priority as u8, Waker::noop().clone());
+
     SPAWN_QUEUE.with(|q| {
-        q.borrow_mut().push(crate::SpawnEntry {
-            future: Box::pin(wrapper),
-            priority,
-        });
+        q.borrow_mut().push(crate::SpawnEntry { ptr, priority });
     });
 
     handle
