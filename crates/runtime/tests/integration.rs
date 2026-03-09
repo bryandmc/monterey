@@ -1364,12 +1364,14 @@ fn buffer_pool_exhaustion_waits() {
     let data = b"pool exhaustion test data padding!"; // 33 bytes
     std::fs::write(&path, data).unwrap();
 
-    let mut config = RuntimeConfig::default();
-    config.buffers = BufferConfig {
-        fixed_count: 4,
-        fixed_buf_size: 4096,
-        alignment: 4096,
-        ..BufferConfig::default()
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            fixed_count: 4,
+            fixed_buf_size: 4096,
+            alignment: 4096,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
     };
 
     run_async_test_with_config(config, move || {

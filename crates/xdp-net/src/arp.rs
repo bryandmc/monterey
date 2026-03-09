@@ -27,6 +27,7 @@ struct PendingArp {
 }
 
 /// ARP cache with async resolution support.
+#[derive(Default)]
 pub struct ArpCache {
     entries: HashMap<Ipv4Addr, ArpEntry>,
     pending: HashMap<Ipv4Addr, PendingArp>,
@@ -34,10 +35,7 @@ pub struct ArpCache {
 
 impl ArpCache {
     pub fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-            pending: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Look up a cached MAC for the given IP. Returns `None` if not cached or expired.

@@ -347,12 +347,9 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("/dev/ng0n1"));
 
     // Skip if the device doesn't exist or isn't accessible (e.g. needs sudo).
-    match std::fs::File::open(&dev_path) {
-        Err(e) => {
-            println!("Skipping nvme_latency: {} ({})", dev_path.display(), e);
-            return;
-        }
-        Ok(_) => {}
+    if let Err(e) = std::fs::File::open(&dev_path) {
+        println!("Skipping nvme_latency: {} ({})", dev_path.display(), e);
+        return;
     }
 
     println!("nvme_latency — QD=1 latency: IOPOLL vs interrupt-driven");

@@ -193,8 +193,8 @@ fn print_udp_table(results: &[BenchResult]) {
             .map(|b| format!("{b}B"))
             .unwrap_or("-".into());
         if has_latency {
-            let p50 = r.p50_ns.map(|v| format_latency(v)).unwrap_or("-".into());
-            let p99 = r.p99_ns.map(|v| format_latency(v)).unwrap_or("-".into());
+            let p50 = r.p50_ns.map(format_latency).unwrap_or("-".into());
+            let p99 = r.p99_ns.map(format_latency).unwrap_or("-".into());
             println!(
                 "{:<24}{:>12}{:>10}{:>14.1}{:>14}{:>12}{:>12}{:>12}",
                 r.name, pkts, pkt_size, r.ns_per_op, pps, mbps, p50, p99,
@@ -666,9 +666,8 @@ async fn bench_kernel_throughput(size: usize) -> BenchResult {
     let start = Instant::now();
     let measure_end = start + Duration::from_secs(MEASURE_SECS);
     while Instant::now() < measure_end {
-        match monterey::timeout(Duration::from_millis(100), recv_from(fd, &mut buf)).await {
-            Ok(Ok(_)) => count += 1,
-            _ => {}
+        if let Ok(Ok(_)) = monterey::timeout(Duration::from_millis(100), recv_from(fd, &mut buf)).await {
+            count += 1;
         }
     }
     let elapsed = start.elapsed();

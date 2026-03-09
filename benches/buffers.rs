@@ -145,10 +145,10 @@ async fn do_recv_prealloc(fd: FixedFd, buf: &mut [u8]) -> std::io::Result<usize>
 // ── Low-level read helpers ───────────────────────────────────────────────────
 
 /// Read with IORING_OP_READ (kernel pins pages each I/O).
-async fn do_read_regular(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize> {
+async fn do_read_regular(fd: FixedFd, buf: &mut OwnedBuf) -> std::io::Result<usize> {
     let sqe = io_uring::opcode::Read::new(
         io_uring::types::Fixed(fd.index()),
-        buf.as_ptr(),
+        buf.as_mut_ptr(),
         buf.capacity() as u32,
     )
     .offset(0)
@@ -158,10 +158,10 @@ async fn do_read_regular(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize> 
 }
 
 /// Read with IORING_OP_READ_FIXED (pre-pinned registered buffer).
-async fn do_read_fixed(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize> {
+async fn do_read_fixed(fd: FixedFd, buf: &mut OwnedBuf) -> std::io::Result<usize> {
     let sqe = io_uring::opcode::ReadFixed::new(
         io_uring::types::Fixed(fd.index()),
-        buf.as_ptr(),
+        buf.as_mut_ptr(),
         buf.capacity() as u32,
         buf.index(),
     )
@@ -323,7 +323,7 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
     // Write via main ring (IOPOLL disabled).
     let sqe = io_uring::opcode::WriteFixed::new(
         io_uring::types::Fixed(fd.index()),
-        buf.as_ptr() as *const u8,
+        buf.as_ptr(),
         buf.capacity() as u32,
         buf.index(),
     )
@@ -341,17 +341,17 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
 
 async fn bench_read_regular(fd: FixedFd) -> BenchResult {
     let pool = current_buf_pool();
-    let buf = acquire_buf(&pool).expect("acquire buf for read_regular");
+    let mut buf = acquire_buf(&pool).expect("acquire buf for read_regular");
 
     let warmup = READ_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        do_read_regular(fd, &buf).await.unwrap();
+        do_read_regular(fd, &mut buf).await.unwrap();
     }
 
     let mut rec = LatencyRecorder::with_capacity(READ_ITERS as usize);
     for _ in 0..READ_ITERS {
         let t0 = Instant::now();
-        do_read_regular(fd, &buf).await.unwrap();
+        do_read_regular(fd, &mut buf).await.unwrap();
         rec.record(t0.elapsed().as_nanos() as u64);
     }
 
@@ -360,17 +360,17 @@ async fn bench_read_regular(fd: FixedFd) -> BenchResult {
 
 async fn bench_read_fixed(fd: FixedFd) -> BenchResult {
     let pool = current_buf_pool();
-    let buf = acquire_buf(&pool).expect("acquire buf for read_fixed");
+    let mut buf = acquire_buf(&pool).expect("acquire buf for read_fixed");
 
     let warmup = READ_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        do_read_fixed(fd, &buf).await.unwrap();
+        do_read_fixed(fd, &mut buf).await.unwrap();
     }
 
     let mut rec = LatencyRecorder::with_capacity(READ_ITERS as usize);
     for _ in 0..READ_ITERS {
         let t0 = Instant::now();
-        do_read_fixed(fd, &buf).await.unwrap();
+        do_read_fixed(fd, &mut buf).await.unwrap();
         rec.record(t0.elapsed().as_nanos() as u64);
     }
 

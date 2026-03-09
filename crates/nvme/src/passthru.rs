@@ -90,6 +90,7 @@ pub async fn nvme_passthru(
 }
 
 /// Submit an NVMe admin passthrough command (e.g., Identify, Get Log Page).
+#[allow(dead_code)]
 pub(crate) async fn nvme_admin_passthru(
     fd: FixedFd,
     cmd: NvmeCommand,

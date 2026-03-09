@@ -251,6 +251,7 @@ impl<'a> ArpPacket<'a> {
 ///
 /// Returns the total frame length (Eth + IP + UDP + payload).
 /// `buf` must be large enough (ETH_HEADER_LEN + IPV4_HEADER_LEN + UDP_HEADER_LEN + payload.len()).
+#[allow(clippy::too_many_arguments)]
 pub fn write_udp_frame(
     buf: &mut [u8],
     src_mac: &MacAddr,
@@ -311,6 +312,7 @@ pub fn write_udp_frame(
     total_len
 }
 
+#[allow(clippy::too_many_arguments)]
 /// Write a complete ARP/Ethernet frame into `buf`.
 ///
 /// Returns the total frame length.

@@ -44,7 +44,7 @@ impl IoChain {
     pub fn write_fixed(self, fd: FixedFd, offset: u64, buf: &OwnedBuf, len: u32) -> Self {
         let sqe = io_uring::opcode::WriteFixed::new(
             io_uring::types::Fixed(fd.index()),
-            buf.as_ptr() as *const u8,
+            buf.as_ptr(),
             len,
             buf.index(),
         )

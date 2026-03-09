@@ -116,6 +116,11 @@ impl Umem {
         self.frame_count as usize * self.frame_size as usize
     }
 
+    /// Returns true if the UMEM region has zero size.
+    pub fn is_empty(&self) -> bool {
+        self.frame_count == 0
+    }
+
     /// Frame size in bytes.
     pub fn frame_size(&self) -> u32 {
         self.frame_size

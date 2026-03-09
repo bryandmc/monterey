@@ -277,7 +277,7 @@ pub async fn write_direct(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Resul
 
         let sqe = io_uring::opcode::WriteFixed::new(
             io_uring::types::Fixed(fd.index()),
-            buf.as_ptr() as *const u8,
+            buf.as_ptr(),
             buf.capacity() as u32,
             buf.index(),
         )

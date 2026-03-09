@@ -180,11 +180,7 @@ impl RecvBundleStream {
                 let buf_size = ring.buf_size();
 
                 // Compute how many consecutive buffers this CQE consumed.
-                let n_bufs = if total_len == 0 {
-                    0
-                } else {
-                    (total_len + buf_size - 1) / buf_size
-                };
+                let n_bufs = total_len.div_ceil(buf_size);
 
                 let mut bufs = Vec::with_capacity(n_bufs);
                 let mut remaining = total_len;
@@ -233,11 +229,7 @@ pub async fn recv_bundle_once(
     let ring = monterey_reactor::current_provided_ring();
     let buf_size = ring.buf_size();
 
-    let n_bufs = if total_len == 0 {
-        0
-    } else {
-        (total_len + buf_size - 1) / buf_size
-    };
+    let n_bufs = total_len.div_ceil(buf_size);
 
     let mut bufs = Vec::with_capacity(n_bufs);
     let mut remaining = total_len;

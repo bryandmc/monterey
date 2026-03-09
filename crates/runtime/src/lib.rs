@@ -385,7 +385,7 @@ impl Runtime {
             let buffers = config.buffers.clone();
 
             // Wrap the user's init_fn to also spawn the eventfd reader task.
-            let user_init = config.init_fn.as_ref().map(|f| Arc::clone(f));
+            let user_init = config.init_fn.as_ref().map(Arc::clone);
             let init_fn = {
                 Box::new(move || {
                     // Spawn the eventfd reader task for external wake support.

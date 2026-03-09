@@ -210,7 +210,7 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
 
     let sqe = io_uring::opcode::WriteFixed::new(
         io_uring::types::Fixed(fd.index()),
-        buf.as_ptr() as *const u8,
+        buf.as_ptr(),
         4096,
         buf.index(),
     )
@@ -228,10 +228,10 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
 
 // ── direct_read_4k: O_DIRECT ReadFixed through main ring ────────────────────
 
-async fn do_read_fixed_4k(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize> {
+async fn do_read_fixed_4k(fd: FixedFd, buf: &mut OwnedBuf) -> std::io::Result<usize> {
     let sqe = io_uring::opcode::ReadFixed::new(
         io_uring::types::Fixed(fd.index()),
-        buf.as_ptr(),
+        buf.as_mut_ptr(),
         4096,
         buf.index(),
     )
@@ -243,17 +243,17 @@ async fn do_read_fixed_4k(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<usize>
 
 async fn bench_direct_read_4k(fd: FixedFd, prefix: &str) -> BenchResult {
     let pool = current_buf_pool();
-    let buf = acquire_buf(&pool).expect("acquire buf for direct read");
+    let mut buf = acquire_buf(&pool).expect("acquire buf for direct read");
 
     let warmup = DIRECT_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        do_read_fixed_4k(fd, &buf).await.unwrap();
+        do_read_fixed_4k(fd, &mut buf).await.unwrap();
     }
 
     let mut rec = LatencyRecorder::with_capacity(DIRECT_ITERS as usize);
     for _ in 0..DIRECT_ITERS {
         let t0 = Instant::now();
-        do_read_fixed_4k(fd, &buf).await.unwrap();
+        do_read_fixed_4k(fd, &mut buf).await.unwrap();
         rec.record(t0.elapsed().as_nanos() as u64);
     }
 
@@ -265,7 +265,7 @@ async fn bench_direct_read_4k(fd: FixedFd, prefix: &str) -> BenchResult {
 async fn do_write_fixed_4k(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<()> {
     let sqe = io_uring::opcode::WriteFixed::new(
         io_uring::types::Fixed(fd.index()),
-        buf.as_ptr() as *const u8,
+        buf.as_ptr(),
         4096,
         buf.index(),
     )
