@@ -16,6 +16,7 @@ struct Inner<T> {
     queue: VecDeque<T>,
     recv_waker: Option<Waker>,
     closed: bool,
+    receiver_dropped: bool,
     sender_count: usize,
 }
 
@@ -33,6 +34,7 @@ pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
         queue: VecDeque::new(),
         recv_waker: None,
         closed: false,
+        receiver_dropped: false,
         sender_count: 1,
     }));
     (
@@ -72,10 +74,10 @@ impl<T> Drop for UnboundedSender<T> {
 }
 
 impl<T> UnboundedSender<T> {
-    /// Send a value. Never suspends. Returns `Err` only if receiver is dropped.
+    /// Send a value. Never suspends. Returns `Err` if the receiver is dropped.
     pub fn send(&self, value: T) -> Result<(), SendError<T>> {
         let mut inner = self.inner.borrow_mut();
-        if inner.closed {
+        if inner.closed || inner.receiver_dropped {
             return Err(SendError(value));
         }
         inner.queue.push_back(value);
@@ -87,6 +89,11 @@ impl<T> UnboundedSender<T> {
 }
 
 impl<T> UnboundedSender<T> {
+    /// Returns true if the receiver has been dropped and this channel is closed.
+    pub fn is_closed(&self) -> bool {
+        self.inner.borrow().receiver_dropped
+    }
+
     /// Returns the number of messages currently in the channel.
     pub fn len(&self) -> usize {
         self.inner.borrow().queue.len()
@@ -102,6 +109,12 @@ impl<T> UnboundedSender<T> {
 
 pub struct UnboundedReceiver<T> {
     inner: Rc<RefCell<Inner<T>>>,
+}
+
+impl<T> Drop for UnboundedReceiver<T> {
+    fn drop(&mut self) {
+        self.inner.borrow_mut().receiver_dropped = true;
+    }
 }
 
 impl<T: 'static> UnboundedReceiver<T> {
@@ -199,10 +212,12 @@ mod tests {
 
     #[test]
     fn unbounded_send_after_recv_dropped() {
-        // Dropping receiver does NOT close the channel from sender's perspective.
+        // Dropping receiver closes the channel from sender's perspective.
         let (tx, rx) = unbounded::<i32>();
+        assert!(!tx.is_closed());
         drop(rx);
-        assert!(tx.send(1).is_ok());
+        assert!(tx.is_closed());
+        assert!(tx.send(1).is_err());
     }
 
     #[test]
