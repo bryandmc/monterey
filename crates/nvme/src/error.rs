@@ -35,6 +35,12 @@ pub enum NvmeError {
         size: usize,
         required: usize,
     },
+
+    /// Compare and Write command failed: on-disk data did not match expected.
+    CompareFailure,
+
+    /// Buffer is too small for the requested operation.
+    BufferTooSmall { needed: usize, provided: usize },
 }
 
 impl NvmeError {
@@ -43,6 +49,8 @@ impl NvmeError {
         match self {
             Self::CommandError { dnr, .. } => !dnr,
             Self::NoBufferAvailable => true,
+            Self::CompareFailure => false,
+            Self::BufferTooSmall { .. } => false,
             _ => false,
         }
     }
@@ -103,6 +111,16 @@ impl std::fmt::Display for NvmeError {
                     f,
                     "misaligned: addr={:#x} size={} required={}",
                     addr, size, required
+                )
+            }
+            Self::CompareFailure => {
+                write!(f, "compare and write: on-disk data did not match expected")
+            }
+            Self::BufferTooSmall { needed, provided } => {
+                write!(
+                    f,
+                    "buffer too small: needed {} bytes, provided {}",
+                    needed, provided
                 )
             }
         }

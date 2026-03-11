@@ -25,6 +25,10 @@ pub struct NvmeDeviceParams {
 
     /// Volatile Write Cache present and enabled.
     pub vwc_enabled: bool,
+
+    /// Atomic Write Unit Power Fail in LBAs (0-based, so actual unit = awupf + 1).
+    /// 0 means the device guarantees single-LBA atomicity only.
+    pub awupf: u16,
 }
 
 impl NvmeDeviceParams {
@@ -105,7 +109,29 @@ impl NvmeDeviceParams {
             ns_size,
             num_io_queues: 1,
             vwc_enabled: false,
+            awupf: 0,
         }
+    }
+
+    /// Apply fields from a 4096-byte Identify Controller response.
+    ///
+    /// Extracts MDTS (byte 77), VWC (byte 525 bit 0), and AWUPF (bytes 520-521).
+    /// Call this after `from_identify_namespace` to override conservative defaults.
+    pub fn apply_identify_controller(&mut self, data: &[u8; 4096]) {
+        // MDTS — Maximum Data Transfer Size (byte 77).
+        // Value is in units of 2^N * MPSMIN (4KiB). 0 = no limit reported.
+        let mdts_raw = data[77];
+        if mdts_raw > 0 {
+            // Cap at 24 to avoid overflow (16 MiB is more than generous).
+            let shift = (mdts_raw as u32).min(24);
+            self.mdts = (1usize << shift) * 4096;
+        }
+
+        // AWUPF — Atomic Write Unit Power Fail (bytes 520-521, LE u16, 0-based).
+        self.awupf = u16::from_le_bytes([data[520], data[521]]);
+
+        // VWC — Volatile Write Cache (byte 525, bit 0).
+        self.vwc_enabled = data[525] & 1 != 0;
     }
 }
 
@@ -122,6 +148,7 @@ mod tests {
             ns_size: 1_000_000,
             num_io_queues: 4,
             vwc_enabled: true,
+            awupf: 0,
         }
     }
 
@@ -204,6 +231,44 @@ mod tests {
         params.noiob = 0;
         // Falls back to lba_size when noiob is 0.
         assert_eq!(params.optimal_io_bytes(), 4096);
+    }
+
+    #[test]
+    fn apply_identify_controller_sets_fields() {
+        let mut params = test_params();
+        let mut ctrl_data = [0u8; 4096];
+
+        // MDTS at byte 77: value 5 → (1 << 5) * 4096 = 131072 = 128 KiB
+        ctrl_data[77] = 5;
+        // AWUPF at bytes 520-521: value 7 (LE u16)
+        ctrl_data[520] = 7;
+        ctrl_data[521] = 0;
+        // VWC at byte 525, bit 0
+        ctrl_data[525] = 0x01;
+
+        params.apply_identify_controller(&ctrl_data);
+        assert_eq!(params.mdts, (1 << 5) * 4096);
+        assert_eq!(params.awupf, 7);
+        assert!(params.vwc_enabled);
+    }
+
+    #[test]
+    fn apply_identify_controller_mdts_zero_keeps_default() {
+        let mut params = test_params();
+        let ctrl_data = [0u8; 4096]; // mdts=0 → keep default
+
+        params.apply_identify_controller(&ctrl_data);
+        assert_eq!(params.mdts, 128 * 1024); // unchanged
+    }
+
+    #[test]
+    fn apply_identify_controller_vwc_disabled() {
+        let mut params = test_params();
+        let mut ctrl_data = [0u8; 4096];
+        ctrl_data[525] = 0x00; // VWC not present
+
+        params.apply_identify_controller(&ctrl_data);
+        assert!(!params.vwc_enabled);
     }
 
     #[test]

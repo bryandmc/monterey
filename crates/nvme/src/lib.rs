@@ -13,4 +13,9 @@ pub use command::NvmeCommand;
 pub use device::NvmeDevice;
 pub use error::NvmeError;
 pub use params::NvmeDeviceParams;
-pub use passthru::{nvme_flush, nvme_passthru, nvme_read, nvme_write, nvme_write_fua, NvmeResult};
+pub use passthru::{
+    nvme_compare_and_write, nvme_flush, nvme_passthru, nvme_read, nvme_reservation_acquire,
+    nvme_reservation_register, nvme_reservation_release, nvme_reservation_report, nvme_verify,
+    nvme_write, nvme_write_fua, nvme_write_fua_stream, nvme_write_stream, nvme_write_zeroes,
+    nvme_write_zeroes_dealloc, NvmeResult,
+};

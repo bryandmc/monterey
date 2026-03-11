@@ -95,6 +95,129 @@ impl NvmeCommand {
         }
     }
 
+    /// NVM Compare and Write command (opcode 0x05).
+    ///
+    /// Atomic compare-and-swap on `num_blocks` LBAs. The data buffer must
+    /// contain `[compare_data | write_data]` concatenated (2 * num_blocks * LBA size).
+    pub fn compare_and_write(nsid: u32, lba: u64, num_blocks: u16) -> Self {
+        Self {
+            opcode: 0x05,
+            nsid,
+            cdw10: lba as u32,
+            cdw11: (lba >> 32) as u32,
+            cdw12: (num_blocks - 1) as u32,
+            ..Self::zeroed()
+        }
+    }
+
+    /// NVM Write Zeroes command (opcode 0x08).
+    ///
+    /// Zero `num_blocks` LBAs without any data transfer.
+    pub fn write_zeroes(nsid: u32, lba: u64, num_blocks: u16) -> Self {
+        Self {
+            opcode: 0x08,
+            nsid,
+            cdw10: lba as u32,
+            cdw11: (lba >> 32) as u32,
+            cdw12: (num_blocks - 1) as u32,
+            ..Self::zeroed()
+        }
+    }
+
+    /// NVM Write Zeroes with deallocate hint (opcode 0x08, bit 25 set).
+    ///
+    /// Zeros the LBAs and hints the controller it may deallocate the blocks.
+    pub fn write_zeroes_dealloc(nsid: u32, lba: u64, num_blocks: u16) -> Self {
+        let mut cmd = Self::write_zeroes(nsid, lba, num_blocks);
+        cmd.cdw12 |= 1 << 25; // Deallocate bit
+        cmd
+    }
+
+    /// NVM Verify command (opcode 0x0C).
+    ///
+    /// Verify media integrity for `num_blocks` LBAs without data transfer.
+    pub fn verify(nsid: u32, lba: u64, num_blocks: u16) -> Self {
+        Self {
+            opcode: 0x0C,
+            nsid,
+            cdw10: lba as u32,
+            cdw11: (lba >> 32) as u32,
+            cdw12: (num_blocks - 1) as u32,
+            ..Self::zeroed()
+        }
+    }
+
+    /// NVM Write with Streams directive (opcode 0x01).
+    ///
+    /// Writes data with a stream ID for SSD-side data placement.
+    /// CDW12 bits 23:20 = 1 (Streams directive type), CDW13 = stream_id.
+    pub fn write_stream(nsid: u32, lba: u64, num_blocks: u16, stream_id: u16) -> Self {
+        Self {
+            opcode: 0x01,
+            nsid,
+            cdw10: lba as u32,
+            cdw11: (lba >> 32) as u32,
+            cdw12: (num_blocks - 1) as u32 | (1 << 20), // Directive type = Streams
+            cdw13: stream_id as u32,
+            ..Self::zeroed()
+        }
+    }
+
+    /// NVM Write FUA with Streams directive.
+    pub fn write_fua_stream(nsid: u32, lba: u64, num_blocks: u16, stream_id: u16) -> Self {
+        let mut cmd = Self::write_stream(nsid, lba, num_blocks, stream_id);
+        cmd.cdw12 |= 1 << 30; // FUA bit
+        cmd
+    }
+
+    /// Reservation Register command (opcode 0x0D).
+    ///
+    /// `action` in bits 2:0 of CDW10 (0=Register, 1=Unregister, 2=Replace).
+    pub fn reservation_register(nsid: u32, action: u8) -> Self {
+        Self {
+            opcode: 0x0D,
+            nsid,
+            cdw10: (action & 0x07) as u32,
+            ..Self::zeroed()
+        }
+    }
+
+    /// Reservation Report command (opcode 0x0E).
+    ///
+    /// `num_dwords` = number of dwords to return (size of report buffer / 4 - 1).
+    pub fn reservation_report(nsid: u32, num_dwords: u32) -> Self {
+        Self {
+            opcode: 0x0E,
+            nsid,
+            cdw10: num_dwords,
+            ..Self::zeroed()
+        }
+    }
+
+    /// Reservation Acquire command (opcode 0x11).
+    ///
+    /// `action` in bits 2:0, reservation `type_` in bits 15:8 of CDW10.
+    pub fn reservation_acquire(nsid: u32, action: u8, type_: u8) -> Self {
+        Self {
+            opcode: 0x11,
+            nsid,
+            cdw10: (action & 0x07) as u32 | ((type_ as u32) << 8),
+            ..Self::zeroed()
+        }
+    }
+
+    /// Reservation Release command (opcode 0x15).
+    ///
+    /// `action` in bits 2:0, reservation `type_` in bits 15:8 of CDW10.
+    pub fn reservation_release(nsid: u32, action: u8, type_: u8) -> Self {
+        Self {
+            opcode: 0x15,
+            nsid,
+            cdw10: (action & 0x07) as u32 | ((type_ as u32) << 8),
+            ..Self::zeroed()
+        }
+    }
+
     /// Identify Controller admin command.
     pub fn admin_identify_ctrl() -> Self {
         Self {
@@ -193,6 +316,87 @@ mod tests {
         assert_eq!(cmd.opcode, 0x06);
         assert_eq!(cmd.nsid, 0xFFFF_FFFF);
         assert_eq!(cmd.cdw10, 0x01);
+    }
+
+    #[test]
+    fn nvme_cmd_compare_and_write() {
+        let cmd = NvmeCommand::compare_and_write(1, 50, 4);
+        assert_eq!(cmd.opcode, 0x05);
+        assert_eq!(cmd.nsid, 1);
+        assert_eq!(cmd.cdw10, 50);
+        assert_eq!(cmd.cdw12, 3); // 4 - 1
+    }
+
+    #[test]
+    fn nvme_cmd_write_zeroes() {
+        let cmd = NvmeCommand::write_zeroes(1, 100, 8);
+        assert_eq!(cmd.opcode, 0x08);
+        assert_eq!(cmd.cdw10, 100);
+        assert_eq!(cmd.cdw12, 7); // 8 - 1
+        assert!(cmd.cdw12 & (1 << 25) == 0, "dealloc bit should not be set");
+    }
+
+    #[test]
+    fn nvme_cmd_write_zeroes_dealloc() {
+        let cmd = NvmeCommand::write_zeroes_dealloc(1, 100, 8);
+        assert_eq!(cmd.opcode, 0x08);
+        assert_eq!(cmd.cdw12 & 0xFFFF, 7); // 8 - 1
+        assert!(cmd.cdw12 & (1 << 25) != 0, "dealloc bit should be set");
+    }
+
+    #[test]
+    fn nvme_cmd_verify() {
+        let cmd = NvmeCommand::verify(1, 200, 16);
+        assert_eq!(cmd.opcode, 0x0C);
+        assert_eq!(cmd.cdw10, 200);
+        assert_eq!(cmd.cdw12, 15); // 16 - 1
+    }
+
+    #[test]
+    fn nvme_cmd_write_stream() {
+        let cmd = NvmeCommand::write_stream(1, 0, 1, 42);
+        assert_eq!(cmd.opcode, 0x01);
+        assert_eq!(cmd.cdw12 & (0xF << 20), 1 << 20, "Streams directive type");
+        assert_eq!(cmd.cdw13, 42);
+    }
+
+    #[test]
+    fn nvme_cmd_write_fua_stream() {
+        let cmd = NvmeCommand::write_fua_stream(1, 0, 1, 7);
+        assert_eq!(cmd.opcode, 0x01);
+        assert!(cmd.cdw12 & (1 << 30) != 0, "FUA bit should be set");
+        assert_eq!(cmd.cdw12 & (0xF << 20), 1 << 20, "Streams directive type");
+        assert_eq!(cmd.cdw13, 7);
+    }
+
+    #[test]
+    fn nvme_cmd_reservation_register() {
+        let cmd = NvmeCommand::reservation_register(1, 2);
+        assert_eq!(cmd.opcode, 0x0D);
+        assert_eq!(cmd.cdw10 & 0x07, 2);
+    }
+
+    #[test]
+    fn nvme_cmd_reservation_report() {
+        let cmd = NvmeCommand::reservation_report(1, 1023);
+        assert_eq!(cmd.opcode, 0x0E);
+        assert_eq!(cmd.cdw10, 1023);
+    }
+
+    #[test]
+    fn nvme_cmd_reservation_acquire() {
+        let cmd = NvmeCommand::reservation_acquire(1, 0, 3);
+        assert_eq!(cmd.opcode, 0x11);
+        assert_eq!(cmd.cdw10 & 0x07, 0); // action
+        assert_eq!((cmd.cdw10 >> 8) & 0xFF, 3); // type
+    }
+
+    #[test]
+    fn nvme_cmd_reservation_release() {
+        let cmd = NvmeCommand::reservation_release(1, 1, 5);
+        assert_eq!(cmd.opcode, 0x15);
+        assert_eq!(cmd.cdw10 & 0x07, 1); // action
+        assert_eq!((cmd.cdw10 >> 8) & 0xFF, 5); // type
     }
 
     #[test]

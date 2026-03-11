@@ -87,7 +87,23 @@ impl NvmeDevice {
             return Err(NvmeError::KernelError(err));
         }
 
-        let params = NvmeDeviceParams::from_identify_namespace(&identify_buf);
+        let mut params = NvmeDeviceParams::from_identify_namespace(&identify_buf);
+
+        // ── Identify Controller via ioctl ────────────────────────────────────
+        //
+        // Extract real MDTS, VWC, and AWUPF from the controller data structure.
+        // Uses nsid=0xFFFFFFFF and CNS=1 (Identify Controller).
+        let mut ctrl_buf = [0u8; 4096];
+        let mut ctrl_cmd = NvmeCommand::admin_identify_ctrl();
+        ctrl_cmd.addr = ctrl_buf.as_mut_ptr() as u64;
+        ctrl_cmd.data_len = 4096;
+
+        let ctrl_ret = unsafe { libc::ioctl(raw_fd, NVME_IOCTL_ADMIN_CMD, &ctrl_cmd) };
+        if ctrl_ret == 0 {
+            params.apply_identify_controller(&ctrl_buf);
+        }
+        // Non-fatal if it fails — keep the conservative defaults from
+        // from_identify_namespace().
 
         // Register as a fixed fd with the reactor.
         let fixed_fd = match with_reactor_mut(|reactor| reactor.register_files_all(&[raw_fd])) {
