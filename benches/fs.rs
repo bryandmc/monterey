@@ -42,6 +42,7 @@ fn main() {
             ..BufferConfig::default()
         },
         ring: RingConfig::default(), // IOPOLL enabled, default 1024 fixed file slots
+        queues: Vec::new(),
         init_fn: Some(Arc::new(|| {
             spawn(run_fs_bench());
         })),

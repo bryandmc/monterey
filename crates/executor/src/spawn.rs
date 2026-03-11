@@ -6,8 +6,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
+use crate::queue::{QueueId, CURRENT_QUEUE};
 use crate::raw_task::RawTask;
-use crate::scheduler::{PRIORITY_IDLE, PRIORITY_NORMAL};
 use crate::SPAWN_QUEUE;
 
 // ── JoinState ─────────────────────────────────────────────────────────────────
@@ -85,20 +85,10 @@ where
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Spawn a task on the current core at the given priority.
+/// Spawn a task into a specific queue.
 ///
-/// Requires `'static` but NOT `Send` — a key advantage of thread-per-core.
-///
-/// # Examples
-///
-/// ```ignore
-/// use monterey::{spawn_with_priority, PRIORITY_HIGH};
-///
-/// spawn_with_priority(async {
-///     // high-priority request handling
-/// }, PRIORITY_HIGH);
-/// ```
-pub fn spawn_with_priority<F, T>(future: F, priority: usize) -> JoinHandle<T>
+/// The task is enqueued into the given queue for weighted fair-share scheduling.
+pub fn spawn_on_queue<F, T>(queue: QueueId, future: F) -> JoinHandle<T>
 where
     F: Future<Output = T> + 'static,
     T: 'static,
@@ -114,16 +104,20 @@ where
 
     // Allocate with a placeholder (noop) waker — the real waker is patched
     // by drain_spawn_queue() once the TaskId/slab index is known.
-    let ptr = RawTask::allocate(wrapper, priority as u8, Waker::noop().clone());
+    let ptr = RawTask::allocate(wrapper, queue.0, Waker::noop().clone());
 
     SPAWN_QUEUE.with(|q| {
-        q.borrow_mut().push(crate::SpawnEntry { ptr, priority });
+        q.borrow_mut()
+            .push(crate::SpawnEntry { ptr, queue_id: queue.0 });
     });
 
     handle
 }
 
-/// Spawn a task on the current core at NORMAL priority.
+/// Spawn a task on the current core, inheriting the parent's queue.
+///
+/// If called from within a `TaskQueue::run()` scope, the new task lands in
+/// that queue. Otherwise it goes to the default queue.
 ///
 /// Requires `'static` but NOT `Send` — a key advantage of thread-per-core.
 ///
@@ -138,24 +132,32 @@ where
     F: Future<Output = T> + 'static,
     T: 'static,
 {
-    spawn_with_priority(future, PRIORITY_NORMAL)
+    let queue = CURRENT_QUEUE.with(|q| QueueId(q.get()));
+    spawn_on_queue(queue, future)
 }
 
-/// Spawn a background task that only runs when no higher-priority tasks are ready.
+/// Spawn a background task with low scheduling weight.
 ///
-/// Equivalent to `spawn_with_priority(future, PRIORITY_IDLE)`.
+/// Equivalent to spawning into a queue with very low shares. For backward
+/// compatibility, this spawns into the default queue (the scheduler treats
+/// all default-queue tasks the same). For true background scheduling,
+/// create a dedicated queue with low shares:
+///
+/// ```ignore
+/// let bg = TaskQueue::build("bg").shares(10).create();
+/// bg.spawn(my_task());
+/// ```
 pub fn spawn_background<F, T>(future: F) -> JoinHandle<T>
 where
     F: Future<Output = T> + 'static,
     T: 'static,
 {
-    spawn_with_priority(future, PRIORITY_IDLE)
+    // For backward compat, spawn into default queue.
+    // Users should migrate to explicit TaskQueue for real background scheduling.
+    spawn(future)
 }
 
-/// Yield execution, re-enqueueing the current task at its original priority.
-///
-/// An IDLE task remains IDLE after yielding. Useful for long-running
-/// background work that wants to cooperatively yield to higher-priority tasks.
+/// Yield execution, re-enqueueing the current task in its queue.
 pub async fn yield_now() {
     let mut yielded = false;
     std::future::poll_fn(|cx| {

@@ -16,7 +16,7 @@ use crate::task::TaskState;
 #[repr(C)]
 pub(crate) struct TaskHeader {
     pub state: TaskState,
-    pub priority: u8,
+    pub queue_id: u8,
     pub vtable: &'static TaskVTable,
     pub waker: Waker,
 }
@@ -43,11 +43,11 @@ impl<F: Future<Output = ()> + 'static> RawTask<F> {
     ///
     /// The returned `NonNull<TaskHeader>` owns the allocation. The caller
     /// must eventually call `vtable.drop` to deallocate.
-    pub fn allocate(future: F, priority: u8, waker: Waker) -> NonNull<TaskHeader> {
+    pub fn allocate(future: F, queue_id: u8, waker: Waker) -> NonNull<TaskHeader> {
         let task = Box::new(RawTask {
             header: TaskHeader {
                 state: TaskState::Ready,
-                priority,
+                queue_id,
                 vtable: &TaskVTable {
                     poll: Self::poll_impl,
                     drop: Self::drop_impl,

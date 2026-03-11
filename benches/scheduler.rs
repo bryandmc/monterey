@@ -1,8 +1,7 @@
-//! scheduler — FifoScheduler vs PriorityScheduler throughput benchmark.
+//! scheduler — FifoScheduler vs QueueScheduler throughput benchmark.
 //!
 //! Measures the overhead of scheduling policy by comparing task throughput
-//! between the two built-in schedulers. Also measures priority inversion
-//! avoidance: high-priority tasks should complete before lower-priority ones.
+//! between the built-in schedulers.
 //!
 //! Usage:
 //!   cargo bench --bench scheduler
@@ -55,7 +54,7 @@ async fn run_scheduler_bench() {
         ));
     }
 
-    // ── PriorityScheduler throughput ──────────────────────────────────────────
+    // ── QueueScheduler throughput ──────────────────────────────────────────
 
     {
         // Warmup.
@@ -70,7 +69,7 @@ async fn run_scheduler_bench() {
             h.await;
         }
         results.push(bench_result(
-            "priority_scheduler",
+            "queue_scheduler",
             "scheduler",
             TASKS,
             t0.elapsed(),

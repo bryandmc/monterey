@@ -280,3 +280,37 @@ pub fn has_xdp_pollers() -> bool {
 pub unsafe fn xdp_poll_fns_from_ptr(ptr: *mut CoreContext) -> &'static mut Vec<XdpPollFn> {
     &mut *(*ptr).xdp_poll_fns.get()
 }
+
+// ── I/O priority ──────────────────────────────────────────────────────────
+
+/// Set the I/O priority for SQEs submitted by the currently-executing task.
+///
+/// Called by the executor before polling each task. The reactor's `push_sqe()`
+/// reads this to stamp SQEs with the active queue's ioprio.
+///
+/// Uses the CoreContext raw pointer (no TLS lookup) when possible.
+#[inline]
+pub fn set_current_io_priority(ioprio: u16) {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        if !ptr.is_null() {
+            // SAFETY: single-threaded, we only write to the reactor's field.
+            unsafe {
+                (*(*ptr).reactor.get()).current_io_priority = ioprio;
+            }
+        }
+    })
+}
+
+/// Get the current I/O priority (for testing/debugging).
+#[inline]
+pub fn current_io_priority() -> u16 {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() {
+            0
+        } else {
+            unsafe { (*(*ptr).reactor.get()).current_io_priority }
+        }
+    })
+}

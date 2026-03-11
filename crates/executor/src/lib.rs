@@ -7,6 +7,7 @@
 
 pub mod core_thread;
 pub mod executor;
+pub mod queue;
 pub(crate) mod raw_task;
 pub mod scheduler;
 pub mod spawn;
@@ -17,12 +18,13 @@ pub mod waker;
 
 pub use core_thread::{core_main, CoreConfig, EVENTFD_FIXED, EVENTFD_RAW};
 pub use executor::Executor;
-pub use scheduler::{
-    FifoScheduler, PriorityScheduler, Scheduler, PRIORITY_HIGH, PRIORITY_IDLE, PRIORITY_LEVELS,
-    PRIORITY_LOW, PRIORITY_NORMAL,
+pub use queue::{
+    IoPriority, QueueConfig, QueueId, TaskQueue, TaskQueueBuilder, CURRENT_QUEUE, DEFAULT_QUEUE,
+    MAX_QUEUES,
 };
-pub use spawn::{spawn, spawn_background, spawn_with_priority, yield_now, JoinHandle};
-pub use spawn_on::{spawn_on, spawn_on_with_priority, RemoteJoinHandle};
+pub use scheduler::{FifoScheduler, QueueScheduler, Scheduler};
+pub use spawn::{spawn, spawn_background, spawn_on_queue, yield_now, JoinHandle};
+pub use spawn_on::{spawn_on, RemoteJoinHandle};
 pub use task::{TaskId, TaskState};
 pub use waker::{
     create_waker, drain_external_wakes, init_external_wake_arrays, CURRENT_TASK_ID, EXTERNAL_WAKES,
@@ -39,10 +41,10 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Entry in the thread-local spawn queue: a task pointer paired with its scheduling priority.
+/// Entry in the thread-local spawn queue: a task pointer paired with its queue ID.
 pub struct SpawnEntry {
     pub(crate) ptr: std::ptr::NonNull<raw_task::TaskHeader>,
-    pub(crate) priority: usize,
+    pub(crate) queue_id: u8,
 }
 
 impl Drop for SpawnEntry {

@@ -1,8 +1,7 @@
-//! priority_tasks — Demonstrate PriorityScheduler with foreground/background tasks.
+//! priority_tasks — Demonstrate TaskQueue weighted fair-share scheduling.
 //!
-//! Spawns a mix of high-priority (foreground) and low-priority (background) tasks.
-//! Shows that the PriorityScheduler services high-priority tasks before low-priority
-//! ones, even when both are ready simultaneously.
+//! Creates queues with different shares and I/O priorities, spawns tasks
+//! into them, and shows how the QueueScheduler distributes CPU time.
 //!
 //! Usage:
 //!   cargo run --example priority_tasks
@@ -10,11 +9,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use monterey::{current_core_id, sleep, spawn, Runtime, RuntimeConfig};
+use monterey::{current_core_id, sleep, spawn, IoPriority, Runtime, RuntimeConfig, TaskQueue};
 
 fn main() -> std::io::Result<()> {
-    // Use a single core with the default FifoScheduler.
-    // To demonstrate priority scheduling, swap in PriorityScheduler via CoreConfig.
     let config = RuntimeConfig {
         core_count: 1,
         init_fn: Some(Arc::new(|| {
@@ -67,21 +64,46 @@ async fn housekeeping_task(id: u32) {
     println!("[IDLE  #{id:02}] housekeeping done");
 }
 
-/// Spawn a mix of tasks and observe scheduling order.
+/// Spawn a mix of tasks at different queue priorities and observe scheduling.
 async fn run_priority_demo() {
+    println!("\n=== Creating task queues ===\n");
+
+    // High-priority queue: 4x CPU share, best-effort I/O priority
+    let high_q = TaskQueue::build("foreground")
+        .shares(400)
+        .io_priority(IoPriority::BestEffort(0))
+        .create();
+
+    // Low-priority queue: 1x CPU share, idle I/O priority
+    let low_q = TaskQueue::build("background")
+        .shares(100)
+        .io_priority(IoPriority::Idle)
+        .create();
+
+    // Housekeeping queue: very low shares
+    let idle_q = TaskQueue::build("housekeeping")
+        .shares(10)
+        .io_priority(IoPriority::Idle)
+        .create();
+
+    println!("  foreground: shares=400, io=BestEffort(0)");
+    println!("  background: shares=100, io=Idle");
+    println!("  housekeeping: shares=10, io=Idle");
+
     println!("\n=== Spawning tasks at mixed priorities ===\n");
 
-    // Spawn some background tasks first, then interleave foreground ones.
-    spawn(background_task(1));
-    spawn(background_task(2));
+    // Background tasks first — with low shares, the scheduler will
+    // favor the foreground tasks that arrive next.
+    low_q.spawn(background_task(1));
+    low_q.spawn(background_task(2));
 
-    // Foreground tasks should complete before background tasks progress.
-    spawn(foreground_task(1));
-    spawn(foreground_task(2));
-    spawn(foreground_task(3));
+    // Foreground tasks — higher shares means they get more CPU time.
+    high_q.spawn(foreground_task(1));
+    high_q.spawn(foreground_task(2));
+    high_q.spawn(foreground_task(3));
 
-    // Idle tasks run only when nothing else is ready.
-    spawn(housekeeping_task(1));
+    // Housekeeping — runs only when queues with higher shares are idle.
+    idle_q.spawn(housekeeping_task(1));
 
     // Let everything settle.
     sleep(Duration::from_millis(500)).await;

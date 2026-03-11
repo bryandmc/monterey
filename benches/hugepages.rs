@@ -83,6 +83,7 @@ fn run_phase(huge_pages: HugePages, prefix: &'static str) -> Option<Vec<BenchRes
             iopoll: None,
             ..RingConfig::default()
         },
+        queues: Vec::new(),
         init_fn: Some(Arc::new(move || {
             let results = results2.clone();
             let done = done2.clone();

@@ -29,6 +29,7 @@
 //! ```
 
 mod blocking;
+pub mod cluster;
 
 use std::io;
 use std::sync::{Arc, Barrier as StdBarrier};
@@ -61,17 +62,20 @@ pub use monterey_reactor::{
 
 // Executor and task system.
 pub use monterey_executor::{
-    core_main, create_waker, CoreConfig, Executor, FifoScheduler, JoinHandle, PriorityScheduler,
-    RemoteJoinHandle, CURRENT_EXECUTOR, PRIORITY_HIGH, PRIORITY_IDLE, PRIORITY_LOW,
-    PRIORITY_NORMAL,
+    core_main, create_waker, CoreConfig, Executor, FifoScheduler, QueueScheduler, JoinHandle,
+    RemoteJoinHandle, CURRENT_EXECUTOR,
+};
+
+// Task queues.
+pub use monterey_executor::{
+    IoPriority, QueueConfig, QueueId, TaskQueue, TaskQueueBuilder, DEFAULT_QUEUE, MAX_QUEUES,
 };
 
 // High-level spawn API.
 pub use monterey_executor::spawn;
 pub use monterey_executor::spawn_background;
 pub use monterey_executor::spawn_on;
-pub use monterey_executor::spawn_on_with_priority;
-pub use monterey_executor::spawn_with_priority;
+pub use monterey_executor::spawn_on_queue;
 pub use monterey_executor::yield_now;
 
 // NVMe passthrough.
@@ -123,6 +127,9 @@ pub use monterey_xdp_net::{
     MacAddr, ReceivedDatagram, UdpPeer, XdpBuf, XdpNetConfig, XdpNetStack, XdpUdpSocket,
 };
 
+// Cluster API.
+pub use cluster::{Cluster, ClusterConfig, ClusterHandle, RoleConfig, RoleContext};
+
 // ── Message types (cross-core) ────────────────────────────────────────────────
 
 /// Message type discriminants encoded in the MSG_RING CQE `res` field.
@@ -147,13 +154,6 @@ pub enum MsgType {
 /// The message is delivered via `IORING_OP_MSG_RING` and dispatched to the
 /// handler registered with [`on_app_message`] on the target core.
 ///
-/// # Examples
-///
-/// ```ignore
-/// // Send a counter value to core 0
-/// send_to_core(0, 42);
-/// ```
-///
 /// # Panics
 /// Panics if called outside a monterey runtime thread.
 pub fn send_to_core(core_id: usize, message: u64) {
@@ -174,15 +174,6 @@ pub fn send_to_core(core_id: usize, message: u64) {
 /// Called during core initialization. The handler receives 64-bit payloads
 /// sent via [`send_to_core`].
 ///
-/// # Examples
-///
-/// ```ignore
-/// // In init_fn:
-/// on_app_message(|msg| {
-///     println!("core {} received: {msg}", current_core_id());
-/// });
-/// ```
-///
 /// # Panics
 /// Panics if called outside a monterey runtime thread.
 pub fn on_app_message(handler: impl Fn(u64) + 'static) {
@@ -202,12 +193,6 @@ pub fn on_app_message(handler: impl Fn(u64) + 'static) {
 /// If no handler is registered, the message is dropped without leaking.
 ///
 /// For multiple message types, use an enum as `T`.
-///
-/// # Examples
-///
-/// ```ignore
-/// send_typed::<String>(1, "hello from core 0".into());
-/// ```
 ///
 /// # Panics
 /// Panics if called outside a monterey runtime thread.
@@ -231,18 +216,7 @@ pub fn send_typed<T: Send + 'static>(core_id: usize, message: T) {
 
 /// Register a handler for typed cross-core messages on the current core.
 ///
-/// Only one typed handler per core. For multiple message types, use an enum:
-///
-/// ```ignore
-/// enum AppMsg {
-///     Stats(Stats),
-///     Config(Config),
-/// }
-/// on_typed_message::<AppMsg>(|msg| match msg {
-///     AppMsg::Stats(s) => { /* ... */ }
-///     AppMsg::Config(c) => { /* ... */ }
-/// });
-/// ```
+/// Only one typed handler per core. For multiple message types, use an enum.
 ///
 /// # Panics
 /// Panics if called outside a monterey runtime thread.
@@ -254,7 +228,6 @@ pub fn on_typed_message<T: Send + 'static>(handler: impl Fn(T) + 'static) {
             .expect("on_typed_message: not on a monterey core");
         executor.set_typed_message_handler(Box::new(move |envelope| {
             // SAFETY: T matches the type used by the sender's `send_typed::<T>()`.
-            // The caller is responsible for ensuring sender and receiver agree on T.
             let value: T = unsafe { envelope.into_inner() };
             handler(value);
         }));
@@ -264,13 +237,6 @@ pub fn on_typed_message<T: Send + 'static>(handler: impl Fn(T) + 'static) {
 // ── Utility ───────────────────────────────────────────────────────────────────
 
 /// Returns the current core's 0-based index within the runtime.
-///
-/// # Examples
-///
-/// ```ignore
-/// let id = current_core_id();
-/// println!("running on core {id}");
-/// ```
 pub fn current_core_id() -> usize {
     monterey_executor::CORE_ID.with(|id| id.get())
 }
@@ -278,14 +244,6 @@ pub fn current_core_id() -> usize {
 /// Returns the number of cores in the running runtime.
 ///
 /// Returns 1 if called outside a runtime thread (e.g., during startup).
-///
-/// # Examples
-///
-/// ```ignore
-/// for target in 0..core_count() {
-///     send_to_core(target, 0xDEAD);
-/// }
-/// ```
 pub fn core_count() -> usize {
     RING_FD_TABLE.with(|t| t.borrow().as_ref().map(|tbl| tbl.len()).unwrap_or(1))
 }
@@ -293,31 +251,10 @@ pub fn core_count() -> usize {
 // ── Runtime lifecycle ─────────────────────────────────────────────────────────
 
 /// Configuration for the monterey runtime.
-///
-/// # Examples
-///
-/// ```ignore
-/// use monterey::{Runtime, RuntimeConfig, spawn, current_core_id};
-/// use std::sync::Arc;
-///
-/// let config = RuntimeConfig {
-///     core_count: 4,
-///     init_fn: Some(Arc::new(|| {
-///         if current_core_id() == 0 {
-///             spawn(async { /* accept connections */ });
-///         }
-///     })),
-///     ..RuntimeConfig::default()
-/// };
-/// let (_handle, join) = Runtime::start(config)?;
-/// join.join()?;
-/// ```
 pub struct RuntimeConfig {
     /// Number of core threads to start.
     ///
-    /// Defaults to the number of available logical CPUs. Set to `1` for
-    /// single-threaded workloads. Each core gets its own thread, io_uring
-    /// instance, buffer pool, and scheduler pinned to a CPU.
+    /// Defaults to the number of available logical CPUs.
     pub core_count: usize,
 
     /// io_uring configuration applied to each core's main ring.
@@ -329,10 +266,15 @@ pub struct RuntimeConfig {
     /// Optional function run on each core thread after initialization.
     ///
     /// Called once per core after the reactor, buffer pool, and executor are
-    /// all set up. Use [`monterey_executor::spawn`] inside to queue initial
-    /// async tasks. Use [`current_core_id()`] to run different logic on
-    /// different cores.
+    /// all set up. Use [`spawn`] inside to queue initial async tasks.
+    /// Use [`current_core_id()`] to run different logic on different cores.
     pub init_fn: Option<Arc<dyn Fn() + Send + Sync>>,
+
+    /// Queue configurations to pre-create on each core.
+    ///
+    /// Index 0 is always the default queue. If empty, a single default queue
+    /// with shares=100 and budget=128 is created automatically.
+    pub queues: Vec<QueueConfig>,
 }
 
 impl Default for RuntimeConfig {
@@ -345,6 +287,7 @@ impl Default for RuntimeConfig {
             ring: RingConfig::default(),
             buffers: BufferConfig::default(),
             init_fn: None,
+            queues: Vec::new(),
         }
     }
 }
@@ -357,25 +300,17 @@ pub struct Runtime;
 impl Runtime {
     /// Start the runtime on `config.core_count` pinned OS threads.
     ///
-    /// Each thread:
-    /// 1. Pins itself to a logical CPU.
-    /// 2. Binds memory policy to the local NUMA node.
-    /// 3. Allocates and pre-faults fixed buffers on local memory.
-    /// 4. Initializes its `io_uring` rings and registers buffers.
-    /// 5. Resets the NUMA memory policy.
-    /// 6. Publishes its ring fd and waits for all cores to do the same.
-    /// 7. Enters the event loop.
-    ///
-    /// Returns a `RuntimeHandle` for external task spawning and a
+    /// Returns a `RuntimeHandle` for external interaction and a
     /// `RuntimeJoinHandle` to wait for all cores to exit.
     pub fn start(config: RuntimeConfig) -> io::Result<(RuntimeHandle, RuntimeJoinHandle)> {
         let core_count = config.core_count;
         let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(core_count));
         let barrier = Arc::new(StdBarrier::new(core_count));
 
-        // Initialize per-core external wake arrays (idempotent — safe across multiple starts).
+        // Initialize per-core external wake arrays (idempotent).
         monterey_executor::init_external_wake_arrays();
 
+        let queue_configs = Arc::new(config.queues);
         let mut threads = Vec::with_capacity(core_count);
 
         for core_id in 0..core_count {
@@ -383,6 +318,7 @@ impl Runtime {
             let barrier = Arc::clone(&barrier);
             let ring = config.ring.clone();
             let buffers = config.buffers.clone();
+            let queue_configs = Arc::clone(&queue_configs);
 
             // Wrap the user's init_fn to also spawn the eventfd reader task.
             let user_init = config.init_fn.as_ref().map(Arc::clone);
@@ -402,7 +338,16 @@ impl Runtime {
                 physical_core: core_id,
                 ring,
                 buffers,
-                scheduler: Box::new(|| Box::new(PriorityScheduler::default())),
+                scheduler: {
+                    let qc = Arc::clone(&queue_configs);
+                    Box::new(move || -> Box<dyn monterey_executor::Scheduler> {
+                        if qc.is_empty() {
+                            Box::new(QueueScheduler::new())
+                        } else {
+                            Box::new(QueueScheduler::with_queues(qc.to_vec()))
+                        }
+                    })
+                },
                 init_fn: Some(init_fn),
             };
 
@@ -429,7 +374,7 @@ pub struct RuntimeHandle {
 
 /// Waits for all runtime core threads to exit.
 pub struct RuntimeJoinHandle {
-    threads: Vec<thread::JoinHandle<()>>,
+    pub(crate) threads: Vec<thread::JoinHandle<()>>,
 }
 
 impl RuntimeJoinHandle {

@@ -5,8 +5,9 @@ use std::task::Context;
 
 use slab::Slab;
 
+use crate::queue::{QueueId, CURRENT_QUEUE, DEFAULT_QUEUE, QUEUE_CREATES, QUEUE_UPDATES};
 use crate::raw_task::{RawTask, TaskHeader};
-use crate::scheduler::{Scheduler, PRIORITY_IDLE, PRIORITY_NORMAL};
+use crate::scheduler::Scheduler;
 use crate::task::{TaskId, TaskState};
 use crate::typed_msg::TypedEnvelope;
 use crate::waker::{create_waker, CURRENT_TASK_ID, PENDING_WAKES};
@@ -22,9 +23,9 @@ pub struct Executor {
     pub(crate) task_count: usize,
     /// LIFO slot: cache-hot task from the most recent I/O completion.
     /// Checked before the scheduler queue in `run_ready()`.
-    /// Stores `(TaskId, priority)` so displaced tasks can be enqueued
+    /// Stores `(TaskId, QueueId)` so displaced tasks can be enqueued
     /// without borrowing the task slab.
-    lifo_slot: Option<(TaskId, usize)>,
+    lifo_slot: Option<(TaskId, QueueId)>,
     /// Handler for application-level cross-core messages (64-bit payloads).
     pub(crate) app_message_handler: Option<Box<dyn Fn(u64)>>,
     /// Handler for typed cross-core messages ([`TypedEnvelope`] payloads).
@@ -48,17 +49,12 @@ impl Executor {
     }
 
     /// Place a task in the LIFO slot (cache-hot scheduling) or enqueue to
-    /// the scheduler. IDLE-priority tasks bypass the slot to prevent background
-    /// work from preempting I/O completions.
-    fn enqueue_or_lifo(&mut self, task_id: TaskId, priority: usize) {
-        if priority >= PRIORITY_IDLE {
-            self.scheduler.enqueue_at(task_id, priority);
-            return;
-        }
-        if let Some((displaced_id, displaced_priority)) =
-            self.lifo_slot.replace((task_id, priority))
+    /// the scheduler.
+    fn enqueue_or_lifo(&mut self, task_id: TaskId, queue_id: QueueId) {
+        if let Some((displaced_id, displaced_queue)) =
+            self.lifo_slot.replace((task_id, queue_id))
         {
-            self.scheduler.enqueue_at(displaced_id, displaced_priority);
+            self.scheduler.enqueue_to_queue(displaced_id, displaced_queue);
         }
     }
 
@@ -80,45 +76,45 @@ impl Executor {
         unsafe { self.tasks[idx].as_mut() }
     }
 
-    /// Spawn a task on this core at the given priority. Returns its `TaskId`.
-    pub fn spawn_at<F>(&mut self, future: F, priority: usize) -> TaskId
+    /// Spawn a task on this core into the given queue. Returns its `TaskId`.
+    pub fn spawn_in_queue<F>(&mut self, future: F, queue_id: QueueId) -> TaskId
     where
         F: std::future::Future<Output = ()> + 'static,
     {
         let id = TaskId(self.tasks.vacant_key());
         let waker = create_waker(id);
-        let ptr = RawTask::allocate(future, priority as u8, waker);
+        let ptr = RawTask::allocate(future, queue_id.0, waker);
         self.tasks.insert(ptr);
-        self.scheduler.enqueue_at(id, priority);
+        self.scheduler.enqueue_to_queue(id, queue_id);
         self.task_count += 1;
         id
     }
 
-    /// Spawn a task on this core at NORMAL priority. Returns its `TaskId`.
+    /// Spawn a task on this core in the default queue. Returns its `TaskId`.
     pub fn spawn<F>(&mut self, future: F) -> TaskId
     where
         F: std::future::Future<Output = ()> + 'static,
     {
-        self.spawn_at(future, PRIORITY_NORMAL)
+        self.spawn_in_queue(future, DEFAULT_QUEUE)
     }
 
     /// Wake a task by `TaskId` — called from the reactor's CQE dispatch path.
     ///
-    /// Re-enqueues at the task's stored priority (sticky scheduling).
+    /// Re-enqueues into the task's stored queue (sticky scheduling).
     pub fn wake(&mut self, task_id: TaskId) {
-        let priority = match self.tasks.get(task_id.0) {
+        let queue_id = match self.tasks.get(task_id.0) {
             Some(ptr) => {
                 // SAFETY: single-threaded, pointer is valid.
                 let header = unsafe { ptr.as_ref() };
                 if header.state != TaskState::Waiting {
                     return;
                 }
-                header.priority as usize
+                QueueId(header.queue_id)
             }
             None => return,
         };
         self.header_mut(task_id.0).state = TaskState::Ready;
-        self.enqueue_or_lifo(task_id, priority);
+        self.enqueue_or_lifo(task_id, queue_id);
     }
 
     /// Handle a cross-core MSG_RING CQE.
@@ -136,7 +132,7 @@ impl Executor {
                 // SAFETY: the sender Box::into_raw'd this payload.
                 let spawn_fn: Box<SpawnPayload> =
                     unsafe { Box::from_raw(payload as *mut SpawnPayload) };
-                self.spawn_at((spawn_fn.make_future)(), spawn_fn.priority);
+                self.spawn_in_queue((spawn_fn.make_future)(), spawn_fn.queue_id);
             }
             3 => {
                 // AppMessage
@@ -209,12 +205,28 @@ impl Executor {
     /// `SPAWN_QUEUE`. This method moves them into the executor's slab and
     /// enqueues them for scheduling.
     pub fn drain_spawn_queue(&mut self) {
+        // First, process any pending queue creations.
+        QUEUE_CREATES.with(|q| {
+            let creates = unsafe { &mut *q.get() };
+            for config in creates.drain(..) {
+                self.scheduler.add_queue(config);
+            }
+        });
+
+        // Process pending queue updates.
+        QUEUE_UPDATES.with(|q| {
+            let updates = unsafe { &mut *q.get() };
+            for update in updates.drain(..) {
+                self.scheduler.apply_update(update);
+            }
+        });
+
         crate::SPAWN_QUEUE.with(|q| {
             for entry in q.borrow_mut().drain(..) {
                 // Extract data and suppress SpawnEntry::Drop (we're
                 // transferring ownership of the RawTask to the slab).
                 let ptr = entry.ptr;
-                let priority = entry.priority;
+                let queue_id = QueueId(entry.queue_id);
                 std::mem::forget(entry);
 
                 let id = TaskId(self.tasks.vacant_key());
@@ -226,7 +238,7 @@ impl Executor {
                     (*ptr.as_ptr()).waker = waker;
                 }
                 self.tasks.insert(ptr);
-                self.scheduler.enqueue_at(id, priority);
+                self.scheduler.enqueue_to_queue(id, queue_id);
                 self.task_count += 1;
             }
         });
@@ -241,18 +253,18 @@ impl Executor {
             // SAFETY: single-threaded, no concurrent access.
             let queue = unsafe { &mut *q.get() };
             while let Some(task_id) = queue.pop_front() {
-                let priority = match self.tasks.get(task_id.0) {
+                let queue_id = match self.tasks.get(task_id.0) {
                     Some(ptr) => {
                         let header = unsafe { ptr.as_ref() };
                         if header.state != TaskState::Waiting {
                             continue;
                         }
-                        header.priority as usize
+                        QueueId(header.queue_id)
                     }
                     None => continue,
                 };
                 self.header_mut(task_id.0).state = TaskState::Ready;
-                self.enqueue_or_lifo(task_id, priority);
+                self.enqueue_or_lifo(task_id, queue_id);
             }
         });
     }
@@ -265,15 +277,16 @@ impl Executor {
     /// `drain_pending_wakes()` is called before and between each task to capture
     /// synchronous wakeups posted by the previous task's poll.
     pub fn run_ready(&mut self) {
+        self.scheduler.reset_budgets();
         self.drain_pending_wakes();
 
         loop {
             // Check LIFO slot first (cache-hot from recent I/O completion),
             // then fall back to the scheduler queue.
-            let task_id = match self.lifo_slot.take() {
-                Some((id, _)) => id,
+            let (task_id, from_lifo) = match self.lifo_slot.take() {
+                Some((id, _)) => (id, true),
                 None => match self.scheduler.next() {
-                    Some(id) => id,
+                    Some(id) => (id, false),
                     None => break,
                 },
             };
@@ -287,6 +300,14 @@ impl Executor {
             let ptr = self.tasks[task_id.0];
             // SAFETY: single-threaded, pointer is valid while in the slab.
             let header = unsafe { ptr.as_ref() };
+
+            // Set TLS for queue inheritance and I/O priority.
+            let queue_id = QueueId(header.queue_id);
+            CURRENT_QUEUE.with(|q| q.set(queue_id.0));
+            // Set I/O priority on the reactor (via CoreContext pointer).
+            let ioprio = self.scheduler.queue_io_priority(queue_id);
+            monterey_reactor::set_current_io_priority(ioprio);
+
             let mut cx = Context::from_waker(&header.waker);
 
             CURRENT_TASK_ID.with(|id| id.set(task_id.0));
@@ -309,11 +330,21 @@ impl Executor {
                 }
             }
 
+            // Charge the poll to the active queue's budget.
+            if !from_lifo && self.scheduler.charge_poll() {
+                // Budget exhausted for this queue — move on. Other queues
+                // may still have budget. The scheduler's next() will skip
+                // the exhausted queue.
+            }
+
             // A just-polled task may have synchronously woken another task
             // via a channel send or Notify. Drain again so those tasks run
             // in the same turn.
             self.drain_pending_wakes();
         }
+
+        // Reset I/O priority to default at end of run.
+        monterey_reactor::set_current_io_priority(0);
     }
 }
 
@@ -337,8 +368,8 @@ pub struct SpawnPayload {
     pub make_future: Box<
         dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> + Send,
     >,
-    /// Scheduling priority for the spawned task.
-    pub priority: usize,
+    /// Queue to spawn the task into on the target core.
+    pub queue_id: QueueId,
 }
 
 #[cfg(test)]

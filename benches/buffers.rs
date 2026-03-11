@@ -53,6 +53,7 @@ fn main() {
             iopoll: None,
             ..RingConfig::default()
         },
+        queues: Vec::new(),
         init_fn: Some(Arc::new(|| {
             spawn(run_buffer_bench());
         })),

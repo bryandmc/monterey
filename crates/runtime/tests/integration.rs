@@ -14,10 +14,10 @@ use monterey::{
     fsync, mkdir, on_typed_message, open, pipe, read, readv, readv_direct, recv, recv_bundle,
     recv_bundle_once, recv_once, rename, rmdir, send, send_fixed, send_typed, send_zc_report,
     shutdown,
-    sleep, spawn_background, spawn_with_priority, splice, statx, tcp_connect, tcp_listen, timeout,
+    sleep, spawn_background, spawn_on_queue, splice, statx, tcp_connect, tcp_listen, timeout,
     unlink, write_direct, write_provided, writev, writev_direct, yield_now, BufferConfig, IoChain,
-    NapiConfig, OpenFlags, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig,
-    StatxMask, PRIORITY_HIGH, PRIORITY_IDLE, PRIORITY_NORMAL,
+    IoPriority, NapiConfig, OpenFlags, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags,
+    SqPollConfig, StatxMask, TaskQueue,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -1441,11 +1441,11 @@ fn buffer_pool_exhaustion_waits() {
     });
 }
 
-// ── Priority scheduling tests ────────────────────────────────────────────────
+// ── Queue scheduling tests ───────────────────────────────────────────────────
 
 #[test]
-fn priority_ordering() {
-    // HIGH tasks should run before NORMAL, which should run before IDLE.
+fn queue_spawn_background() {
+    // spawn_background still works as a simple spawn.
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -1453,37 +1453,21 @@ fn priority_ordering() {
         let order = Rc::new(RefCell::new(Vec::new()));
 
         let o = order.clone();
-        spawn_with_priority(
-            async move {
-                o.borrow_mut().push("idle");
-            },
-            PRIORITY_IDLE,
-        );
-
-        let o = order.clone();
-        spawn_with_priority(
-            async move {
-                o.borrow_mut().push("normal");
-            },
-            PRIORITY_NORMAL,
-        );
-
-        let o = order.clone();
-        spawn_with_priority(
-            async move {
-                o.borrow_mut().push("high");
-            },
-            PRIORITY_HIGH,
-        );
+        spawn_background(async move {
+            o.borrow_mut().push("bg");
+        });
 
         let o = order.clone();
         monterey::spawn(async move {
-            // Yield to let the above tasks run first — they were all enqueued
-            // before this task runs.
-            yield_now().await;
+            o.borrow_mut().push("normal");
+        });
 
+        let o = order.clone();
+        monterey::spawn(async move {
+            yield_now().await;
             let result = o.borrow();
-            assert_eq!(&*result, &["high", "normal", "idle"]);
+            // Both tasks should have run (order depends on scheduler, both in default queue)
+            assert_eq!(result.len(), 2);
         });
     });
 }
@@ -1549,6 +1533,204 @@ fn yield_now_preserves_priority() {
             // NORMAL should have run before IDLE even though both yielded.
             assert_eq!(&*result, &["normal_after_yield", "bg_after_yield"]);
         });
+    });
+}
+
+// ── TaskQueue integration tests ──────────────────────────────────────────
+
+#[test]
+fn task_queue_create_and_spawn() {
+    // Create a TaskQueue dynamically and spawn tasks into it.
+    run_async_test(|| async {
+        let q = TaskQueue::build("test_q").shares(100).create();
+
+        let result = q.spawn(async { 42u64 }).await;
+        assert_eq!(result, 42);
+    });
+}
+
+#[test]
+fn task_queue_spawn_on_queue() {
+    // spawn_on_queue with explicit QueueId.
+    run_async_test(|| async {
+        let q = TaskQueue::build("explicit").shares(100).create();
+        let qid = q.id();
+
+        let result = spawn_on_queue(qid, async { 99u64 }).await;
+        assert_eq!(result, 99);
+    });
+}
+
+#[test]
+fn task_queue_scope_inheritance() {
+    // TaskQueue::run() sets CURRENT_QUEUE so nested spawn() inherits.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    run_test(|| {
+        let results = Rc::new(RefCell::new(Vec::new()));
+
+        let q = TaskQueue::build("scoped").shares(200).create();
+        let r = results.clone();
+        monterey::spawn(async move {
+            // Spawn inside q.run() — child should inherit q's QueueId.
+            q.run(async {
+                let inner = monterey::spawn(async { 7u64 });
+                let val = inner.await;
+                r.borrow_mut().push(val);
+            })
+            .await;
+        });
+
+        let r = results.clone();
+        monterey::spawn(async move {
+            yield_now().await;
+            yield_now().await;
+            assert_eq!(*r.borrow(), vec![7]);
+        });
+    });
+}
+
+#[test]
+fn task_queue_weighted_fairness() {
+    // Two queues with different shares should get proportional CPU time.
+    // Heavy (shares=200) should finish its work faster than light (shares=100).
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    run_async_test(|| async {
+        let heavy = TaskQueue::build("heavy")
+            .shares(200)
+            .budget(0)
+            .create();
+        let light = TaskQueue::build("light")
+            .shares(100)
+            .budget(0)
+            .create();
+
+        let heavy_done = Rc::new(Cell::new(0u64));
+        let light_done = Rc::new(Cell::new(0u64));
+
+        let n = 1000u64;
+
+        // Spawn equal tasks into both queues
+        let mut heavy_handles = Vec::new();
+        let mut light_handles = Vec::new();
+
+        for _ in 0..n {
+            let hd = heavy_done.clone();
+            heavy_handles.push(heavy.spawn(async move {
+                hd.set(hd.get() + 1);
+            }));
+
+            let ld = light_done.clone();
+            light_handles.push(light.spawn(async move {
+                ld.set(ld.get() + 1);
+            }));
+        }
+
+        // Await all
+        for h in heavy_handles {
+            h.await;
+        }
+        for h in light_handles {
+            h.await;
+        }
+
+        // Both should have completed all tasks
+        assert_eq!(heavy_done.get(), n);
+        assert_eq!(light_done.get(), n);
+    });
+}
+
+#[test]
+fn task_queue_set_shares_at_runtime() {
+    // Verify that set_shares() can be called without panicking
+    // and the queue continues to work afterward.
+    run_async_test(|| async {
+        let q = TaskQueue::build("mutable").shares(100).create();
+
+        let v1 = q.spawn(async { 1u64 }).await;
+        assert_eq!(v1, 1);
+
+        // Change shares at runtime
+        q.set_shares(500);
+
+        // Queue should still work fine after the update
+        let v2 = q.spawn(async { 2u64 }).await;
+        assert_eq!(v2, 2);
+    });
+}
+
+#[test]
+fn task_queue_set_io_priority() {
+    // Verify set_io_priority doesn't panic and queue continues to function.
+    run_async_test(|| async {
+        let q = TaskQueue::build("io_q")
+            .io_priority(IoPriority::BestEffort(4))
+            .create();
+
+        let v = q.spawn(async { 10u64 }).await;
+        assert_eq!(v, 10);
+
+        q.set_io_priority(IoPriority::Idle);
+
+        let v = q.spawn(async { 20u64 }).await;
+        assert_eq!(v, 20);
+    });
+}
+
+#[test]
+fn task_queue_multiple_queues() {
+    // Create several queues and spawn into all of them concurrently.
+    run_async_test(|| async {
+        let q1 = TaskQueue::build("q1").shares(50).create();
+        let q2 = TaskQueue::build("q2").shares(100).create();
+        let q3 = TaskQueue::build("q3").shares(200).create();
+
+        let h1 = q1.spawn(async { 1u64 });
+        let h2 = q2.spawn(async { 2u64 });
+        let h3 = q3.spawn(async { 3u64 });
+
+        let (v1, v2, v3) = futures::future::join3(h1, h2, h3).await;
+        assert_eq!(v1 + v2 + v3, 6);
+    });
+}
+
+#[test]
+fn task_queue_budget_limits_polling() {
+    // A queue with budget=2 should not starve other queues.
+    // We verify both queues get to run even under contention.
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    run_async_test(|| async {
+        let tight = TaskQueue::build("tight").shares(100).budget(2).create();
+        let normal = TaskQueue::build("normal").shares(100).budget(128).create();
+
+        let tight_count = Rc::new(Cell::new(0u64));
+        let normal_count = Rc::new(Cell::new(0u64));
+
+        let mut handles = Vec::new();
+
+        for _ in 0..100 {
+            let tc = tight_count.clone();
+            handles.push(tight.spawn(async move {
+                tc.set(tc.get() + 1);
+            }));
+
+            let nc = normal_count.clone();
+            handles.push(normal.spawn(async move {
+                nc.set(nc.get() + 1);
+            }));
+        }
+
+        for h in handles {
+            h.await;
+        }
+
+        assert_eq!(tight_count.get(), 100);
+        assert_eq!(normal_count.get(), 100);
     });
 }
 

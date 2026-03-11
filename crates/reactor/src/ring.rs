@@ -7,6 +7,25 @@ use std::time::Duration;
 
 use io_uring::{cqueue, squeue, types};
 
+/// Stamp the ioprio field on an SQE if it's currently zero.
+///
+/// The io-uring crate doesn't expose a post-build ioprio setter on `Entry`,
+/// so we reach into the raw `io_uring_sqe` struct. The ioprio field is at
+/// byte offset 6 (u16) in the kernel ABI and is stable across kernel versions.
+#[inline]
+fn stamp_ioprio(sqe: &mut squeue::Entry, ioprio: u16) {
+    // SAFETY: Entry is repr(transparent) over io_uring_sqe. The ioprio field
+    // is at offset 6. We only write if the current value is 0 (not already set
+    // by the opcode builder, e.g., send_zc report usage flag).
+    unsafe {
+        let ptr = sqe as *mut squeue::Entry as *mut u8;
+        let ioprio_ptr = ptr.add(6) as *mut u16;
+        if *ioprio_ptr == 0 {
+            *ioprio_ptr = ioprio;
+        }
+    }
+}
+
 /// The main ring type — uses 128-byte SQEs for URING_CMD (NVMe passthrough)
 /// and 32-byte CQEs so that multishot/ZC RX completions can carry `big_cqe`.
 type MainRing = io_uring::IoUring<squeue::Entry128, cqueue::Entry32>;
@@ -216,6 +235,12 @@ pub struct Reactor {
 
     /// Min wait timeout for completion batching (microseconds).
     min_wait_usec: Option<u32>,
+
+    /// I/O priority for the currently-executing task's queue.
+    /// Set by the executor before each task poll. Read by `push_sqe()` to
+    /// stamp SQEs with the active queue's ioprio. Stored here (not TLS)
+    /// because push_sqe() already has `&mut self`.
+    pub(crate) current_io_priority: u16,
 }
 
 impl Reactor {
@@ -271,6 +296,7 @@ impl Reactor {
             timespec_pool: TimespecPool::new(256),
             io_strategy: config.io_strategy,
             min_wait_usec: config.min_wait_usec,
+            current_io_priority: 0,
         })
     }
 
@@ -473,10 +499,16 @@ impl Reactor {
     /// Converts the 64-byte `Entry` to a 128-byte `Entry128` (the ring's native
     /// SQE size). The extra 64 bytes are zeroed automatically.
     ///
+    /// If the current task has an I/O priority set (via its queue), and the SQE
+    /// doesn't already have an ioprio value, the queue's ioprio is stamped.
+    ///
     /// If the SQ ring is full, flushes pending SQEs first and retries.
     /// This handles SQPOLL backpressure where the kernel thread hasn't yet
     /// consumed previous submissions.
-    pub fn push_sqe(&mut self, sqe: squeue::Entry) {
+    pub fn push_sqe(&mut self, mut sqe: squeue::Entry) {
+        if self.current_io_priority != 0 {
+            stamp_ioprio(&mut sqe, self.current_io_priority);
+        }
         let sqe128 = squeue::Entry128::from(sqe);
         self.push_sqe128(sqe128);
     }
@@ -509,7 +541,10 @@ impl Reactor {
     /// Push an SQE into the IOPOLL ring (for O_DIRECT file I/O).
     ///
     /// If the IOPOLL SQ ring is full, flushes it first.
-    pub fn push_sqe_iopoll(&mut self, sqe: squeue::Entry) {
+    pub fn push_sqe_iopoll(&mut self, mut sqe: squeue::Entry) {
+        if self.current_io_priority != 0 {
+            stamp_ioprio(&mut sqe, self.current_io_priority);
+        }
         let sqe128 = squeue::Entry128::from(sqe);
         if let Some(ref mut iopoll) = self.iopoll_ring {
             let pushed = unsafe { iopoll.submission().push(&sqe128).is_ok() };
