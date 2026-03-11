@@ -14,7 +14,7 @@ use monterey::{
     fsync, mkdir, on_typed_message, open, pipe, read, readv, readv_direct, recv, recv_bundle,
     recv_bundle_once, recv_once, rename, rmdir, send, send_fixed, send_typed, send_zc_report,
     shutdown,
-    sleep, spawn_background, spawn_on_queue, splice, statx, tcp_connect, tcp_listen, timeout,
+    sleep, spawn_on_queue, splice, statx, tcp_connect, tcp_listen, timeout,
     unlink, write_direct, write_provided, writev, writev_direct, yield_now, BufferConfig, IoChain,
     IoPriority, NapiConfig, OpenFlags, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags,
     SqPollConfig, StatxMask, TaskQueue,
@@ -1438,101 +1438,6 @@ fn buffer_pool_exhaustion_waits() {
             close(fd).await.ok();
             std::fs::remove_file(&path).ok();
         }
-    });
-}
-
-// ── Queue scheduling tests ───────────────────────────────────────────────────
-
-#[test]
-fn queue_spawn_background() {
-    // spawn_background still works as a simple spawn.
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    run_test(|| {
-        let order = Rc::new(RefCell::new(Vec::new()));
-
-        let o = order.clone();
-        spawn_background(async move {
-            o.borrow_mut().push("bg");
-        });
-
-        let o = order.clone();
-        monterey::spawn(async move {
-            o.borrow_mut().push("normal");
-        });
-
-        let o = order.clone();
-        monterey::spawn(async move {
-            yield_now().await;
-            let result = o.borrow();
-            // Both tasks should have run (order depends on scheduler, both in default queue)
-            assert_eq!(result.len(), 2);
-        });
-    });
-}
-
-#[test]
-fn spawn_background_runs_at_idle() {
-    // spawn_background should only run after all NORMAL tasks complete.
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    run_test(|| {
-        let order = Rc::new(RefCell::new(Vec::new()));
-
-        let o = order.clone();
-        spawn_background(async move {
-            o.borrow_mut().push("bg");
-        });
-
-        let o = order.clone();
-        monterey::spawn(async move {
-            o.borrow_mut().push("normal");
-        });
-
-        let o = order.clone();
-        monterey::spawn(async move {
-            yield_now().await;
-
-            let result = o.borrow();
-            assert_eq!(&*result, &["normal", "bg"]);
-        });
-    });
-}
-
-#[test]
-fn yield_now_preserves_priority() {
-    // An IDLE task that yields should still run after NORMAL tasks.
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    run_test(|| {
-        let order = Rc::new(RefCell::new(Vec::new()));
-
-        let o = order.clone();
-        spawn_background(async move {
-            yield_now().await;
-            o.borrow_mut().push("bg_after_yield");
-        });
-
-        let o = order.clone();
-        monterey::spawn(async move {
-            // Yield once to let the background task run and yield.
-            yield_now().await;
-            o.borrow_mut().push("normal_after_yield");
-        });
-
-        let o = order.clone();
-        monterey::spawn(async move {
-            // Wait for two rounds of yielding.
-            yield_now().await;
-            yield_now().await;
-
-            let result = o.borrow();
-            // NORMAL should have run before IDLE even though both yielded.
-            assert_eq!(&*result, &["normal_after_yield", "bg_after_yield"]);
-        });
     });
 }
 

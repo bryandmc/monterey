@@ -102,7 +102,7 @@ pub async fn send_zc(fd: FixedFd, data: OwnedBuf) -> io::Result<usize> {
         let strategy = with_reactor(|r| r.io_strategy());
         if strategy == monterey_reactor::IoStrategy::LowLatency {
             // Background task holds buffer alive until notification CQE.
-            monterey_executor::spawn_background(async move {
+            monterey_executor::spawn(async move {
                 let _notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await;
                 drop(data); // OwnedBuf returned to pool
             });

@@ -136,27 +136,6 @@ where
     spawn_on_queue(queue, future)
 }
 
-/// Spawn a background task with low scheduling weight.
-///
-/// Equivalent to spawning into a queue with very low shares. For backward
-/// compatibility, this spawns into the default queue (the scheduler treats
-/// all default-queue tasks the same). For true background scheduling,
-/// create a dedicated queue with low shares:
-///
-/// ```ignore
-/// let bg = TaskQueue::build("bg").shares(10).create();
-/// bg.spawn(my_task());
-/// ```
-pub fn spawn_background<F, T>(future: F) -> JoinHandle<T>
-where
-    F: Future<Output = T> + 'static,
-    T: 'static,
-{
-    // For backward compat, spawn into default queue.
-    // Users should migrate to explicit TaskQueue for real background scheduling.
-    spawn(future)
-}
-
 /// Yield execution, re-enqueueing the current task in its queue.
 pub async fn yield_now() {
     let mut yielded = false;

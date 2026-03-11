@@ -23,7 +23,7 @@ pub(crate) fn spawn_eventfd_reader(core_id: usize) {
         .with(|f| f.get())
         .expect("eventfd not initialized before reader spawn");
 
-    monterey_executor::spawn_background(async move {
+    monterey_executor::spawn(async move {
         eventfd_wake_reader(eventfd_fd, core_id).await;
     });
 }

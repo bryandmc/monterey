@@ -4,7 +4,9 @@
 
 ### spawn
 
-Spawn a task on the current core at NORMAL priority. The future must be `'static` but does **not** need to be `Send` — this is the key advantage of thread-per-core.
+Spawn a task on the current core. The future must be `'static` but does **not** need to be `Send` — this is the key advantage of thread-per-core.
+
+If called inside a `TaskQueue::run()` scope, the task inherits that queue automatically.
 
 ```rust
 use monterey::{spawn, JoinHandle};
@@ -16,33 +18,61 @@ let handle: JoinHandle<i32> = spawn(async {
 let result = handle.await;  // 42
 ```
 
-### spawn_with_priority
+### Task Queues
 
-Spawn at a specific priority level:
+Create named queues with weighted CPU shares and I/O priority at runtime. The `QueueScheduler` distributes CPU time proportionally based on shares (higher shares = more CPU time).
 
 ```rust
-use monterey::{spawn_with_priority, PRIORITY_HIGH, PRIORITY_LOW, PRIORITY_IDLE};
+use monterey::{TaskQueue, IoPriority};
 
-// High priority — processed before NORMAL tasks
-spawn_with_priority(handle_request(), PRIORITY_HIGH);
+// High-priority request handling queue (4x CPU share)
+let requests = TaskQueue::build("requests")
+    .shares(400)
+    .io_priority(IoPriority::BestEffort(0))
+    .create();
 
-// Low priority — only runs when no HIGH or NORMAL tasks are ready
-spawn_with_priority(background_compaction(), PRIORITY_LOW);
+// Background compaction queue (1x CPU share, idle I/O)
+let compaction = TaskQueue::build("compaction")
+    .shares(100)
+    .io_priority(IoPriority::Idle)
+    .create();
 
-// Idle — only runs when nothing else is ready
-spawn_with_priority(housekeeping(), PRIORITY_IDLE);
+// Spawn directly into a queue
+requests.spawn(handle_request());
+compaction.spawn(run_compaction());
+
+// Or use a scope — all spawn() calls inside inherit the queue
+compaction.run(async {
+    spawn(subtask_a());  // inherits "compaction" queue
+    spawn(subtask_b());  // inherits "compaction" queue
+}).await;
 ```
 
-### spawn_background
+**Queue configuration:**
 
-Shorthand for `spawn_with_priority(future, PRIORITY_IDLE)`:
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `shares` | 100 | Scheduling weight (1-1000). shares=200 gets 2x CPU of shares=100 |
+| `io_priority` | `None` | I/O priority stamped on SQEs (BestEffort(0-7) or Idle) |
+| `budget` | 128 | Max polls per event-loop turn before forced yield. 0 = unlimited |
+
+**Runtime adjustment:**
 
 ```rust
-use monterey::spawn_background;
+// Dynamically change shares or I/O priority
+compaction.set_shares(50);    // reduce CPU allocation
+compaction.set_io_priority(IoPriority::BestEffort(7));
+```
 
-spawn_background(async {
-    // Runs only when the core is otherwise idle
-});
+### spawn_on_queue
+
+Spawn into a queue by `QueueId` (useful when you have the ID but not the `TaskQueue` handle):
+
+```rust
+use monterey::{spawn_on_queue, QueueId};
+
+let qid: QueueId = requests.id();
+spawn_on_queue(qid, my_task());
 ```
 
 ### spawn_on
@@ -62,29 +92,25 @@ The future is delivered via `IORING_OP_MSG_RING`. When it completes, the result 
 
 ### yield_now
 
-Cooperatively yield execution, allowing other tasks at the same or higher priority to run:
+Cooperatively yield execution, allowing other tasks to run:
 
 ```rust
 use monterey::yield_now;
 
-// Yield preserves the task's priority level
+// Yield preserves the task's queue assignment
 yield_now().await;
 ```
 
-## Priority Levels
+## Scheduling
 
-monterey's default `PriorityScheduler` has 4 priority levels:
+monterey's default `QueueScheduler` uses weighted fair-share scheduling:
 
-| Level | Constant | Value | Use Case |
-|-------|----------|-------|----------|
-| HIGH | `PRIORITY_HIGH` | 0 | Latency-sensitive request handling |
-| NORMAL | `PRIORITY_NORMAL` | 1 | Default for `spawn()` |
-| LOW | `PRIORITY_LOW` | 2 | Background work (compaction, GC) |
-| IDLE | `PRIORITY_IDLE` | 3 | Housekeeping, metrics collection |
+- **Shares** control CPU distribution. A queue with shares=200 gets twice the CPU time of shares=100.
+- **Virtual runtime (vruntime)** tracks how much CPU each queue has consumed. The queue with the lowest vruntime runs next.
+- **Budget enforcement** limits how many polls a queue gets per event-loop turn (default 128). When exhausted, other queues get a chance to run. Budgets reset each turn.
+- **I/O priority** is automatically stamped on every SQE submitted by tasks in the queue, leveraging the kernel's BFQ/mq-deadline I/O schedulers.
 
-The scheduler drains all ready tasks at each priority level before moving to the next. Within a level, tasks run in FIFO order.
-
-Priority is **sticky** — a task keeps its priority across wake cycles. An IDLE task that yields remains IDLE when re-enqueued.
+The default queue (shares=100, budget=128) is always present. Tasks spawned with `spawn()` outside any queue scope land there.
 
 ## Channels
 

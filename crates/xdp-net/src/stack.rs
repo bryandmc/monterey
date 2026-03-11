@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use monterey_channel::{unbounded, UnboundedSender};
-use monterey_executor::spawn_background;
+use monterey_executor::spawn;
 use monterey_timer::sleep;
 use monterey_xdp::{XdpFrame, XdpPollMode, XdpRxStream, XdpSocket, XdpTx};
 
@@ -177,10 +177,10 @@ impl XdpNetStack {
         }));
 
         // Spawn the packet dispatcher.
-        spawn_background(dispatch_loop(inner.clone(), rx, our_mac, our_ip));
+        spawn(dispatch_loop(inner.clone(), rx, our_mac, our_ip));
 
         // Spawn the ARP retry task.
-        spawn_background(arp_retry_loop(inner.clone()));
+        spawn(arp_retry_loop(inner.clone()));
 
         Ok(Self { inner })
     }

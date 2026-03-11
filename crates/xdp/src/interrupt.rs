@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::task::Waker;
 
-use monterey_executor::spawn_background;
+use monterey_executor::spawn;
 use monterey_reactor::{with_reactor_mut, FixedFd, MultiCompletion, OpType};
 
 /// Register a multishot interrupt-driven poll waker for an XDP socket.
@@ -35,7 +35,7 @@ pub fn register_interrupt_poll(fd: FixedFd, rx_waker: Rc<RefCell<Option<Waker>>>
     });
 
     // Background task: drain multishot CQEs → wake RxStream.
-    spawn_background(async move {
+    spawn(async move {
         loop {
             let cqe = std::future::poll_fn(|cx| multi.poll_next(cx)).await;
             match cqe {

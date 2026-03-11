@@ -73,7 +73,6 @@ pub use monterey_executor::{
 
 // High-level spawn API.
 pub use monterey_executor::spawn;
-pub use monterey_executor::spawn_background;
 pub use monterey_executor::spawn_on;
 pub use monterey_executor::spawn_on_queue;
 pub use monterey_executor::yield_now;
