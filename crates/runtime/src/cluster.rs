@@ -1,15 +1,18 @@
-//! Cluster API — multi-core coordination with role-based placement and typed channels.
+//! Cluster API — the primary entrypoint for monterey applications.
 //!
-//! A `Cluster` is a higher-level wrapper around `Runtime` that provides:
-//! - **Roles**: Named groups of cores with per-role init functions.
-//! - **RoleContext**: Metadata about the core's position within its role.
-//! - **ClusterHandle**: Query role→core mappings and initiate shutdown.
+//! A `Cluster` provides two modes:
 //!
-//! The Cluster API handles placement and communication only — scheduling
-//! (queues, shares, ioprio) is managed at the task level via `TaskQueue`.
-//!
+//! **Homogeneous** — all cores run the same init function:
 //! ```ignore
-//! let cluster = Cluster::builder()
+//! Cluster::builder()
+//!     .cores(4)
+//!     .init(|| { spawn(my_server()); })
+//!     .run()?;
+//! ```
+//!
+//! **Role-based** — named groups of cores with per-role init functions:
+//! ```ignore
+//! Cluster::builder()
 //!     .role("acceptor", 1, |ctx| {
 //!         spawn(async move {
 //!             let listener = tcp_listen(addr, 128).await.unwrap();
@@ -19,18 +22,18 @@
 //!     .role("worker", 3, |_ctx| {
 //!         // Tasks arrive via spawn_on() from the acceptor.
 //!     })
-//!     .build();
-//!
-//! let (handle, join) = cluster.start()?;
+//!     .run()?;
 //! ```
+//!
+//! `ClusterHandle` provides role-based queries and graceful shutdown
+//! that works from any thread (including the main thread).
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::{
-    BufferConfig, CoreConfig, QueueScheduler, RingConfig, RuntimeJoinHandle,
-};
+use crate::{BufferConfig, CoreConfig, QueueScheduler, RingConfig, RuntimeJoinHandle};
 
 // ── RoleContext ───────────────────────────────────────────────────────────────
 
@@ -48,6 +51,19 @@ pub struct RoleContext {
     pub role: &'static str,
     /// Total cores in the cluster.
     pub cluster_size: usize,
+}
+
+impl RoleContext {
+    /// Returns `true` if this core is the first (index 0) within its role.
+    pub fn is_leader(&self) -> bool {
+        self.role_index == 0
+    }
+
+    /// Returns the core IDs of all cores in this role.
+    pub fn peer_core_ids(&self) -> Vec<usize> {
+        let base = self.core_id - self.role_index;
+        (base..base + self.role_size).collect()
+    }
 }
 
 // ── RoleConfig ───────────────────────────────────────────────────────────────
@@ -79,11 +95,16 @@ pub struct ClusterConfig {
 // ── ClusterHandle ────────────────────────────────────────────────────────────
 
 /// Handle to a running cluster. Provides role-based queries and shutdown.
+///
+/// `shutdown()` works from any thread — it sets a shared flag and signals
+/// each core's eventfd to wake blocked `submit_and_wait` calls.
 pub struct ClusterHandle {
     /// Total core count.
     pub core_count: usize,
     /// Role name → (start_core_id, core_count).
     roles: HashMap<&'static str, RoleInfo>,
+    /// Shared shutdown flag checked by the event loop on each core.
+    shutdown_flag: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,20 +128,24 @@ impl ClusterHandle {
     }
 
     /// Initiate graceful shutdown of all cores.
+    ///
+    /// Safe to call from any thread, including the main thread.
+    /// Sets a shared flag and signals each core's eventfd to wake
+    /// any blocked `submit_and_wait` call.
     pub fn shutdown(&self) {
-        use monterey_reactor::with_reactor_mut;
+        self.shutdown_flag.store(true, Ordering::Release);
 
-        for core_id in 0..self.core_count {
-            with_reactor_mut(|reactor| {
-                crate::RING_FD_TABLE.with(|t| {
-                    let table_guard = t.borrow();
-                    let table = table_guard
-                        .as_ref()
-                        .expect("shutdown: ring fd table not set");
-                    let target_fd = table.get(core_id);
-                    reactor.send_msg(target_fd, crate::MsgType::Shutdown as u32, 0);
-                });
-            });
+        // Signal each core's eventfd to unblock submit_and_wait.
+        if let Some(fds) = monterey_executor::WAKE_EVENTFDS.get() {
+            for i in 0..self.core_count {
+                let fd = fds[i].load(Ordering::Acquire);
+                if fd >= 0 {
+                    let val: u64 = 1;
+                    unsafe {
+                        libc::write(fd, &val as *const u64 as *const libc::c_void, 8);
+                    }
+                }
+            }
         }
     }
 }
@@ -128,14 +153,44 @@ impl ClusterHandle {
 // ── Cluster builder ──────────────────────────────────────────────────────────
 
 /// Builder for constructing a `Cluster`.
+///
+/// Supports two modes:
+/// - **Homogeneous**: `.cores(n).init(f)` — all cores run the same function.
+/// - **Role-based**: `.role(name, count, f)` — named groups with per-role init.
+///
+/// Mixing `.cores()`/`.init()` with `.role()` panics at build time.
 pub struct ClusterBuilder {
     roles: Vec<RoleConfig>,
     buffers: BufferConfig,
     ring: RingConfig,
     queues: Vec<crate::QueueConfig>,
+    // Homogeneous mode fields.
+    homogeneous_cores: Option<usize>,
+    homogeneous_init: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ClusterBuilder {
+    // ── Homogeneous mode ─────────────────────────────────────────────────
+
+    /// Set the number of cores (homogeneous mode).
+    ///
+    /// All cores will run the function provided via `.init()`.
+    pub fn cores(mut self, n: usize) -> Self {
+        self.homogeneous_cores = Some(n);
+        self
+    }
+
+    /// Set the init function for all cores (homogeneous mode).
+    ///
+    /// Called once per core after the reactor, buffers, and executor are ready.
+    /// Use [`spawn`](crate::spawn) inside to queue initial async tasks.
+    pub fn init(mut self, f: impl Fn() + Send + Sync + 'static) -> Self {
+        self.homogeneous_init = Some(Arc::new(f));
+        self
+    }
+
+    // ── Role-based mode ──────────────────────────────────────────────────
+
     /// Add a role with a name, core count, and init function.
     pub fn role(
         mut self,
@@ -172,6 +227,8 @@ impl ClusterBuilder {
         self
     }
 
+    // ── Common configuration ─────────────────────────────────────────────
+
     /// Set cluster-level buffer configuration (default for roles without overrides).
     pub fn buffers(mut self, buffers: BufferConfig) -> Self {
         self.buffers = buffers;
@@ -190,16 +247,62 @@ impl ClusterBuilder {
         self
     }
 
+    // ── Terminal methods ─────────────────────────────────────────────────
+
     /// Build the cluster configuration.
+    ///
+    /// # Panics
+    /// Panics if both homogeneous (`.cores()`/`.init()`) and role-based
+    /// (`.role()`) modes are used, or if neither mode is configured.
     pub fn build(self) -> Cluster {
+        let has_roles = !self.roles.is_empty();
+        let has_homogeneous =
+            self.homogeneous_cores.is_some() || self.homogeneous_init.is_some();
+
+        assert!(
+            !(has_roles && has_homogeneous),
+            "cannot mix .cores()/.init() with .role() — use one mode or the other"
+        );
+
+        let roles = if has_roles {
+            self.roles
+        } else if has_homogeneous {
+            let cores = self.homogeneous_cores.unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            });
+            let init = self
+                .homogeneous_init
+                .expect(".cores() used without .init()");
+            vec![RoleConfig {
+                name: "_default",
+                core_count: cores,
+                init: Arc::new(move |_ctx| init()),
+                buffers: None,
+                ring: None,
+            }]
+        } else {
+            panic!("cluster has no roles — use .cores().init() or .role()");
+        };
+
         Cluster {
             config: ClusterConfig {
-                roles: self.roles,
+                roles,
                 buffers: self.buffers,
                 ring: self.ring,
                 queues: self.queues,
             },
         }
+    }
+
+    /// Build, start, and block until all cores exit.
+    ///
+    /// Shorthand for `self.build().start()?.1.join()`.
+    pub fn run(self) -> io::Result<()> {
+        let cluster = self.build();
+        let (_handle, join) = cluster.start()?;
+        join.join()
     }
 }
 
@@ -222,6 +325,8 @@ impl Cluster {
             buffers: BufferConfig::default(),
             ring: RingConfig::default(),
             queues: Vec::new(),
+            homogeneous_cores: None,
+            homogeneous_init: None,
         }
     }
 
@@ -232,6 +337,9 @@ impl Cluster {
     pub fn start(self) -> io::Result<(ClusterHandle, RuntimeJoinHandle)> {
         let total_cores: usize = self.config.roles.iter().map(|r| r.core_count).sum();
         assert!(total_cores > 0, "cluster must have at least one core");
+
+        // Shared shutdown flag — checked by the event loop, set by ClusterHandle::shutdown().
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         // Assign core IDs to roles sequentially.
         let mut role_map: HashMap<&'static str, RoleInfo> = HashMap::new();
@@ -274,7 +382,7 @@ impl Cluster {
         // or falls back to the cluster defaults.
         let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(total_cores));
         let barrier = Arc::new(std::sync::Barrier::new(total_cores));
-        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let abort = Arc::new(AtomicBool::new(false));
 
         monterey_executor::init_external_wake_arrays();
 
@@ -300,6 +408,7 @@ impl Cluster {
             let buffers = per_core_buffers[core_id].clone();
             let ring = per_core_ring[core_id].clone();
             let queue_configs = Arc::clone(&queue_configs);
+            let shutdown_flag = Arc::clone(&shutdown_flag);
 
             // Extract the role's init function and context for this core.
             let core_role = &core_roles[core_id];
@@ -327,6 +436,7 @@ impl Cluster {
                     })
                 },
                 init_fn: Some(init_fn),
+                shutdown_flag: Some(shutdown_flag),
             };
 
             match std::thread::Builder::new()
@@ -336,7 +446,7 @@ impl Cluster {
                 }) {
                 Ok(thread) => threads.push(thread),
                 Err(e) => {
-                    abort.store(true, std::sync::atomic::Ordering::Release);
+                    abort.store(true, Ordering::Release);
                     for _ in threads.len()..total_cores {
                         barrier.wait();
                     }
@@ -351,6 +461,7 @@ impl Cluster {
         let handle = ClusterHandle {
             core_count: total_cores,
             roles: role_map,
+            shutdown_flag,
         };
         let join = RuntimeJoinHandle { threads };
 

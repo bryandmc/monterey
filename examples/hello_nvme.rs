@@ -9,11 +9,9 @@
 //!   - Read/write access to the device
 
 use std::path::Path;
-use std::sync::Arc;
 
 use monterey::{
-    nvme_flush, nvme_read, nvme_write, spawn, NvmeDevice, NvmeError, OwnedBuf, Runtime,
-    RuntimeConfig,
+    nvme_flush, nvme_read, nvme_write, spawn, NvmeDevice, NvmeError, OwnedBuf,
 };
 
 fn main() -> std::io::Result<()> {
@@ -23,24 +21,13 @@ fn main() -> std::io::Result<()> {
 
     println!("monterey hello_nvme: opening {dev_path}");
 
-    let dev_path = Arc::new(dev_path);
-    let config = RuntimeConfig {
-        core_count: 1,
-        init_fn: Some(Arc::new({
-            let dev_path = Arc::clone(&dev_path);
-            move || {
-                let dev_path = (*dev_path).clone();
-                spawn(async move {
-                    nvme_workload(dev_path).await;
-                    std::process::exit(0);
-                });
-            }
-        })),
-        ..RuntimeConfig::default()
-    };
-
-    let (_handle, join) = Runtime::start(config)?;
-    join.join()
+    monterey::run(move || {
+        let dev_path = dev_path.clone();
+        spawn(async move {
+            nvme_workload(dev_path).await;
+            std::process::exit(0);
+        });
+    })
 }
 
 /// The actual NVMe workload — runs on a monterey core thread.

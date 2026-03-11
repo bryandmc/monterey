@@ -14,9 +14,8 @@
 //!   sudo ip netns exec monterey-xdp bash -c 'echo "hello XDP" | nc -u -w1 10.99.0.1 9999'
 
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 
-use monterey::{spawn, Runtime, RuntimeConfig, XdpConfig, XdpNetConfig, XdpNetStack, XdpPollMode};
+use monterey::{spawn, XdpConfig, XdpNetConfig, XdpNetStack, XdpPollMode};
 
 fn main() -> std::io::Result<()> {
     let interface = std::env::args()
@@ -30,17 +29,10 @@ fn main() -> std::io::Result<()> {
 
     println!("xdp_udp_echo: interface={interface} port={port}");
 
-    let config = RuntimeConfig {
-        core_count: 1,
-        init_fn: Some(Arc::new(move || {
-            let iface = interface.clone();
-            spawn(echo_server(iface, port));
-        })),
-        ..RuntimeConfig::default()
-    };
-
-    let (_handle, join) = Runtime::start(config)?;
-    join.join()
+    monterey::run(move || {
+        let iface = interface.clone();
+        spawn(echo_server(iface, port));
+    })
 }
 
 async fn echo_server(interface: String, port: u16) {

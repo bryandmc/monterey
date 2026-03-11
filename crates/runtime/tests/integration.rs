@@ -2219,3 +2219,65 @@ fn sqpoll_with_iochain() {
         eprintln!("sqpoll_with_iochain: skipped (SQPOLL requires CAP_SYS_NICE)");
     }
 }
+
+// ── Cluster API tests ────────────────────────────────────────────────────────
+
+#[test]
+fn cluster_role_dispatch() {
+    use monterey::{Cluster, RoleContext};
+    use std::sync::atomic::AtomicUsize;
+
+    let acceptor_core = Arc::new(AtomicUsize::new(usize::MAX));
+    let acceptor_is_leader = Arc::new(AtomicBool::new(false));
+    let worker_count = Arc::new(AtomicUsize::new(0));
+    let worker_peers = Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
+
+    let ac = acceptor_core.clone();
+    let al = acceptor_is_leader.clone();
+    let wc = worker_count.clone();
+    let wp = worker_peers.clone();
+
+    let (handle, join) = Cluster::builder()
+        .role("acceptor", 1, move |ctx: RoleContext| {
+            ac.store(ctx.core_id, Ordering::SeqCst);
+            al.store(ctx.is_leader(), Ordering::SeqCst);
+            assert_eq!(ctx.role, "acceptor");
+            assert_eq!(ctx.role_size, 1);
+            assert_eq!(ctx.role_index, 0);
+            assert_eq!(ctx.cluster_size, 3);
+        })
+        .role("worker", 2, move |ctx: RoleContext| {
+            wc.fetch_add(1, Ordering::SeqCst);
+            wp.lock().unwrap().push(ctx.peer_core_ids());
+            assert_eq!(ctx.role, "worker");
+            assert_eq!(ctx.role_size, 2);
+            assert_eq!(ctx.cluster_size, 3);
+        })
+        .build()
+        .start()
+        .expect("cluster start failed");
+
+    // Verify role→core mapping.
+    assert_eq!(handle.cores_for_role("acceptor"), vec![0]);
+    assert_eq!(handle.cores_for_role("worker"), vec![1, 2]);
+    assert_eq!(handle.cores_for_role("nonexistent"), Vec::<usize>::new());
+    assert_eq!(handle.core_count(), 3);
+
+    // Give cores a moment to run init.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Verify RoleContext values.
+    assert_eq!(acceptor_core.load(Ordering::SeqCst), 0);
+    assert!(acceptor_is_leader.load(Ordering::SeqCst));
+    assert_eq!(worker_count.load(Ordering::SeqCst), 2);
+
+    // Verify peer_core_ids() returns consistent results.
+    let peers = worker_peers.lock().unwrap();
+    for p in peers.iter() {
+        assert_eq!(p, &vec![1, 2]);
+    }
+
+    // Shutdown from main thread (non-monterey thread) — must not panic.
+    handle.shutdown();
+    join.join().expect("cluster join failed");
+}

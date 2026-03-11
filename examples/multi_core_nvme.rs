@@ -10,11 +10,10 @@
 //!   Default: /dev/ng0n1, 64 LBAs per core
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use monterey::{
-    current_core_id, nvme_read, sleep, spawn, NvmeDevice, NvmeError, Runtime, RuntimeConfig,
+    current_core_id, nvme_read, sleep, spawn, NvmeDevice, NvmeError,
 };
 
 fn main() -> std::io::Result<()> {
@@ -38,21 +37,10 @@ fn main() -> std::io::Result<()> {
         dev_path.display()
     );
 
-    let dev_path = Arc::new(dev_path);
-    let config = RuntimeConfig {
-        core_count,
-        init_fn: Some(Arc::new({
-            let dev_path = Arc::clone(&dev_path);
-            move || {
-                let dev_path = (*dev_path).clone();
-                spawn(nvme_bench_core(dev_path, lba_count));
-            }
-        })),
-        ..RuntimeConfig::default()
-    };
-
-    let (_handle, join) = Runtime::start(config)?;
-    join.join()
+    monterey::run_on(core_count, move || {
+        let dev_path = dev_path.clone();
+        spawn(nvme_bench_core(dev_path, lba_count));
+    })
 }
 
 /// Per-core NVMe benchmark workload.

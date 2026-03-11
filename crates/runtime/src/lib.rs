@@ -15,17 +15,33 @@
 //! # Quick Start
 //!
 //! ```no_run
-//! use monterey::{Runtime, RuntimeConfig, spawn};
+//! monterey::run(|| {
+//!     monterey::spawn(async {
+//!         println!("hello from monterey!");
+//!     });
+//! }).unwrap();
+//! ```
 //!
-//! fn main() -> std::io::Result<()> {
-//!     let config = RuntimeConfig {
-//!         core_count: 2,
-//!         ..RuntimeConfig::default()
-//!     };
-//!     let (handle, join) = Runtime::start(config)?;
-//!     drop(handle);
-//!     join.join()
-//! }
+//! For multi-core:
+//!
+//! ```no_run
+//! monterey::run_on(4, || {
+//!     monterey::spawn(async {
+//!         println!("core {} ready", monterey::current_core_id());
+//!     });
+//! }).unwrap();
+//! ```
+//!
+//! For role-based multi-core setups, use [`Cluster::builder()`]:
+//!
+//! ```no_run
+//! use monterey::{Cluster, spawn};
+//!
+//! Cluster::builder()
+//!     .role("acceptor", 1, |ctx| { /* ... */ })
+//!     .role("worker", 3, |_ctx| { /* ... */ })
+//!     .run()
+//!     .unwrap();
 //! ```
 
 mod blocking;
@@ -128,7 +144,7 @@ pub use monterey_xdp_net::{
 };
 
 // Cluster API.
-pub use cluster::{Cluster, ClusterConfig, ClusterHandle, RoleConfig, RoleContext};
+pub use cluster::{Cluster, ClusterBuilder, ClusterConfig, ClusterHandle, RoleConfig, RoleContext};
 
 // ── Message types (cross-core) ────────────────────────────────────────────────
 
@@ -248,9 +264,49 @@ pub fn core_count() -> usize {
     RING_FD_TABLE.with(|t| t.borrow().as_ref().map(|tbl| tbl.len()).unwrap_or(1))
 }
 
+// ── Convenience entrypoints ───────────────────────────────────────────────────
+
+/// Start a single-core runtime and run `init` on it.
+///
+/// This is the simplest way to start monterey. The init function is called
+/// once after the core is fully initialized — use [`spawn`] inside to queue
+/// async tasks.
+///
+/// Blocks until all cores exit.
+///
+/// ```no_run
+/// monterey::run(|| {
+///     monterey::spawn(async { println!("hello!"); });
+/// }).unwrap();
+/// ```
+pub fn run(init: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
+    Cluster::builder().cores(1).init(init).run()
+}
+
+/// Start a multi-core runtime and run `init` on each core.
+///
+/// Each core calls `init` independently after initialization. Use
+/// [`current_core_id()`] to run different logic on different cores.
+///
+/// Blocks until all cores exit.
+///
+/// ```no_run
+/// monterey::run_on(4, || {
+///     monterey::spawn(async {
+///         println!("core {} ready", monterey::current_core_id());
+///     });
+/// }).unwrap();
+/// ```
+pub fn run_on(cores: usize, init: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
+    Cluster::builder().cores(cores).init(init).run()
+}
+
 // ── Runtime lifecycle ─────────────────────────────────────────────────────────
 
-/// Configuration for the monterey runtime.
+/// Low-level runtime configuration.
+///
+/// Most users should prefer [`run()`], [`run_on()`], or [`Cluster::builder()`]
+/// for a simpler startup experience.
 pub struct RuntimeConfig {
     /// Number of core threads to start.
     ///
@@ -354,6 +410,7 @@ impl Runtime {
                     })
                 },
                 init_fn: Some(init_fn),
+                shutdown_flag: None,
             };
 
             match thread::Builder::new()

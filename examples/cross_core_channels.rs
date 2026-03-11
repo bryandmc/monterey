@@ -7,24 +7,16 @@
 //! Usage:
 //!   cargo run --example cross_core_channels
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use monterey::{current_core_id, sleep, spawn, spawn_on, Runtime, RuntimeConfig};
+use monterey::{current_core_id, sleep, spawn, spawn_on};
 
 fn main() -> std::io::Result<()> {
-    let config = RuntimeConfig {
-        core_count: 2,
-        init_fn: Some(Arc::new(|| {
-            if current_core_id() == 0 {
-                spawn(run_all_tests());
-            }
-        })),
-        ..RuntimeConfig::default()
-    };
-
-    let (_handle, join) = Runtime::start(config)?;
-    join.join()
+    monterey::run_on(2, || {
+        if current_core_id() == 0 {
+            spawn(run_all_tests());
+        }
+    })
 }
 
 async fn run_all_tests() {

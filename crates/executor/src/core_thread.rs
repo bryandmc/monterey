@@ -1,5 +1,6 @@
 //! Core thread initialization and the main event loop.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
 use monterey_buffers::{
@@ -40,6 +41,9 @@ pub struct CoreConfig {
     pub scheduler: Box<dyn FnOnce() -> Box<dyn Scheduler> + Send>,
     /// Optional function to run on this core after initialization.
     pub init_fn: Option<Box<dyn FnOnce() + Send>>,
+    /// Optional shared shutdown flag. When set to `true` by an external thread,
+    /// the event loop initiates graceful shutdown. Used by `ClusterHandle::shutdown()`.
+    pub shutdown_flag: Option<Arc<AtomicBool>>,
 }
 
 /// Entry point for each core thread.
@@ -250,8 +254,15 @@ pub fn core_main(
             (idle, has_iopoll)
         };
 
-        // f. Check shutdown before blocking — the shutdown MSG_RING CQE
-        //    was already consumed above, so no further CQEs will arrive.
+        // f. Check external shutdown flag (set by ClusterHandle::shutdown()).
+        if let Some(ref flag) = config.shutdown_flag {
+            if flag.load(Ordering::Acquire) {
+                executor.initiate_shutdown();
+            }
+        }
+
+        // f2. Check shutdown before blocking — the shutdown MSG_RING CQE
+        //     was already consumed above, so no further CQEs will arrive.
         if executor.is_shutdown() {
             break;
         }
@@ -271,6 +282,14 @@ pub fn core_main(
                 // triggers kernel softirq processing (NAPI), ensuring veth
                 // and NIC packets reach the XDP Rx ring.
                 let _ = reactor.submit_and_flush();
+            } else if config.shutdown_flag.is_some() {
+                // Cluster mode: use a short timeout so we periodically check
+                // the shutdown flag even if the eventfd signal is missed
+                // (e.g., during concurrent test execution).
+                let _ = reactor.submit_and_wait_timeout(
+                    1,
+                    std::time::Duration::from_millis(50),
+                );
             } else {
                 let _ = reactor.submit_and_wait(1);
             }

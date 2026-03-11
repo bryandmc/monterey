@@ -6,24 +6,16 @@
 //! Usage:
 //!   cargo run --example priority_tasks
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use monterey::{current_core_id, sleep, spawn, IoPriority, Runtime, RuntimeConfig, TaskQueue};
+use monterey::{current_core_id, sleep, spawn, IoPriority, TaskQueue};
 
 fn main() -> std::io::Result<()> {
-    let config = RuntimeConfig {
-        core_count: 1,
-        init_fn: Some(Arc::new(|| {
-            spawn(run_priority_demo());
-        })),
-        ..RuntimeConfig::default()
-    };
-
     println!("priority_tasks: starting runtime");
 
-    let (_handle, join) = Runtime::start(config)?;
-    join.join()
+    monterey::run(|| {
+        spawn(run_priority_demo());
+    })
 }
 
 /// Simulate a high-priority foreground task (e.g., serving a network request).

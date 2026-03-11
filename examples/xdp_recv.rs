@@ -15,10 +15,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use monterey::{
-    spawn, yield_now, Runtime, RuntimeConfig, XdpConfig, XdpPollMode, XdpRxStream, XdpSocket,
+    spawn, yield_now, XdpConfig, XdpPollMode, XdpRxStream, XdpSocket,
 };
 
 fn main() -> std::io::Result<()> {
@@ -33,17 +32,10 @@ fn main() -> std::io::Result<()> {
 
     println!("xdp_recv: interface={interface} queue_id={queue_id}");
 
-    let config = RuntimeConfig {
-        core_count: 1,
-        init_fn: Some(Arc::new(move || {
-            let iface = interface.clone();
-            spawn(recv_loop(iface, queue_id));
-        })),
-        ..RuntimeConfig::default()
-    };
-
-    let (_handle, join) = Runtime::start(config)?;
-    join.join()
+    monterey::run(move || {
+        let iface = interface.clone();
+        spawn(recv_loop(iface, queue_id));
+    })
 }
 
 async fn recv_loop(interface: String, queue_id: u32) {

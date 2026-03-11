@@ -13,11 +13,10 @@
 //!   client ◄──splice── pipe ◄──splice── upstream
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use monterey::{
-    accept_once, close, pipe, spawn, splice, tcp_connect, tcp_listen, FixedFd, Runtime,
-    RuntimeConfig, SpliceFlags,
+    accept_once, close, pipe, spawn, splice, tcp_connect, tcp_listen, FixedFd,
+    SpliceFlags,
 };
 
 fn main() -> std::io::Result<()> {
@@ -35,16 +34,9 @@ fn main() -> std::io::Result<()> {
 
     println!("tcp_proxy: {listen_addr} → {upstream_addr}");
 
-    let config = RuntimeConfig {
-        core_count: 1,
-        init_fn: Some(Arc::new(move || {
-            spawn(run_proxy(listen_addr, upstream_addr));
-        })),
-        ..RuntimeConfig::default()
-    };
-
-    let (_handle, join) = Runtime::start(config)?;
-    join.join()
+    monterey::run(move || {
+        spawn(run_proxy(listen_addr, upstream_addr));
+    })
 }
 
 /// Accept loop: for each client, connect to upstream and splice bidirectionally.

@@ -13,11 +13,9 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 
 use monterey::{
-    accept_once, close, recv, send, spawn, tcp_listen, FixedFd, LazySocketAddr, Runtime,
-    RuntimeConfig,
+    accept_once, close, recv, send, spawn, tcp_listen, FixedFd, LazySocketAddr,
 };
 
 fn main() -> std::io::Result<()> {
@@ -29,16 +27,9 @@ fn main() -> std::io::Result<()> {
 
     println!("echo_server: listening on {addr}");
 
-    let config = RuntimeConfig {
-        core_count: 1,
-        init_fn: Some(Arc::new(move || {
-            spawn(run_server(addr));
-        })),
-        ..RuntimeConfig::default()
-    };
-
-    let (_handle, join) = Runtime::start(config)?;
-    join.join()
+    monterey::run(move || {
+        spawn(run_server(addr));
+    })
 }
 
 /// Accept loop: bind, listen, accept connections, spawn per-connection tasks.
