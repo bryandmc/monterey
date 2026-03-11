@@ -101,6 +101,7 @@ async fn run_fs_bench() {
             let pool = current_buf_pool();
             let mut buf = acquire_buf(&pool).expect("acquire buf for direct pre-fill");
             buf.as_mut_slice()[..4096].fill(0xAB);
+            buf.set_len(4096);
             match write_direct(fd, 0, &buf).await {
                 Ok(_) => (Some(fd), true),
                 Err(_) => {
@@ -284,6 +285,7 @@ async fn bench_direct_write_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
     let pool = current_buf_pool();
     let mut buf = acquire_buf(&pool).expect("acquire buf for direct write");
     buf.as_mut_slice()[..4096].fill(0xAB);
+    buf.set_len(4096);
 
     let warmup = DIRECT_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {

@@ -83,7 +83,7 @@ pub async fn send_zc(fd: FixedFd, data: OwnedBuf) -> io::Result<usize> {
         let sqe = io_uring::opcode::SendZc::new(
             io_uring::types::Fixed(fd.index()),
             data.as_ptr(),
-            data.capacity() as u32,
+            data.len() as u32,
         )
         .build()
         .user_data(ud);
@@ -167,7 +167,7 @@ pub async fn send_zc_report(fd: FixedFd, data: &OwnedBuf) -> io::Result<ZcSendRe
         let sqe = io_uring::opcode::SendZc::new(
             io_uring::types::Fixed(fd.index()),
             data.as_ptr(),
-            data.capacity() as u32,
+            data.len() as u32,
         )
         .zc_flags(IORING_SEND_ZC_REPORT_USAGE)
         .build()

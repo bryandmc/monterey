@@ -45,7 +45,12 @@ pub struct CoreConfig {
 /// Entry point for each core thread.
 ///
 /// Called by `Runtime::start()` on a freshly-spawned OS thread.
-pub fn core_main(config: CoreConfig, ring_fd_table: Arc<RingFdTable>, init_barrier: Arc<Barrier>) {
+pub fn core_main(
+    config: CoreConfig,
+    ring_fd_table: Arc<RingFdTable>,
+    init_barrier: Arc<Barrier>,
+    abort: Arc<std::sync::atomic::AtomicBool>,
+) {
     // 1. Pin to physical core.
     pin_to_core(config.physical_core);
 
@@ -119,6 +124,20 @@ pub fn core_main(config: CoreConfig, ring_fd_table: Arc<RingFdTable>, init_barri
     // 7. Publish our ring fd and wait for all cores to be ready.
     ring_fd_table.publish(config.core_id, reactor.ring_fd());
     init_barrier.wait();
+
+    // If another thread failed to spawn, abort this core early.
+    if abort.load(std::sync::atomic::Ordering::Acquire) {
+        // Clean up: close eventfd, unregister buffers, drop reactor.
+        if let Some(fds) = WAKE_EVENTFDS.get() {
+            let raw = fds[config.core_id].swap(-1, std::sync::atomic::Ordering::Release);
+            if raw >= 0 {
+                unsafe { libc::close(raw) };
+            }
+        }
+        let _ = reactor.unregister_buffers();
+        let _ = reactor.unregister_buf_ring(provided_ring.group_id());
+        return;
+    }
     // After the barrier, all ring fds are available for MSG_RING.
 
     // 8. Wrap fixed pool in WaitingBufferPool (adds async wait-on-exhaustion).

@@ -172,7 +172,10 @@ impl Scheduler for QueueScheduler {
     }
 
     fn enqueue_to_queue(&mut self, id: TaskId, queue: QueueId) {
-        let idx = (queue.0 as usize).min(self.queues.len().saturating_sub(1));
+        let idx = queue.0 as usize;
+        // Fall back to default queue for unrecognized queue IDs (queue may
+        // have been created on a different core or not yet registered).
+        let idx = if idx < self.queues.len() { idx } else { 0 };
         self.queues[idx].ready.push_back(id);
         self.count += 1;
     }

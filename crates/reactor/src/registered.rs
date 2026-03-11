@@ -150,6 +150,11 @@ impl FixedFileTable {
     /// (e.g., multishot accept, pipe). We need to sync our tracking with
     /// the kernel's choice. O(1).
     pub fn mark_occupied(&mut self, index: u32) {
+        assert!(
+            (index as usize) < self.fds.len(),
+            "mark_occupied: slot {index} out of range (capacity {})",
+            self.fds.len()
+        );
         debug_assert!(
             self.fds[index as usize].is_none(),
             "mark_occupied: slot {index} already occupied"

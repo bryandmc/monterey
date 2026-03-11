@@ -168,15 +168,15 @@ impl ZcRxIfq {
         // 6. Extract refill ring pointers from mmap'd base + kernel-provided offsets.
         //    The kernel wrote these offsets during register_ifq; validate they
         //    fall within the mmap'd region (defends against kernel bugs / compat issues).
-        debug_assert!(
+        assert!(
             (off_head as usize) + std::mem::size_of::<AtomicU32>() <= refill_ring_size,
             "refill head offset {off_head} out of mmap bounds ({refill_ring_size})",
         );
-        debug_assert!(
+        assert!(
             (off_tail as usize) + std::mem::size_of::<AtomicU32>() <= refill_ring_size,
             "refill tail offset {off_tail} out of mmap bounds ({refill_ring_size})",
         );
-        debug_assert!(
+        assert!(
             (off_rqes as usize) < refill_ring_size,
             "refill rqes offset {off_rqes} out of mmap bounds ({refill_ring_size})",
         );
@@ -306,7 +306,7 @@ impl ZcRxStream {
                 let area_offset = off & !IORING_ZCRX_AREA_MASK;
 
                 let ifq = unsafe { &*self.ifq };
-                debug_assert!(
+                assert!(
                     (area_offset as usize) + (raw.result as usize) <= ifq.area_size,
                     "ZC Rx area_offset {} + len {} exceeds area_size {}",
                     area_offset,

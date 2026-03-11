@@ -316,6 +316,7 @@ fn fs_write_read_roundtrip() {
             let pool = current_buf_pool();
             let mut buf = acquire_buf(&pool).expect("no buffer available");
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+            buf.set_len(data.len());
             let written = write_direct(fd, 0, &buf).await.expect("write failed");
             assert!(written >= data.len());
 
@@ -439,6 +440,7 @@ fn fs_fsync_fdatasync() {
             let mut buf = acquire_buf(&pool).expect("no buffer available");
             let data = b"fsync test data";
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+            buf.set_len(data.len());
             write_direct(fd, 0, &buf).await.expect("write failed");
 
             // Both fsync and fdatasync should succeed without error.
@@ -893,6 +895,7 @@ fn tcp_send_zc_report() {
             let mut buf = acquire_buf(&pool).expect("acquire buf");
             let data = b"zc report test";
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+            buf.set_len(data.len());
 
             let result = send_zc_report(client, &buf)
                 .await

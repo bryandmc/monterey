@@ -21,11 +21,17 @@ pub fn instant_to_timespec(deadline: Instant) -> libc::timespec {
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
 
     let remaining = deadline.saturating_duration_since(now_instant);
-    let total_ns =
-        (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64) + remaining.as_nanos() as u64;
+
+    // Add remaining duration to current CLOCK_MONOTONIC, avoiding overflow.
+    let mut sec = ts.tv_sec as u64 + remaining.as_secs();
+    let mut nsec = ts.tv_nsec as u64 + remaining.subsec_nanos() as u64;
+    if nsec >= 1_000_000_000 {
+        nsec -= 1_000_000_000;
+        sec = sec.saturating_add(1);
+    }
 
     libc::timespec {
-        tv_sec: (total_ns / 1_000_000_000) as libc::time_t,
-        tv_nsec: (total_ns % 1_000_000_000) as libc::c_long,
+        tv_sec: sec as libc::time_t,
+        tv_nsec: nsec as libc::c_long,
     }
 }

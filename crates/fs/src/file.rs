@@ -270,6 +270,7 @@ pub async fn read_direct(fd: FixedFd, offset: u64, mut buf: OwnedBuf) -> io::Res
 
 /// O_DIRECT write (bypasses page cache).
 ///
+/// Writes `buf.len()` bytes from the registered buffer.
 /// Submitted to the IOPOLL ring if available, falling back to the main ring.
 pub async fn write_direct(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {
@@ -278,7 +279,7 @@ pub async fn write_direct(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Resul
         let sqe = io_uring::opcode::WriteFixed::new(
             io_uring::types::Fixed(fd.index()),
             buf.as_ptr(),
-            buf.capacity() as u32,
+            buf.len() as u32,
             buf.index(),
         )
         .offset(offset)
@@ -417,12 +418,15 @@ pub async fn read_buf_n(
 
 /// Buffered write from a pre-registered buffer (main ring).
 ///
-/// Writes `buf.capacity()` bytes from the registered `OwnedBuf` to the
+/// Writes `buf.len()` bytes from the registered `OwnedBuf` to the
 /// file at the given offset. Uses `IORING_OP_WRITE_FIXED` so the kernel
 /// skips `copy_from_user` (pages are already pinned). Always uses the
 /// main ring (suitable for page-cache-backed writes).
+///
+/// To write the full buffer capacity, use [`write_buf_n`] with
+/// `buf.capacity() as u32`.
 pub async fn write_buf(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Result<usize> {
-    monterey_reactor::write_fixed(fd, buf.as_ptr(), buf.capacity() as u32, buf.index(), offset)
+    monterey_reactor::write_fixed(fd, buf.as_ptr(), buf.len() as u32, buf.index(), offset)
         .await
 }
 

@@ -82,13 +82,19 @@ impl Drop for SleepFuture {
         // If a timer SQE is in flight, cancel it so the kernel doesn't post
         // a spurious CQE for a slot that no longer exists.
         if let SleepState::Waiting {
-            user_data, ts_idx, ..
+            user_data,
+            slot_id,
+            ts_idx,
         } = self.state
         {
-            try_with_reactor_mut(|reactor| {
+            // try_with_reactor_mut returns None during shutdown (reactor
+            // already torn down). In that case the slab, timespec pool, and
+            // ring are all being freed — nothing to clean up.
+            let _ = try_with_reactor_mut(|reactor| {
                 reactor.cancel_op(user_data);
                 reactor.release_timespec(ts_idx);
             });
+            let _ = slot_id; // suppress unused warning; freed with slab if reactor gone
         }
     }
 }

@@ -25,8 +25,7 @@ impl Notify {
         NotifiedFuture {
             notify: self,
             registered: false,
-        }
-        .await
+        }.await
     }
 
     /// Wake one waiting task (FIFO order).
@@ -53,6 +52,11 @@ impl Default for Notify {
 
 struct NotifiedFuture<'a> {
     notify: &'a Notify,
+    /// `false` = not yet registered, `true` = waker is in the waiter queue.
+    ///
+    /// In monterey's thread-per-core model, a task is only re-polled when its
+    /// waker is invoked (no spurious wakes). So if we're polled again after
+    /// registering, it means notify_one/notify_all consumed our waker.
     registered: bool,
 }
 

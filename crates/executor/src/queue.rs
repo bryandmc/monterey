@@ -254,6 +254,12 @@ impl TaskQueueBuilder {
         });
         let id = NEXT_QUEUE_ID.with(|n| {
             let id = n.get();
+            assert!(
+                (id as usize) < MAX_QUEUES,
+                "maximum {} queues per core exceeded (would allocate QueueId({}))",
+                MAX_QUEUES,
+                id
+            );
             n.set(id + 1);
             id
         });

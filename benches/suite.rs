@@ -255,6 +255,7 @@ async fn bench_file_roundtrip() -> BenchResult {
     // 4 KiB write buffer from the registered pool.
     let mut wbuf = acquire_buf(&current_buf_pool()).expect("acquire write buf");
     wbuf.as_mut_slice()[..4096].fill(0xAB);
+    wbuf.set_len(4096);
 
     // Warmup.
     for _ in 0..100 {

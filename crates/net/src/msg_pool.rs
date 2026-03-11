@@ -114,7 +114,18 @@ impl MsgPool {
     }
 
     fn alloc_raw(&mut self) -> MsgSlotIdx {
-        MsgSlotIdx(self.free_stack.pop().expect("MsgPool exhausted"))
+        if self.free_stack.is_empty() {
+            // Grow the pool by doubling capacity.
+            let old_len = self.entries.len() as u32;
+            let grow = old_len.max(16);
+            for _ in 0..grow {
+                // SAFETY: MsgSlot is a plain-data struct; zeroed is a valid initial state.
+                self.entries.push(unsafe { std::mem::zeroed() });
+            }
+            self.free_stack
+                .extend((old_len..old_len + grow).rev());
+        }
+        MsgSlotIdx(self.free_stack.pop().unwrap())
     }
 
     /// Allocate a slot for `accept` (provides sockaddr + addrlen pointers).

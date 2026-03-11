@@ -126,6 +126,10 @@ const TASK_ID_MASK: u64 = (1 << TASK_ID_BITS) - 1;
 
 #[inline]
 fn encode_waker_data(core_id: usize, task_id: TaskId) -> *const () {
+    debug_assert!(
+        core_id <= 0xFFFF,
+        "core_id {core_id} exceeds 16-bit waker encoding limit"
+    );
     let val = ((core_id as u64) << TASK_ID_BITS) | (task_id.0 as u64 & TASK_ID_MASK);
     val as *const ()
 }

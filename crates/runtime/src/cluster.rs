@@ -108,8 +108,19 @@ impl ClusterHandle {
 
     /// Initiate graceful shutdown of all cores.
     pub fn shutdown(&self) {
+        use monterey_reactor::with_reactor_mut;
+
         for core_id in 0..self.core_count {
-            crate::send_to_core(core_id, 0); // TODO: use proper shutdown signal
+            with_reactor_mut(|reactor| {
+                crate::RING_FD_TABLE.with(|t| {
+                    let table_guard = t.borrow();
+                    let table = table_guard
+                        .as_ref()
+                        .expect("shutdown: ring fd table not set");
+                    let target_fd = table.get(core_id);
+                    reactor.send_msg(target_fd, crate::MsgType::Shutdown as u32, 0);
+                });
+            });
         }
     }
 }
@@ -263,6 +274,7 @@ impl Cluster {
         // or falls back to the cluster defaults.
         let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(total_cores));
         let barrier = Arc::new(std::sync::Barrier::new(total_cores));
+        let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         monterey_executor::init_external_wake_arrays();
 
@@ -282,8 +294,9 @@ impl Cluster {
         }
 
         for core_id in 0..total_cores {
-            let ring_fd_table = Arc::clone(&ring_fd_table);
-            let barrier = Arc::clone(&barrier);
+            let thread_rfd = Arc::clone(&ring_fd_table);
+            let thread_barrier = Arc::clone(&barrier);
+            let thread_abort = Arc::clone(&abort);
             let buffers = per_core_buffers[core_id].clone();
             let ring = per_core_ring[core_id].clone();
             let queue_configs = Arc::clone(&queue_configs);
@@ -316,13 +329,23 @@ impl Cluster {
                 init_fn: Some(init_fn),
             };
 
-            let thread = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name(format!("monterey-{}-{}", core_roles[core_id].ctx.role, core_roles[core_id].ctx.role_index))
                 .spawn(move || {
-                    monterey_executor::core_main(core_cfg, ring_fd_table, barrier);
-                })?;
-
-            threads.push(thread);
+                    monterey_executor::core_main(core_cfg, thread_rfd, thread_barrier, thread_abort);
+                }) {
+                Ok(thread) => threads.push(thread),
+                Err(e) => {
+                    abort.store(true, std::sync::atomic::Ordering::Release);
+                    for _ in threads.len()..total_cores {
+                        barrier.wait();
+                    }
+                    for t in threads {
+                        let _ = t.join();
+                    }
+                    return Err(e);
+                }
+            }
         }
 
         let handle = ClusterHandle {

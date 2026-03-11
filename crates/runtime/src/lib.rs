@@ -32,6 +32,7 @@ mod blocking;
 pub mod cluster;
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
@@ -305,6 +306,10 @@ impl Runtime {
         let core_count = config.core_count;
         let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(core_count));
         let barrier = Arc::new(StdBarrier::new(core_count));
+        // Abort flag: set if any thread fails to spawn. Threads check this
+        // after the barrier and exit early, preventing a partial startup from
+        // running an incomplete cluster.
+        let abort = Arc::new(AtomicBool::new(false));
 
         // Initialize per-core external wake arrays (idempotent).
         monterey_executor::init_external_wake_arrays();
@@ -313,8 +318,9 @@ impl Runtime {
         let mut threads = Vec::with_capacity(core_count);
 
         for core_id in 0..core_count {
-            let ring_fd_table = Arc::clone(&ring_fd_table);
-            let barrier = Arc::clone(&barrier);
+            let thread_rfd = Arc::clone(&ring_fd_table);
+            let thread_barrier = Arc::clone(&barrier);
+            let thread_abort = Arc::clone(&abort);
             let ring = config.ring.clone();
             let buffers = config.buffers.clone();
             let queue_configs = Arc::clone(&queue_configs);
@@ -350,13 +356,28 @@ impl Runtime {
                 init_fn: Some(init_fn),
             };
 
-            let thread = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("monterey-core-{core_id}"))
                 .spawn(move || {
-                    core_main(core_cfg, ring_fd_table, barrier);
-                })?;
-
-            threads.push(thread);
+                    core_main(core_cfg, thread_rfd, thread_barrier, thread_abort);
+                }) {
+                Ok(thread) => threads.push(thread),
+                Err(e) => {
+                    // Signal already-spawned threads to abort after the barrier.
+                    abort.store(true, Ordering::Release);
+                    // Unblock threads waiting at the barrier by completing it
+                    // from the main thread.
+                    for _ in threads.len()..core_count {
+                        barrier.wait();
+                    }
+                    // Join all already-spawned threads (they will see the abort
+                    // flag after the barrier and exit).
+                    for t in threads {
+                        let _ = t.join();
+                    }
+                    return Err(e);
+                }
+            }
         }
 
         let handle = RuntimeHandle { core_count };

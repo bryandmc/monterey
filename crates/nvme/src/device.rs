@@ -39,7 +39,13 @@ impl NvmeDevice {
     /// Must be called from a monterey core thread (uses `current_buf_pool()`).
     pub async fn open(path: &Path) -> Result<Self, NvmeError> {
         // Open the character device via io_uring IORING_OP_OPENAT.
-        let path_cstr = std::ffi::CString::new(path.to_str().unwrap())
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| NvmeError::KernelError(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "NVMe device path is not valid UTF-8",
+            )))?;
+        let path_cstr = std::ffi::CString::new(path_str)
             .map_err(|e| NvmeError::KernelError(std::io::Error::other(e)))?;
 
         let slot_id = with_reactor_mut(|reactor| {
@@ -60,16 +66,14 @@ impl NvmeDevice {
         let (result, _) = YieldOnCompletion::new(slot_id).await;
         let raw_fd = check_io_result(result).map_err(NvmeError::KernelError)?;
 
-        // Register as a fixed fd with the reactor.
-        let fixed_fd = with_reactor_mut(|reactor| reactor.register_files_all(&[raw_fd]))
-            .map_err(NvmeError::KernelError)?[0];
-
         // ── Identify Namespace via ioctl ────────────────────────────────────
         //
         // The namespace generic device (/dev/ngXnY) does not support admin
         // commands via IORING_OP_URING_CMD — only I/O commands are accepted
         // through uring_cmd. Use a synchronous ioctl for this one-time setup.
-        let buf_pool = current_buf_pool();
+        //
+        // We run the ioctl BEFORE registering the fixed fd so that on failure
+        // we only close the raw fd (no double-close risk).
         let nsid = 1u32;
         let mut identify_buf = vec![0u8; 4096];
         let mut cmd = NvmeCommand::admin_identify_ns(nsid);
@@ -78,11 +82,26 @@ impl NvmeDevice {
 
         let ret = unsafe { libc::ioctl(raw_fd, NVME_IOCTL_ADMIN_CMD, &cmd) };
         if ret != 0 {
+            let err = std::io::Error::last_os_error();
             unsafe { libc::close(raw_fd) };
-            return Err(NvmeError::KernelError(std::io::Error::last_os_error()));
+            return Err(NvmeError::KernelError(err));
         }
 
         let params = NvmeDeviceParams::from_identify_namespace(&identify_buf);
+
+        // Register as a fixed fd with the reactor.
+        let fixed_fd = match with_reactor_mut(|reactor| reactor.register_files_all(&[raw_fd])) {
+            Ok(fds) => fds[0],
+            Err(e) => {
+                unsafe { libc::close(raw_fd) };
+                return Err(NvmeError::KernelError(e));
+            }
+        };
+
+        // Close the raw fd — the fixed file table entry keeps the kernel file alive.
+        unsafe { libc::close(raw_fd) };
+
+        let buf_pool = current_buf_pool();
 
         Ok(Self {
             path: path.to_path_buf(),

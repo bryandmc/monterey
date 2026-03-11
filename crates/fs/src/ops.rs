@@ -151,19 +151,11 @@ pub async fn statx(path: &Path, mask: StatxMask) -> io::Result<libc::statx> {
 /// Opens the directory, calls fsync, then closes it. Essential for databases
 /// after `rename()` to ensure the directory entry update is durable on disk.
 pub async fn dirsync(path: &Path) -> io::Result<()> {
-    use crate::file::{open, OpenFlags};
+    use crate::file::{close, open, OpenFlags};
 
     let fd = open(path, OpenFlags::read_only()).await?;
     crate::file::fsync(fd).await?;
-
-    // Close the directory fd.
-    with_reactor_mut(|reactor| {
-        let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fd.index()))
-            .build()
-            .user_data(0);
-        reactor.push_sqe(sqe);
-        reactor.deregister_fixed_fd(fd);
-    });
+    close(fd).await?;
 
     Ok(())
 }

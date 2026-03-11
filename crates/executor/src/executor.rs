@@ -283,10 +283,10 @@ impl Executor {
         loop {
             // Check LIFO slot first (cache-hot from recent I/O completion),
             // then fall back to the scheduler queue.
-            let (task_id, from_lifo) = match self.lifo_slot.take() {
-                Some((id, _)) => (id, true),
+            let task_id = match self.lifo_slot.take() {
+                Some((id, _)) => id,
                 None => match self.scheduler.next() {
-                    Some(id) => (id, false),
+                    Some(id) => id,
                     None => break,
                 },
             };
@@ -331,7 +331,9 @@ impl Executor {
             }
 
             // Charge the poll to the active queue's budget.
-            if !from_lifo && self.scheduler.charge_poll() {
+            // LIFO slot tasks also count against budget — otherwise a
+            // hot queue could monopolize the CPU via repeated LIFO hits.
+            if self.scheduler.charge_poll() {
                 // Budget exhausted for this queue — move on. Other queues
                 // may still have budget. The scheduler's next() will skip
                 // the exhausted queue.
@@ -378,6 +380,8 @@ mod tests {
     use crate::scheduler::FifoScheduler;
 
     fn make_executor() -> Executor {
+        // Set CORE_ID so waker encoding doesn't hit the debug_assert.
+        crate::CORE_ID.with(|id| id.set(0));
         Executor::new(0, Box::new(FifoScheduler::default()))
     }
 
