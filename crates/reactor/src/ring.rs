@@ -293,7 +293,7 @@ impl Reactor {
             core_id,
             iopoll_inflight: 0,
             sqpoll: config.sqpoll.is_some(),
-            timespec_pool: TimespecPool::new(256),
+            timespec_pool: TimespecPool::new(1024),
             io_strategy: config.io_strategy,
             min_wait_usec: config.min_wait_usec,
             current_io_priority: 0,

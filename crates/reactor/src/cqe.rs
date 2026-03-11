@@ -284,37 +284,60 @@ pub struct TimespecIdx(pub u32);
 /// Each `IORING_OP_TIMEOUT` SQE takes a pointer to a `Timespec` that must
 /// remain valid until the kernel consumes the SQE. Without pooling, every
 /// `sleep()` does `Box::new(Timespec)`. This pool eliminates that allocation.
+///
+/// Uses chunked allocation so the pool can grow without invalidating
+/// outstanding pointers — each chunk is a pinned `Box<[Timespec]>` that
+/// never moves.
 pub struct TimespecPool {
-    entries: Vec<io_uring::types::Timespec>,
+    /// Fixed-size chunks. Old chunks are never moved or reallocated.
+    chunks: Vec<Box<[io_uring::types::Timespec]>>,
+    chunk_size: usize,
     free_stack: Vec<u32>,
 }
 
 impl TimespecPool {
     /// Create a pool with `capacity` pre-allocated entries.
     pub fn new(capacity: usize) -> Self {
+        let chunk = vec![io_uring::types::Timespec::new(); capacity].into_boxed_slice();
+        let free_stack = (0..capacity as u32).rev().collect();
         Self {
-            entries: vec![io_uring::types::Timespec::new(); capacity],
-            free_stack: (0..capacity as u32).rev().collect(),
+            chunks: vec![chunk],
+            chunk_size: capacity,
+            free_stack,
         }
     }
 
     /// Allocate a slot, write `ts` into it, and return the index + stable pointer.
     ///
-    /// # Panics
-    /// Panics if the pool is exhausted.
+    /// Grows the pool by adding a new chunk if all slots are in use.
     pub fn alloc(
         &mut self,
         ts: io_uring::types::Timespec,
     ) -> (TimespecIdx, *const io_uring::types::Timespec) {
-        let idx = self.free_stack.pop().expect("TimespecPool exhausted");
-        self.entries[idx as usize] = ts;
-        let ptr = &self.entries[idx as usize] as *const _;
+        if self.free_stack.is_empty() {
+            self.grow();
+        }
+        let idx = self.free_stack.pop().unwrap();
+        let (chunk_idx, slot_idx) = (idx as usize / self.chunk_size, idx as usize % self.chunk_size);
+        self.chunks[chunk_idx][slot_idx] = ts;
+        let ptr = &self.chunks[chunk_idx][slot_idx] as *const _;
         (TimespecIdx(idx), ptr)
     }
 
     /// Return a slot to the pool.
     pub fn release(&mut self, idx: TimespecIdx) {
         self.free_stack.push(idx.0);
+    }
+
+    /// Add a new chunk, doubling the total capacity.
+    fn grow(&mut self) {
+        let base = self.chunks.len() * self.chunk_size;
+        let chunk = vec![io_uring::types::Timespec::new(); self.chunk_size].into_boxed_slice();
+        self.chunks.push(chunk);
+        // Push new indices onto the free stack (in reverse so lowest index is popped first)
+        for i in (0..self.chunk_size).rev() {
+            self.free_stack.push((base + i) as u32);
+        }
     }
 }
 
