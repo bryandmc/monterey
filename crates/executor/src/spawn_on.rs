@@ -69,9 +69,16 @@ impl<T: Send + 'static> Future for RemoteJoinHandle<T> {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let handle = spawn_on(1, async { "computed on core 1" });
-/// let result = handle.await;  // Some("computed on core 1")
+/// ```no_run
+/// monterey::run_on(2, || {
+///     if monterey::current_core_id() == 0 {
+///         monterey::spawn(async {
+///             let handle = monterey::spawn_on(1, async { "computed on core 1" });
+///             let result = handle.await;
+///             assert_eq!(result, Some("computed on core 1"));
+///         });
+///     }
+/// }).unwrap();
 /// ```
 pub fn spawn_on<F, T>(core_id: usize, future: F) -> RemoteJoinHandle<T>
 where

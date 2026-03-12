@@ -52,6 +52,7 @@ monterey-timer    = { path = "crates/timer" }
 monterey-xdp      = { path = "crates/xdp" }
 monterey-xdp-net  = { path = "crates/xdp-net" }
 monterey-runtime  = { path = "crates/runtime" }
+monterey          = { path = "crates/runtime" }
 
 [profile.release]
 lto = true

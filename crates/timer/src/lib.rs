@@ -7,18 +7,23 @@
 //!
 //! # Examples
 //!
-//! ```ignore
-//! use monterey::{sleep, timeout};
-//! use std::time::Duration;
+//! ```
+//! monterey::run(|| {
+//!     monterey::spawn(async {
+//!         use monterey_timer::{sleep, timeout};
+//!         use std::time::Duration;
 //!
-//! // Sleep for 100ms
-//! sleep(Duration::from_millis(100)).await;
+//!         // Sleep for 10ms
+//!         sleep(Duration::from_millis(10)).await;
 //!
-//! // Wrap an operation with a 5-second timeout
-//! match timeout(Duration::from_secs(5), some_io()).await {
-//!     Ok(result) => { /* completed in time */ }
-//!     Err(_elapsed) => { /* timed out */ }
-//! }
+//!         // Wrap an operation with a timeout
+//!         match timeout(Duration::from_millis(10), sleep(Duration::from_secs(60))).await {
+//!             Ok(()) => { /* completed in time */ }
+//!             Err(_elapsed) => { /* timed out */ }
+//!         }
+//! #       monterey::request_shutdown();
+//!     });
+//! }).unwrap();
 //! ```
 
 pub mod instant;

@@ -19,13 +19,18 @@ use monterey_reactor::{submit_linked_chain, ChainError, ChainFuture, FixedFd, Li
 ///
 /// # Example
 ///
-/// ```ignore
-/// IoChain::new()
-///     .write_fixed(wal_fd, offset, &wal_buf, wal_len)
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # use monterey_buffers::OwnedBuf;
+/// # async fn example(wal_fd: FixedFd, data_fd: FixedFd, wal_buf: OwnedBuf, hdr_buf: OwnedBuf) -> std::io::Result<()> {
+/// monterey_fs::IoChain::new()
+///     .write_fixed(wal_fd, 0, &wal_buf, 4096)
 ///     .fdatasync(wal_fd)
-///     .write_fixed(data_fd, 0, &hdr_buf, HEADER_SIZE as u32)
+///     .write_fixed(data_fd, 0, &hdr_buf, 512)
 ///     .submit()
 ///     .await?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct IoChain {
     inner: LinkedChain,

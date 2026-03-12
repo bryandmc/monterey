@@ -25,10 +25,16 @@ struct Inner<T> {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let (tx, rx) = bounded::<u64>(16);
-/// tx.send(42).await.unwrap();
-/// let val = rx.recv().await.unwrap();
+/// ```
+/// monterey::run(|| {
+///     monterey::spawn(async {
+///         let (tx, mut rx) = monterey_channel::bounded::<u64>(16);
+///         tx.send(42).await.unwrap();
+///         let val = rx.recv().await.unwrap();
+///         assert_eq!(val, 42);
+/// #       monterey::request_shutdown();
+///     });
+/// }).unwrap();
 /// ```
 pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let inner = Rc::new(RefCell::new(Inner {

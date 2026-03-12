@@ -19,14 +19,18 @@ const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let mut stream = recv(fd, 0);
-/// while let Some(Ok(buf)) = futures::future::poll_fn(|cx| {
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # async fn example(fd: FixedFd) {
+/// use std::pin::Pin;
+/// let mut stream = monterey_net::recv(fd, 0);
+/// while let Some(Ok(buf)) = std::future::poll_fn(|cx| {
 ///     Pin::new(&mut stream).poll_next(cx)
 /// }).await {
-///     let data: &[u8] = buf.as_slice();
+///     let _data: &[u8] = buf.as_slice();
 ///     // buf recycled to provided ring on drop
 /// }
+/// # }
 /// ```
 pub fn recv(fd: FixedFd, buf_group: u16) -> RecvStream {
     let (user_data, slot_id) = with_reactor_mut(|reactor| {

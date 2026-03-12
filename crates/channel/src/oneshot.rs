@@ -21,10 +21,16 @@ struct Inner<T> {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let (tx, rx) = oneshot::<u64>();
-/// tx.send(42).unwrap();
-/// let val = rx.await.unwrap();
+/// ```
+/// monterey::run(|| {
+///     monterey::spawn(async {
+///         let (tx, rx) = monterey_channel::oneshot::<u64>();
+///         tx.send(42).unwrap();
+///         let val = rx.await.unwrap();
+///         assert_eq!(val, 42);
+/// #       monterey::request_shutdown();
+///     });
+/// }).unwrap();
 /// ```
 pub fn oneshot<T>() -> (OneshotSender<T>, OneshotReceiver<T>) {
     let inner = Rc::new(Inner {

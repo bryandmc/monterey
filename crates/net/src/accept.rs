@@ -76,13 +76,17 @@ impl fmt::Debug for LazySocketAddr {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let mut stream = accept(listener);
-/// while let Some(Ok((fd, peer))) = futures::future::poll_fn(|cx| {
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # async fn example(listener: FixedFd) {
+/// use std::pin::Pin;
+/// let mut stream = monterey_net::accept(listener);
+/// while let Some(Ok((fd, peer))) = std::future::poll_fn(|cx| {
 ///     Pin::new(&mut stream).poll_next(cx)
 /// }).await {
-///     spawn(handle_connection(fd));
+///     // handle connection with fd
 /// }
+/// # }
 /// ```
 pub fn accept(listener: FixedFd) -> AcceptStream {
     let (user_data, slot_id) = with_reactor_mut(|reactor| {
@@ -111,9 +115,13 @@ pub fn accept(listener: FixedFd) -> AcceptStream {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let (conn_fd, peer) = accept_once(listener).await?;
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # async fn example(listener: FixedFd) -> std::io::Result<()> {
+/// let (conn_fd, peer) = monterey_net::accept_once(listener).await?;
 /// println!("connection from {peer}");
+/// # Ok(())
+/// # }
 /// ```
 pub async fn accept_once(listener: FixedFd) -> io::Result<(FixedFd, LazySocketAddr)> {
     let (msg_idx, addr_ptr, len_ptr) = MSG_POOL.with(|p| p.borrow_mut().alloc_accept());

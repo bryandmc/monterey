@@ -123,9 +123,15 @@ where
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let handle = spawn(async { 42 });
-/// let result = handle.await;  // 42
+/// ```
+/// monterey::run(|| {
+///     monterey::spawn(async {
+///         let handle = monterey_executor::spawn(async { 42 });
+///         let result = handle.await;
+///         assert_eq!(result, 42);
+/// #       monterey::request_shutdown();
+///     });
+/// }).unwrap();
 /// ```
 pub fn spawn<F, T>(future: F) -> JoinHandle<T>
 where

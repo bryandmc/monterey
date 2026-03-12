@@ -33,12 +33,18 @@ impl std::error::Error for Elapsed {}
 ///
 /// # Examples
 ///
-/// ```ignore
-/// match timeout(Duration::from_secs(5), recv_once(fd, 0)).await {
-///     Ok(Ok(buf)) => { /* received data */ }
-///     Ok(Err(e)) => { /* I/O error */ }
-///     Err(_elapsed) => { /* timed out */ }
-/// }
+/// ```
+/// monterey::run(|| {
+///     monterey::spawn(async {
+///         use monterey_timer::{timeout, sleep};
+///         use std::time::Duration;
+///
+///         // Timeout fires because the inner sleep is longer than the deadline.
+///         let result = timeout(Duration::from_millis(10), sleep(Duration::from_secs(60))).await;
+///         assert!(result.is_err()); // Elapsed
+/// #       monterey::request_shutdown();
+///     });
+/// }).unwrap();
 /// ```
 pub async fn timeout<F, T>(duration: Duration, future: F) -> Result<T, Elapsed>
 where

@@ -106,8 +106,13 @@ impl Drop for SleepFuture {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// sleep(Duration::from_millis(100)).await;
+/// ```
+/// monterey::run(|| {
+///     monterey::spawn(async {
+///         monterey_timer::sleep(std::time::Duration::from_millis(10)).await;
+/// #       monterey::request_shutdown();
+///     });
+/// }).unwrap();
 /// ```
 pub fn sleep(duration: Duration) -> SleepFuture {
     SleepFuture {

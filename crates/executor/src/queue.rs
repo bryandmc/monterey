@@ -4,15 +4,25 @@
 //! for tasks spawned into it. Queues are created dynamically at runtime
 //! from any task — no upfront configuration needed.
 //!
-//! ```ignore
-//! let q = TaskQueue::build("compaction").shares(50).io_priority(IoPriority::Idle).create();
-//! q.spawn(do_compaction());
+//! ```
+//! monterey::run(|| {
+//!     monterey::spawn(async {
+//!         use monterey_executor::{TaskQueue, IoPriority, spawn};
 //!
-//! // Or scope — all spawns inside inherit this queue:
-//! q.run(async {
-//!     spawn(a());  // inherits "compaction"
-//!     spawn(b());
-//! }).await;
+//!         let q = TaskQueue::build("compaction")
+//!             .shares(50)
+//!             .io_priority(IoPriority::Idle)
+//!             .create();
+//!
+//!         q.spawn(async { /* compaction work */ });
+//!
+//!         // Or scope — all spawns inside inherit this queue:
+//!         q.run(async {
+//!             spawn(async { /* inherits "compaction" */ });
+//!         }).await;
+//! #       monterey::request_shutdown();
+//!     });
+//! }).unwrap();
 //! ```
 
 use std::cell::Cell;

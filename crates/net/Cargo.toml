@@ -11,3 +11,6 @@ io-uring.workspace = true
 monterey-reactor.workspace = true
 monterey-buffers.workspace = true
 monterey-executor.workspace = true
+
+[dev-dependencies]
+monterey.workspace = true

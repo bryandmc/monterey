@@ -6,22 +6,31 @@
 //!
 //! # Examples
 //!
-//! ```ignore
-//! use monterey::{bounded, unbounded, oneshot, spawn};
+//! ```
+//! monterey::run(|| {
+//!     monterey::spawn(async {
+//!         use monterey_channel::{bounded, unbounded, oneshot};
 //!
-//! // Bounded channel with capacity 16
-//! let (tx, rx) = bounded::<u64>(16);
-//! tx.send(42).await.unwrap();
-//! let val = rx.recv().await.unwrap();
+//!         // Bounded channel with capacity 16
+//!         let (tx, mut rx) = bounded::<u64>(16);
+//!         tx.send(42).await.unwrap();
+//!         let val = rx.recv().await.unwrap();
+//!         assert_eq!(val, 42);
 //!
-//! // Unbounded channel (sender never suspends)
-//! let (tx, rx) = unbounded::<String>();
-//! tx.send("hello".into()).unwrap();
+//!         // Unbounded channel (sender never suspends)
+//!         let (tx, mut rx) = unbounded::<String>();
+//!         tx.send("hello".into()).unwrap();
+//!         let msg = rx.recv().await.unwrap();
+//!         assert_eq!(msg, "hello");
 //!
-//! // Oneshot (single value)
-//! let (tx, rx) = oneshot::<u64>();
-//! tx.send(42).unwrap();
-//! let val = rx.await.unwrap();
+//!         // Oneshot (single value)
+//!         let (tx, rx) = oneshot::<u64>();
+//!         tx.send(42).unwrap();
+//!         let val = rx.await.unwrap();
+//!         assert_eq!(val, 42);
+//! #       monterey::request_shutdown();
+//!     });
+//! }).unwrap();
 //! ```
 
 pub mod bounded;

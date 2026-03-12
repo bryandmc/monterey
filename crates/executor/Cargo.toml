@@ -12,3 +12,6 @@ libc.workspace = true
 nix.workspace = true
 monterey-reactor.workspace = true
 monterey-buffers.workspace = true
+
+[dev-dependencies]
+monterey.workspace = true

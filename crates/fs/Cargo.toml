@@ -11,3 +11,6 @@ io-uring.workspace = true
 bitflags = "2"
 monterey-reactor.workspace = true
 monterey-buffers.workspace = true
+
+[dev-dependencies]
+monterey.workspace = true

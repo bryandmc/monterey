@@ -216,6 +216,9 @@ dependencies = [
 [[package]]
 name = "monterey-channel"
 version = "0.1.0"
+dependencies = [
+ "monterey",
+]
 
 [[package]]
 name = "monterey-executor"
@@ -223,6 +226,7 @@ version = "0.1.0"
 dependencies = [
  "io-uring",
  "libc",
+ "monterey",
  "monterey-buffers",
  "monterey-reactor",
  "nix",
@@ -236,6 +240,7 @@ dependencies = [
  "bitflags",
  "io-uring",
  "libc",
+ "monterey",
  "monterey-buffers",
  "monterey-reactor",
 ]
@@ -246,6 +251,7 @@ version = "0.1.0"
 dependencies = [
  "io-uring",
  "libc",
+ "monterey",
  "monterey-buffers",
  "monterey-executor",
  "monterey-reactor",
@@ -287,6 +293,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "libc",
+ "monterey",
  "monterey-reactor",
 ]
 

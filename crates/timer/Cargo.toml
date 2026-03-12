@@ -9,3 +9,6 @@ license.workspace = true
 libc.workspace = true
 futures.workspace = true
 monterey-reactor.workspace = true
+
+[dev-dependencies]
+monterey.workspace = true

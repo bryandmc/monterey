@@ -34,8 +34,12 @@ pub async fn send_fixed(fd: FixedFd, data: &BufferRef) -> io::Result<usize> {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// send(fd, b"hello").await?;
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # async fn example(fd: FixedFd) -> std::io::Result<()> {
+/// monterey_net::send(fd, b"hello").await?;
+/// # Ok(())
+/// # }
 /// ```
 pub async fn send(fd: FixedFd, data: &[u8]) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {

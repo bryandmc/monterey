@@ -141,18 +141,21 @@ impl OpenFlags {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// use monterey::{open, OpenFlags};
+/// ```no_run
+/// # async fn example() -> std::io::Result<()> {
+/// use monterey_fs::{open, OpenFlags};
 /// use std::path::Path;
 ///
 /// // Read-only
-/// let fd = open(Path::new("/data/file.dat"), OpenFlags::read_only()).await?;
+/// let fd = open(Path::new("/tmp/test.dat"), OpenFlags::read_only()).await?;
 ///
 /// // Read-write, create if missing
-/// let fd = open(Path::new("/data/new.dat"), OpenFlags {
+/// let fd = open(Path::new("/tmp/new.dat"), OpenFlags {
 ///     read: true, write: true, create: true,
 ///     ..Default::default()
 /// }).await?;
+/// # Ok(())
+/// # }
 /// ```
 pub async fn open(path: &Path, flags: OpenFlags) -> io::Result<FixedFd> {
     let cpath = CPath::new(path)?;
@@ -305,8 +308,12 @@ pub async fn write_direct(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Resul
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let n = write(fd, 0, b"hello world").await?;
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # async fn example(fd: FixedFd) -> std::io::Result<()> {
+/// let n = monterey_fs::write(fd, 0, b"hello world").await?;
+/// # Ok(())
+/// # }
 /// ```
 pub async fn write(fd: FixedFd, offset: u64, data: &[u8]) -> io::Result<usize> {
     let slot_id = with_reactor_mut(|reactor| {
@@ -440,9 +447,13 @@ pub async fn write_buf(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Result<u
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let buf_ref = read(fd, 0).await?;
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # async fn example(fd: FixedFd) -> std::io::Result<()> {
+/// let buf_ref = monterey_fs::read(fd, 0).await?;
 /// let data: &[u8] = buf_ref.as_slice();
+/// # Ok(())
+/// # }
 /// ```
 pub async fn read(fd: FixedFd, offset: u64) -> io::Result<BufferRef> {
     let buf = acquire_buf_async().await;
@@ -609,9 +620,13 @@ pub async fn write_provided(fd: FixedFd, offset: u64, buf: DetachedBuf) -> io::R
 ///
 /// # Examples
 ///
-/// ```ignore
-/// write(fd, 0, b"important data").await?;
-/// fsync(fd).await?;  // data + metadata now durable
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # async fn example(fd: FixedFd) -> std::io::Result<()> {
+/// monterey_fs::write(fd, 0, b"important data").await?;
+/// monterey_fs::fsync(fd).await?;  // data + metadata now durable
+/// # Ok(())
+/// # }
 /// ```
 pub async fn fsync(fd: FixedFd) -> io::Result<()> {
     let slot_id = submit_fsync(fd, false)?;
@@ -628,9 +643,13 @@ pub async fn fsync(fd: FixedFd) -> io::Result<()> {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// write(fd, 0, b"data").await?;
-/// fdatasync(fd).await?;  // data now durable, metadata may lag
+/// ```no_run
+/// # use monterey_reactor::FixedFd;
+/// # async fn example(fd: FixedFd) -> std::io::Result<()> {
+/// monterey_fs::write(fd, 0, b"data").await?;
+/// monterey_fs::fdatasync(fd).await?;  // data now durable, metadata may lag
+/// # Ok(())
+/// # }
 /// ```
 pub async fn fdatasync(fd: FixedFd) -> io::Result<()> {
     let slot_id = submit_fsync(fd, true)?;

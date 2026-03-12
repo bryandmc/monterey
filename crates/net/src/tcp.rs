@@ -79,9 +79,12 @@ pub async fn tcp_listen_reuseport(addr: SocketAddr, backlog: u32) -> io::Result<
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let listener = tcp_listen("127.0.0.1:8080".parse()?, 1024).await?;
-/// let (conn, peer) = accept_once(listener).await?;
+/// ```no_run
+/// # async fn example() -> std::io::Result<()> {
+/// let listener = monterey_net::tcp_listen("127.0.0.1:8080".parse().unwrap(), 1024).await?;
+/// let (conn, peer) = monterey_net::accept_once(listener).await?;
+/// # Ok(())
+/// # }
 /// ```
 pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
     let domain = if addr.is_ipv6() {
@@ -137,9 +140,12 @@ pub async fn tcp_listen(addr: SocketAddr, backlog: u32) -> io::Result<FixedFd> {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let fd = tcp_connect("10.0.0.1:9090".parse()?).await?;
-/// send(fd, b"hello").await?;
+/// ```no_run
+/// # async fn example() -> std::io::Result<()> {
+/// let fd = monterey_net::tcp_connect("10.0.0.1:9090".parse().unwrap()).await?;
+/// monterey_net::send(fd, b"hello").await?;
+/// # Ok(())
+/// # }
 /// ```
 pub async fn tcp_connect(addr: SocketAddr) -> io::Result<FixedFd> {
     let domain = if addr.is_ipv6() {

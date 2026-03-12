@@ -24,10 +24,16 @@ struct Inner<T> {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let (tx, rx) = unbounded::<String>();
-/// tx.send("hello".into()).unwrap();
-/// let msg = rx.recv().await.unwrap();
+/// ```
+/// monterey::run(|| {
+///     monterey::spawn(async {
+///         let (tx, mut rx) = monterey_channel::unbounded::<String>();
+///         tx.send("hello".into()).unwrap();
+///         let msg = rx.recv().await.unwrap();
+///         assert_eq!(msg, "hello");
+/// #       monterey::request_shutdown();
+///     });
+/// }).unwrap();
 /// ```
 pub fn unbounded<T>() -> (UnboundedSender<T>, UnboundedReceiver<T>) {
     let inner = Rc::new(RefCell::new(Inner {

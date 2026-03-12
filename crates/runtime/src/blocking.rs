@@ -103,11 +103,17 @@ impl<T: Send + 'static> Future for BlockingJoinHandle<T> {
 ///
 /// # Examples
 ///
-/// ```ignore
-/// let hash = spawn_blocking(|| {
-///     // CPU-intensive work that would block the event loop
-///     compute_expensive_hash(&data)
-/// }).await;
+/// ```
+/// monterey::run(|| {
+///     monterey::spawn(async {
+///         let result = monterey::spawn_blocking(|| {
+///             // CPU-intensive work that would block the event loop
+///             2 + 2
+///         }).await;
+///         assert_eq!(result, 4);
+/// #       monterey::request_shutdown();
+///     });
+/// }).unwrap();
 /// ```
 pub fn spawn_blocking<F, T>(f: F) -> BlockingJoinHandle<T>
 where
