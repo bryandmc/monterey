@@ -175,9 +175,39 @@ async fn run_fs_bench() {
     results.push(bench_statx(&buffered_path).await);
     results.push(bench_create_unlink(&bench_dir).await);
 
-    // Sync.
-    results.push(bench_fsync(buffered_fd, &write_data).await);
-    results.push(bench_fdatasync(buffered_fd, &write_data).await);
+    // Sync — each gets its own file to avoid ordering bias.
+    let fsync_path = bench_dir.join("fsync_test");
+    let fsync_fd = open(
+        &fsync_path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open fsync file");
+    do_buffered_write(fsync_fd, &write_data).await.expect("pre-fill fsync");
+
+    let fdatasync_path = bench_dir.join("fdatasync_test");
+    let fdatasync_fd = open(
+        &fdatasync_path,
+        OpenFlags {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open fdatasync file");
+    do_buffered_write(fdatasync_fd, &write_data).await.expect("pre-fill fdatasync");
+
+    results.push(bench_fsync(fsync_fd, &write_data).await);
+    results.push(bench_fdatasync(fdatasync_fd, &write_data).await);
 
     // Splice.
     results.push(bench_pipe_create().await);
@@ -189,6 +219,8 @@ async fn run_fs_bench() {
     if let Some(dfd) = direct_fd {
         let _ = close(dfd).await;
     }
+    let _ = close(fsync_fd).await;
+    let _ = close(fdatasync_fd).await;
     let _ = close(splice_src_fd).await;
     let _ = close(splice_dst_fd).await;
     let _ = close(pipe_r).await;

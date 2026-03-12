@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    accept, accept_once, close, oneshot, pipe, read, recv_from, send, send_fixed, send_to, send_zc,
-    shutdown, spawn, splice, tcp_connect, tcp_listen, udp_bind, FixedFd, IoStrategy, OwnedBuf,
-    RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags,
+    accept, accept_once, acquire_buf_async, close, oneshot, pipe, read, recv_from, send,
+    send_fixed, send_to, send_zc, shutdown, spawn, splice, tcp_connect, tcp_listen, udp_bind,
+    FixedFd, IoStrategy, OwnedBuf, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -193,11 +193,25 @@ fn free_udp_port() -> u16 {
 
 // ── TCP throughput benchmarks ────────────────────────────────────────────────
 
+/// Acquire a pool buffer filled with test data. Falls back to
+/// `OwnedBuf::from_slice` for sizes exceeding pool buffer capacity.
+async fn fill_send_buf(size: usize) -> OwnedBuf {
+    let mut buf = acquire_buf_async().await;
+    if size <= buf.capacity() {
+        buf.as_mut_slice()[..size].fill(0xAB);
+        buf.set_len(size);
+        buf
+    } else {
+        // Return pool buffer before creating a standalone one.
+        drop(buf);
+        OwnedBuf::from_slice(&vec![0xABu8; size])
+    }
+}
+
 /// Generic send benchmark: runs either regular send or send_zc at a given
 /// message size. Client sends in a hot loop, spawned drain reads until EOF.
 async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> BenchResult {
     let (listener, client, server) = loopback_pair().await;
-    let data = vec![0xABu8; size];
 
     let (done_tx, done_rx) = oneshot::<()>();
 
@@ -214,25 +228,31 @@ async fn bench_tcp_send_generic(size: usize, iters: u64, zero_copy: bool) -> Ben
         let _ = close(server).await;
     });
 
-    // Warmup.
     let warmup = iters / WARMUP_FRACTION;
-    for _ in 0..warmup {
-        if zero_copy {
-            send_zc(client, OwnedBuf::from_slice(&data)).await.unwrap();
-        } else {
-            send(client, &data).await.unwrap();
-        }
-    }
 
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        if zero_copy {
-            send_zc(client, OwnedBuf::from_slice(&data)).await.unwrap();
-        } else {
-            send(client, &data).await.unwrap();
+    let elapsed = if zero_copy {
+        // send_zc consumes the buffer each iteration. Pool buffers are
+        // pre-registered with the kernel, avoiding per-send page pinning.
+        for _ in 0..warmup {
+            send_zc(client, fill_send_buf(size).await).await.unwrap();
         }
-    }
-    let elapsed = t0.elapsed();
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            send_zc(client, fill_send_buf(size).await).await.unwrap();
+        }
+        t0.elapsed()
+    } else {
+        // Regular send copies into the kernel — reuse one buffer's slice.
+        let buf = fill_send_buf(size).await;
+        for _ in 0..warmup {
+            send(client, buf.as_slice()).await.unwrap();
+        }
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            send(client, buf.as_slice()).await.unwrap();
+        }
+        t0.elapsed()
+    };
 
     // Shutdown write side to send FIN → drain reads EOF → signals done.
     shutdown(client, Shutdown::Write).await.unwrap();
