@@ -16,7 +16,7 @@ pub mod task;
 pub mod typed_msg;
 pub mod waker;
 
-pub use core_thread::{core_main, CoreConfig, EVENTFD_FIXED, EVENTFD_RAW};
+pub use core_thread::{core_main, request_shutdown, CoreConfig, EVENTFD_FIXED, EVENTFD_RAW};
 pub use executor::Executor;
 pub use queue::{
     IoPriority, QueueConfig, QueueId, TaskQueue, TaskQueueBuilder, CURRENT_QUEUE, DEFAULT_QUEUE,

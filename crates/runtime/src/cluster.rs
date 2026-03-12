@@ -3,26 +3,29 @@
 //! A `Cluster` provides two modes:
 //!
 //! **Homogeneous** — all cores run the same init function:
-//! ```ignore
-//! Cluster::builder()
-//!     .cores(4)
-//!     .init(|| { spawn(my_server()); })
-//!     .run()?;
+//! ```no_run
+//! monterey::Cluster::builder()
+//!     .cores(1)
+//!     .init(|| {
+//!         monterey::spawn(async { /* server work */ });
+//!     })
+//!     .run()
+//!     .unwrap();
 //! ```
 //!
 //! **Role-based** — named groups of cores with per-role init functions:
-//! ```ignore
-//! Cluster::builder()
-//!     .role("acceptor", 1, |ctx| {
-//!         spawn(async move {
-//!             let listener = tcp_listen(addr, 128).await.unwrap();
-//!             // ...
+//! ```no_run
+//! monterey::Cluster::builder()
+//!     .role("acceptor", 1, |_ctx| {
+//!         monterey::spawn(async move {
+//!             // let listener = monterey::tcp_listen(addr, 128).await.unwrap();
 //!         });
 //!     })
 //!     .role("worker", 3, |_ctx| {
 //!         // Tasks arrive via spawn_on() from the acceptor.
 //!     })
-//!     .run()?;
+//!     .run()
+//!     .unwrap();
 //! ```
 //!
 //! `ClusterHandle` provides role-based queries and graceful shutdown

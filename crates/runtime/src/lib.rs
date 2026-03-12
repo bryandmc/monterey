@@ -14,10 +14,11 @@
 //!
 //! # Quick Start
 //!
-//! ```no_run
+//! ```
 //! monterey::run(|| {
 //!     monterey::spawn(async {
 //!         println!("hello from monterey!");
+//! #       monterey::request_shutdown();
 //!     });
 //! }).unwrap();
 //! ```
@@ -93,6 +94,9 @@ pub use monterey_executor::spawn;
 pub use monterey_executor::spawn_on;
 pub use monterey_executor::spawn_on_queue;
 pub use monterey_executor::yield_now;
+
+// Runtime lifecycle.
+pub use monterey_executor::request_shutdown;
 
 // NVMe passthrough.
 pub use monterey_nvme::{
@@ -276,9 +280,12 @@ pub fn core_count() -> usize {
 ///
 /// Blocks until all cores exit.
 ///
-/// ```no_run
+/// ```
 /// monterey::run(|| {
-///     monterey::spawn(async { println!("hello!"); });
+///     monterey::spawn(async {
+///         println!("hello!");
+/// #       monterey::request_shutdown();
+///     });
 /// }).unwrap();
 /// ```
 pub fn run(init: impl Fn() + Send + Sync + 'static) -> io::Result<()> {
@@ -368,6 +375,8 @@ impl Runtime {
         // after the barrier and exit early, preventing a partial startup from
         // running an incomplete cluster.
         let abort = Arc::new(AtomicBool::new(false));
+        // Shared shutdown flag so request_shutdown() works from within tasks.
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
 
         // Initialize per-core external wake arrays (idempotent).
         monterey_executor::init_external_wake_arrays();
@@ -412,7 +421,7 @@ impl Runtime {
                     })
                 },
                 init_fn: Some(init_fn),
-                shutdown_flag: None,
+                shutdown_flag: Some(Arc::clone(&shutdown_flag)),
             };
 
             match thread::Builder::new()

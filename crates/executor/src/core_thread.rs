@@ -25,6 +25,11 @@ thread_local! {
     /// Thread-local ensures each runtime's core thread has its own fd,
     /// even when multiple runtimes share the same process.
     pub static EVENTFD_RAW: std::cell::Cell<i32> = const { std::cell::Cell::new(-1) };
+
+    /// Pointer to the shared shutdown flag for this core.
+    /// Set during core init from `CoreConfig::shutdown_flag`.
+    /// Used by `request_shutdown()` to trigger graceful shutdown from within a task.
+    static SHUTDOWN_FLAG: std::cell::Cell<*const AtomicBool> = const { std::cell::Cell::new(std::ptr::null()) };
 }
 
 /// Per-core configuration derived from `RuntimeConfig`.
@@ -154,6 +159,11 @@ pub fn core_main(
     // Also install ring fd table and core ID.
     RING_FD_TABLE.with(|t| *t.borrow_mut() = Some(ring_fd_table));
     CORE_ID.with(|id| id.set(config.core_id));
+
+    // Store shutdown flag pointer for request_shutdown().
+    if let Some(ref flag) = config.shutdown_flag {
+        SHUTDOWN_FLAG.with(|f| f.set(Arc::as_ptr(flag)));
+    }
 
     // 9. Initialize executor.
     //    Store in CURRENT_EXECUTOR so that on_app_message() can register
@@ -340,6 +350,38 @@ pub fn core_main(
 
     // 8. Clear remaining thread-locals (no ordering constraints).
     RING_FD_TABLE.with(|t| *t.borrow_mut() = None);
+    SHUTDOWN_FLAG.with(|f| f.set(std::ptr::null()));
+}
+
+/// Request graceful shutdown of all runtime cores.
+///
+/// Sets the shared shutdown flag and signals each core's eventfd to wake
+/// any blocked `submit_and_wait` call. The event loop will check the flag
+/// and break on its next iteration.
+///
+/// No-op if called outside a runtime or if no shutdown flag was configured.
+pub fn request_shutdown() {
+    let ptr = SHUTDOWN_FLAG.with(|f| f.get());
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: the Arc holding this AtomicBool is alive for the entire
+    // duration of the core thread. We only read the pointer on the owning
+    // thread, and the Arc is not dropped until after the event loop exits.
+    unsafe { &*ptr }.store(true, Ordering::Release);
+
+    // Signal all core eventfds to wake blocked submit_and_wait calls.
+    if let Some(fds) = WAKE_EVENTFDS.get() {
+        for fd in fds.iter() {
+            let raw = fd.load(Ordering::Acquire);
+            if raw >= 0 {
+                let val: u64 = 1;
+                unsafe {
+                    libc::write(raw, &val as *const u64 as *const libc::c_void, 8);
+                }
+            }
+        }
+    }
 }
 
 /// Pin the current OS thread to the given physical CPU core.
