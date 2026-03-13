@@ -7,6 +7,7 @@
 
 pub mod core_thread;
 pub mod executor;
+pub mod join;
 pub mod queue;
 pub(crate) mod raw_task;
 pub mod scheduler;
@@ -18,6 +19,7 @@ pub mod waker;
 
 pub use core_thread::{core_main, request_shutdown, CoreConfig, EVENTFD_FIXED, EVENTFD_RAW};
 pub use executor::Executor;
+pub use join::{join_all, JoinAll};
 pub use queue::{
     IoPriority, QueueConfig, QueueId, TaskQueue, TaskQueueBuilder, CURRENT_QUEUE, DEFAULT_QUEUE,
     MAX_QUEUES,

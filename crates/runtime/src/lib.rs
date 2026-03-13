@@ -90,6 +90,7 @@ pub use monterey_executor::{
 };
 
 // High-level spawn API.
+pub use monterey_executor::join_all;
 pub use monterey_executor::spawn;
 pub use monterey_executor::spawn_on;
 pub use monterey_executor::spawn_on_queue;
