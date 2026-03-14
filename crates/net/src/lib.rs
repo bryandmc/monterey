@@ -49,18 +49,26 @@
 //! ```
 
 pub mod accept;
+pub mod listener;
 pub(crate) mod msg_pool;
 pub mod recv;
 pub mod send;
 pub mod shutdown;
+pub mod stream;
 pub mod tcp;
 pub mod udp;
+pub mod udp_socket;
+pub mod unix;
 pub mod zcrx;
 
 pub use accept::{accept, accept_once, AcceptStream, LazySocketAddr};
+pub use listener::TcpListener;
 pub use recv::{recv, recv_bundle, recv_bundle_once, recv_once, RecvBundleStream, RecvStream};
 pub use send::{send, send_bundle, send_fixed, send_zc, send_zc_report, ZcSendResult};
 pub use shutdown::{close, shutdown, Shutdown};
+pub use stream::TcpStream;
 pub use tcp::{setsockopt, tcp_connect, tcp_listen, tcp_listen_reuseport};
 pub use udp::{recv_from, send_to, udp_bind, udp_connect};
+pub use udp_socket::UdpSocket;
+pub use unix::{unix_connect, unix_listen, UnixListener, UnixStream};
 pub use zcrx::{recv_zc, ZcRxBuf, ZcRxConfig, ZcRxIfq, ZcRxStream};

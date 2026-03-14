@@ -1,7 +1,9 @@
 //! Core executor: task storage, wake dispatch, and the run loop.
 
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::task::Context;
+use std::time::{Duration, Instant};
 
 use slab::Slab;
 
@@ -11,6 +13,15 @@ use crate::scheduler::Scheduler;
 use crate::task::{TaskId, TaskState};
 use crate::typed_msg::TypedEnvelope;
 use crate::waker::{create_waker, CURRENT_TASK_ID, PENDING_WAKES};
+
+/// Default wall-clock budget per `run_ready()` pass.
+const DEFAULT_PREEMPT_TIMER: Duration = Duration::from_millis(10);
+
+thread_local! {
+    /// Set `true` when preemption is needed (budget or wall-clock exceeded).
+    /// Checked by [`yield_if_needed()`](crate::yield_if_needed).
+    pub(crate) static NEED_PREEMPT: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Per-core async task executor.
 ///
@@ -32,6 +43,8 @@ pub struct Executor {
     pub(crate) typed_message_handler: Option<Box<dyn Fn(TypedEnvelope)>>,
     /// Flag set when shutdown has been requested.
     pub(crate) shutdown: bool,
+    /// Wall-clock budget per `run_ready()` pass.
+    preempt_timer: Duration,
 }
 
 impl Executor {
@@ -45,7 +58,13 @@ impl Executor {
             app_message_handler: None,
             typed_message_handler: None,
             shutdown: false,
+            preempt_timer: DEFAULT_PREEMPT_TIMER,
         }
+    }
+
+    /// Set the wall-clock budget per `run_ready()` pass.
+    pub fn set_preempt_timer(&mut self, duration: Duration) {
+        self.preempt_timer = duration;
     }
 
     /// Place a task in the LIFO slot (cache-hot scheduling) or enqueue to
@@ -278,7 +297,11 @@ impl Executor {
     /// synchronous wakeups posted by the previous task's poll.
     pub fn run_ready(&mut self) {
         self.scheduler.reset_budgets();
+        NEED_PREEMPT.with(|n| n.set(false));
         self.drain_pending_wakes();
+
+        let deadline = Instant::now() + self.preempt_timer;
+        let mut polls = 0u32;
 
         loop {
             // Check LIFO slot first (cache-hot from recent I/O completion),
@@ -343,6 +366,14 @@ impl Executor {
             // via a channel send or Notify. Drain again so those tasks run
             // in the same turn.
             self.drain_pending_wakes();
+
+            // Wall-clock preemption: check every 8 polls to amortize
+            // the cost of Instant::now().
+            polls += 1;
+            if polls & 7 == 0 && Instant::now() >= deadline {
+                NEED_PREEMPT.with(|n| n.set(true));
+                break;
+            }
         }
 
         // Reset I/O priority to default at end of run.
@@ -382,6 +413,8 @@ mod tests {
     fn make_executor() -> Executor {
         // Set CORE_ID so waker encoding doesn't hit the debug_assert.
         crate::CORE_ID.with(|id| id.set(0));
+        // Initialize NEED_PREEMPT TLS for run_ready().
+        NEED_PREEMPT.with(|n| n.set(false));
         Executor::new(0, Box::new(FifoScheduler::default()))
     }
 

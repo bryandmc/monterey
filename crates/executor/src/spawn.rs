@@ -156,3 +156,23 @@ pub async fn yield_now() {
     })
     .await;
 }
+
+/// Cooperative preemption point.
+///
+/// No-op if preemption is not needed (single TLS read). Yields if the
+/// executor's wall-clock preemption timer has fired or the current queue's
+/// budget has been exceeded.
+///
+/// Insert this in hot loops to give other tasks a chance to run:
+///
+/// ```ignore
+/// for item in big_batch {
+///     process(item).await;
+///     monterey_executor::yield_if_needed().await;
+/// }
+/// ```
+pub async fn yield_if_needed() {
+    if crate::executor::NEED_PREEMPT.with(|n| n.get()) {
+        yield_now().await;
+    }
+}

@@ -8,9 +8,11 @@ license.workspace = true
 [dependencies]
 libc.workspace = true
 io-uring.workspace = true
+futures.workspace = true
 monterey-reactor.workspace = true
 monterey-buffers.workspace = true
 monterey-executor.workspace = true
+monterey-timer.workspace = true
 
 [dev-dependencies]
 monterey.workspace = true

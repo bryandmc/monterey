@@ -275,7 +275,7 @@ pub(crate) async fn submit_bind(
 }
 
 /// Listen on a socket via io_uring IORING_OP_LISTEN.
-async fn submit_listen(fd: FixedFd, backlog: u32) -> io::Result<()> {
+pub(crate) async fn submit_listen(fd: FixedFd, backlog: u32) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 

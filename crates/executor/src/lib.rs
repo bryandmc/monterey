@@ -25,7 +25,7 @@ pub use queue::{
     MAX_QUEUES,
 };
 pub use scheduler::{FifoScheduler, QueueScheduler, Scheduler};
-pub use spawn::{spawn, spawn_on_queue, yield_now, JoinHandle};
+pub use spawn::{spawn, spawn_on_queue, yield_if_needed, yield_now, JoinHandle};
 pub use spawn_on::{spawn_on, RemoteJoinHandle};
 pub use task::{TaskId, TaskState};
 pub use waker::{

@@ -94,6 +94,7 @@ pub use monterey_executor::join_all;
 pub use monterey_executor::spawn;
 pub use monterey_executor::spawn_on;
 pub use monterey_executor::spawn_on_queue;
+pub use monterey_executor::yield_if_needed;
 pub use monterey_executor::yield_now;
 
 // Runtime lifecycle.
@@ -111,9 +112,10 @@ pub use monterey_nvme::{
 pub use monterey_net::{
     accept, accept_once, close, recv, recv_bundle, recv_bundle_once, recv_from, recv_once, recv_zc,
     send, send_bundle, send_fixed, send_to, send_zc, send_zc_report, setsockopt, shutdown,
-    tcp_connect, tcp_listen, tcp_listen_reuseport, udp_bind, udp_connect, AcceptStream,
-    LazySocketAddr, RecvBundleStream, RecvStream, Shutdown, ZcRxBuf, ZcRxConfig, ZcRxIfq,
-    ZcRxStream, ZcSendResult,
+    tcp_connect, tcp_listen, tcp_listen_reuseport, udp_bind, udp_connect, unix_connect,
+    unix_listen, AcceptStream, LazySocketAddr, RecvBundleStream, RecvStream, Shutdown, TcpListener,
+    TcpStream, UdpSocket, UnixListener, UnixStream, ZcRxBuf, ZcRxConfig, ZcRxIfq, ZcRxStream,
+    ZcSendResult,
 };
 
 // Local channels.

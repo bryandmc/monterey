@@ -249,12 +249,14 @@ dependencies = [
 name = "monterey-net"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "io-uring",
  "libc",
  "monterey",
  "monterey-buffers",
  "monterey-executor",
  "monterey-reactor",
+ "monterey-timer",
 ]
 
 [[package]]
