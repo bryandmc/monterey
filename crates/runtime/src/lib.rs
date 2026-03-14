@@ -110,12 +110,13 @@ pub use monterey_nvme::{
 
 // Network I/O.
 pub use monterey_net::{
-    accept, accept_once, close, recv, recv_bundle, recv_bundle_once, recv_from, recv_once, recv_zc,
-    send, send_bundle, send_fixed, send_to, send_zc, send_zc_report, setsockopt, shutdown,
-    tcp_connect, tcp_listen, tcp_listen_reuseport, udp_bind, udp_connect, unix_connect,
-    unix_listen, AcceptStream, LazySocketAddr, RecvBundleStream, RecvStream, Shutdown, TcpListener,
-    TcpStream, UdpSocket, UnixListener, UnixStream, ZcRxBuf, ZcRxConfig, ZcRxIfq, ZcRxStream,
-    ZcSendResult,
+    accept, accept_once, close, getsockopt, peek_from, recv, recv_bundle, recv_bundle_once,
+    recv_from, recv_msg_multi, recv_once, recv_zc, send, send_bundle, send_fixed, send_to,
+    send_to_zc, send_zc, send_zc_report, setsockopt, shutdown, tcp_connect, tcp_listen,
+    tcp_listen_reuseport, udp_bind, udp_bind_reuseaddr, udp_bind_reuseport, udp_connect,
+    unix_connect, unix_listen, AcceptStream, Datagram, LazySocketAddr, RecvBundleStream,
+    RecvMsgStream, RecvStream, Shutdown, TcpListener, TcpStream, UdpSocket, UnixListener,
+    UnixStream, ZcRxBuf, ZcRxConfig, ZcRxIfq, ZcRxStream, ZcSendResult,
 };
 
 // Local channels.

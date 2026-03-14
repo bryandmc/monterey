@@ -148,6 +148,27 @@ impl MsgPool {
     pub fn release(&mut self, idx: MsgSlotIdx) {
         self.free_stack.push(idx.0);
     }
+
+    /// Allocate a slot for multishot recvmsg (template msghdr).
+    ///
+    /// Configures the msghdr with `msg_namelen` = sizeof(sockaddr_storage)
+    /// and `msg_controllen` = 0. Only these two fields are used by the kernel
+    /// for RecvMsgMulti. Returns the pool index and a stable `*const msghdr`.
+    pub fn alloc_recvmsg_template(
+        &mut self,
+    ) -> (MsgSlotIdx, *const libc::msghdr) {
+        let idx = self.alloc_raw();
+        let slot = &mut self.entries[idx.0 as usize];
+
+        // SAFETY: msghdr is a plain-data struct; zeroed is a valid representation.
+        slot.msg = unsafe { std::mem::zeroed() };
+        slot.msg.msg_namelen =
+            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        slot.msg.msg_controllen = 0;
+
+        let ptr = &slot.msg as *const libc::msghdr;
+        (idx, ptr)
+    }
 }
 
 /// Write a `SocketAddr` into a `sockaddr_storage`, returning the address length.

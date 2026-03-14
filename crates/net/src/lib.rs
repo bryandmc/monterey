@@ -67,8 +67,12 @@ pub use recv::{recv, recv_bundle, recv_bundle_once, recv_once, RecvBundleStream,
 pub use send::{send, send_bundle, send_fixed, send_zc, send_zc_report, ZcSendResult};
 pub use shutdown::{close, shutdown, Shutdown};
 pub use stream::TcpStream;
-pub use tcp::{setsockopt, tcp_connect, tcp_listen, tcp_listen_reuseport};
-pub use udp::{recv_from, send_to, udp_bind, udp_connect};
+pub use tcp::{getsockopt, setsockopt, tcp_connect, tcp_listen, tcp_listen_reuseport};
+pub use udp::{
+    recv_from, recv_msg_multi, send_to, send_to_zc, peek_from,
+    udp_bind, udp_bind_reuseaddr, udp_bind_reuseport, udp_connect,
+    Datagram, RecvMsgStream,
+};
 pub use udp_socket::UdpSocket;
 pub use unix::{unix_connect, unix_listen, UnixListener, UnixStream};
 pub use zcrx::{recv_zc, ZcRxBuf, ZcRxConfig, ZcRxIfq, ZcRxStream};

@@ -251,6 +251,55 @@ pub async fn setsockopt(
     Ok(())
 }
 
+/// Get a socket option via io_uring `SOCKET_URING_OP_GETSOCKOPT`.
+///
+/// The kernel writes the option value into the buffer at `optval`.
+/// `optlen` specifies the buffer size. On success, the CQE result
+/// contains the actual option length written.
+///
+/// # Safety
+/// The caller must ensure `optval` points to a mutable buffer of at
+/// least `optlen` bytes that remains valid until the operation completes.
+pub async fn getsockopt(
+    fd: FixedFd,
+    level: u32,
+    optname: u32,
+    optval: *mut libc::c_void,
+    optlen: u32,
+) -> io::Result<u32> {
+    let slot_id = with_reactor_mut(|reactor| {
+        let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
+
+        // Build a SetSockOpt SQE and patch cmd_op to GETSOCKOPT.
+        // The SQE layout is identical — only cmd_op differs.
+        let mut sqe = io_uring::opcode::SetSockOpt::new(
+            io_uring::types::Fixed(fd.index()),
+            level,
+            optname,
+            optval as *const libc::c_void,
+            optlen,
+        )
+        .build()
+        .user_data(ud);
+
+        // SAFETY: Entry wraps io_uring_sqe directly. cmd_op is a u32 at
+        // byte offset 8 in the SQE (the off/addr2 union). We patch it from
+        // SOCKET_URING_OP_SETSOCKOPT(1) to SOCKET_URING_OP_GETSOCKOPT(2).
+        // This offset is stable kernel ABI.
+        unsafe {
+            let ptr = &mut sqe as *mut _ as *mut u8;
+            *(ptr.add(8) as *mut u32) = 2; // SOCKET_URING_OP_GETSOCKOPT
+        }
+
+        reactor.push_sqe(sqe);
+        slot_id
+    });
+
+    let (result, _) = YieldOnCompletion::new(slot_id).await;
+    let actual_len = check_io_result(result)?;
+    Ok(actual_len as u32)
+}
+
 /// Bind a socket via io_uring IORING_OP_BIND.
 pub(crate) async fn submit_bind(
     fd: FixedFd,
