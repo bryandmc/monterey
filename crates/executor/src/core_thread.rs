@@ -293,12 +293,12 @@ pub fn core_main(
                 // and NIC packets reach the XDP Rx ring.
                 let _ = reactor.submit_and_flush();
             } else if config.shutdown_flag.is_some() {
-                // Cluster mode: use a short timeout so we periodically check
-                // the shutdown flag even if the eventfd signal is missed
-                // (e.g., during concurrent test execution).
+                // Cluster mode: periodic timeout so we check the shutdown
+                // flag even if the eventfd signal is missed. 1s keeps
+                // idle SQE overhead to 1/sec (vs 20/sec at 50ms).
                 let _ = reactor.submit_and_wait_timeout(
                     1,
-                    std::time::Duration::from_millis(50),
+                    std::time::Duration::from_secs(1),
                 );
             } else {
                 let _ = reactor.submit_and_wait(1);
