@@ -172,7 +172,7 @@ pub async fn yield_now() {
 /// }
 /// ```
 pub async fn yield_if_needed() {
-    if crate::executor::NEED_PREEMPT.with(|n| n.get()) {
+    if monterey_reactor::need_preempt() {
         yield_now().await;
     }
 }

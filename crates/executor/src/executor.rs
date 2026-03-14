@@ -1,6 +1,5 @@
 //! Core executor: task storage, wake dispatch, and the run loop.
 
-use std::cell::Cell;
 use std::ptr::NonNull;
 use std::task::Context;
 use std::time::{Duration, Instant};
@@ -16,12 +15,6 @@ use crate::waker::{create_waker, CURRENT_TASK_ID, PENDING_WAKES};
 
 /// Default wall-clock budget per `run_ready()` pass.
 const DEFAULT_PREEMPT_TIMER: Duration = Duration::from_millis(10);
-
-thread_local! {
-    /// Set `true` when preemption is needed (budget or wall-clock exceeded).
-    /// Checked by [`yield_if_needed()`](crate::yield_if_needed).
-    pub(crate) static NEED_PREEMPT: Cell<bool> = const { Cell::new(false) };
-}
 
 /// Per-core async task executor.
 ///
@@ -297,7 +290,7 @@ impl Executor {
     /// synchronous wakeups posted by the previous task's poll.
     pub fn run_ready(&mut self) {
         self.scheduler.reset_budgets();
-        NEED_PREEMPT.with(|n| n.set(false));
+        monterey_reactor::set_need_preempt(false);
         self.drain_pending_wakes();
 
         let deadline = Instant::now() + self.preempt_timer;
@@ -371,7 +364,7 @@ impl Executor {
             // the cost of Instant::now().
             polls += 1;
             if polls & 7 == 0 && Instant::now() >= deadline {
-                NEED_PREEMPT.with(|n| n.set(true));
+                monterey_reactor::set_need_preempt(true);
                 break;
             }
         }
@@ -413,8 +406,6 @@ mod tests {
     fn make_executor() -> Executor {
         // Set CORE_ID so waker encoding doesn't hit the debug_assert.
         crate::CORE_ID.with(|id| id.set(0));
-        // Initialize NEED_PREEMPT TLS for run_ready().
-        NEED_PREEMPT.with(|n| n.set(false));
         Executor::new(0, Box::new(FifoScheduler::default()))
     }
 

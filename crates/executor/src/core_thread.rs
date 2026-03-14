@@ -324,7 +324,8 @@ pub fn core_main(
         reactor,
         provided_ring,
         waiting_pool,
-        ..
+        xdp_poll_fns: _,
+        need_preempt: _,
     } = *ctx;
     let reactor = reactor.into_inner();
 

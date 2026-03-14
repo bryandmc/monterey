@@ -57,6 +57,11 @@ pub struct CoreContext {
     pub waiting_pool: SharedWaitingPool,
     /// XDP busy-poll callbacks — drained every event loop turn.
     pub xdp_poll_fns: UnsafeCell<Vec<XdpPollFn>>,
+    /// Cooperative preemption flag. Set by the executor when the wall-clock
+    /// budget or queue budget is exceeded; checked by `yield_if_needed()`.
+    /// Lives here (not in its own TLS) so it's accessed through the same
+    /// `CORE_CTX` pointer as everything else.
+    pub need_preempt: Cell<bool>,
 }
 
 impl CoreContext {
@@ -71,6 +76,7 @@ impl CoreContext {
             provided_ring,
             waiting_pool,
             xdp_poll_fns: UnsafeCell::new(Vec::new()),
+            need_preempt: Cell::new(false),
         }
     }
 }
@@ -313,4 +319,44 @@ pub fn current_io_priority() -> u16 {
             unsafe { (*(*ptr).reactor.get()).current_io_priority }
         }
     })
+}
+
+// ── Preemption flag ──────────────────────────────────────────────────────
+
+/// Set the cooperative preemption flag for the current core.
+///
+/// Called by the executor when the wall-clock budget or queue budget is
+/// exceeded. Checked by `yield_if_needed()`.
+#[inline]
+pub fn set_need_preempt(val: bool) {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        if !ptr.is_null() {
+            // SAFETY: single-threaded, ptr is valid.
+            unsafe { (*ptr).need_preempt.set(val) };
+        }
+    })
+}
+
+/// Check whether preemption has been requested for the current core.
+#[inline]
+pub fn need_preempt() -> bool {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() {
+            false
+        } else {
+            // SAFETY: single-threaded, ptr is valid.
+            unsafe { (*ptr).need_preempt.get() }
+        }
+    })
+}
+
+/// Set the preemption flag via a raw CoreContext pointer (event loop fast path).
+///
+/// # Safety
+/// `ptr` must be a valid `*mut CoreContext`.
+#[inline]
+pub unsafe fn set_need_preempt_ptr(ptr: *mut CoreContext, val: bool) {
+    (*ptr).need_preempt.set(val);
 }
