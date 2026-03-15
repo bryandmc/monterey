@@ -2491,9 +2491,8 @@ fn udp_socket_connected() {
             client.connect(addr).await.expect("connect failed");
             client.send(b"via connect").await.expect("send failed");
 
-            let mut buf = [0u8; 1500];
-            let n = client.recv(&mut buf).await.expect("recv failed");
-            tx.send(buf[..n].to_vec()).await.ok();
+            let provided = client.recv().await.expect("recv failed");
+            tx.send(provided.as_slice().to_vec()).await.ok();
         });
 
         let mut buf = [0u8; 1500];

@@ -14,6 +14,18 @@ use crate::tcp::{close_fixed_fd_background, create_socket_direct, submit_bind};
 
 use crate::setsockopt;
 
+const IORING_CQE_F_MORE: u32 = 1 << 1;
+const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+
+/// Payload offset within a provided buffer for multishot recvmsg.
+///
+/// Buffer layout: `io_uring_recvmsg_out` header (16 bytes) + name data
+/// (sockaddr_storage, 128 bytes) + control data (0 bytes) + payload.
+const RECVMSG_PAYLOAD_OFFSET: usize = {
+    // io_uring_recvmsg_out: namelen(4) + controllen(4) + payloadlen(4) + flags(4) = 16
+    16 + std::mem::size_of::<libc::sockaddr_storage>()
+};
+
 /// Create a UDP socket bound to the given address.
 ///
 /// Uses direct fd installation — no process fd is allocated, no
@@ -26,7 +38,6 @@ pub async fn udp_bind(addr: SocketAddr) -> io::Result<FixedFd> {
     };
     let fixed = create_socket_direct(domain, libc::SOCK_DGRAM).await?;
 
-    // Bind via io_uring IORING_OP_BIND using the direct fd.
     // SAFETY: sockaddr_storage is a plain-data struct, zeroed is a valid representation.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let addrlen = write_sockaddr(&mut storage, addr);
@@ -142,11 +153,8 @@ pub async fn recv_from(fd: FixedFd, buf: &mut [u8]) -> io::Result<(usize, Socket
 
 // ── Bind variants ───────────────────────────────────────────────────────────
 
-/// Create a UDP socket bound with `SO_REUSEPORT`.
-///
-/// Multiple cores can bind to the same address; the kernel distributes
-/// incoming datagrams among listeners.
-pub async fn udp_bind_reuseport(addr: SocketAddr) -> io::Result<FixedFd> {
+/// Internal: create + setsockopt + bind for a UDP socket with a given sockopt.
+async fn udp_bind_with_sockopt(addr: SocketAddr, optname: libc::c_int) -> io::Result<FixedFd> {
     let domain = if addr.is_ipv6() {
         libc::AF_INET6
     } else {
@@ -158,7 +166,7 @@ pub async fn udp_bind_reuseport(addr: SocketAddr) -> io::Result<FixedFd> {
     if let Err(e) = setsockopt(
         fixed,
         libc::SOL_SOCKET as u32,
-        libc::SO_REUSEPORT as u32,
+        optname as u32,
         &one as *const _ as *const libc::c_void,
         std::mem::size_of_val(&one) as u32,
     )
@@ -184,43 +192,17 @@ pub async fn udp_bind_reuseport(addr: SocketAddr) -> io::Result<FixedFd> {
     Ok(fixed)
 }
 
+/// Create a UDP socket bound with `SO_REUSEPORT`.
+///
+/// Multiple cores can bind to the same address; the kernel distributes
+/// incoming datagrams among listeners.
+pub async fn udp_bind_reuseport(addr: SocketAddr) -> io::Result<FixedFd> {
+    udp_bind_with_sockopt(addr, libc::SO_REUSEPORT).await
+}
+
 /// Create a UDP socket bound with `SO_REUSEADDR`.
 pub async fn udp_bind_reuseaddr(addr: SocketAddr) -> io::Result<FixedFd> {
-    let domain = if addr.is_ipv6() {
-        libc::AF_INET6
-    } else {
-        libc::AF_INET
-    };
-    let fixed = create_socket_direct(domain, libc::SOCK_DGRAM).await?;
-
-    let one: libc::c_int = 1;
-    if let Err(e) = setsockopt(
-        fixed,
-        libc::SOL_SOCKET as u32,
-        libc::SO_REUSEADDR as u32,
-        &one as *const _ as *const libc::c_void,
-        std::mem::size_of_val(&one) as u32,
-    )
-    .await
-    {
-        close_fixed_fd_background(fixed);
-        return Err(e);
-    }
-
-    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let addrlen = write_sockaddr(&mut storage, addr);
-    if let Err(e) = submit_bind(
-        fixed,
-        &storage as *const _ as *const libc::sockaddr,
-        addrlen,
-    )
-    .await
-    {
-        close_fixed_fd_background(fixed);
-        return Err(e);
-    }
-
-    Ok(fixed)
+    udp_bind_with_sockopt(addr, libc::SO_REUSEADDR).await
 }
 
 // ── Zero-copy send ──────────────────────────────────────────────────────────
@@ -233,7 +215,7 @@ pub async fn udp_bind_reuseaddr(addr: SocketAddr) -> io::Result<FixedFd> {
 pub async fn send_to_zc(fd: FixedFd, data: &[u8], addr: SocketAddr) -> io::Result<usize> {
     let (msg_idx, msg_ptr) = MSG_POOL.with(|p| p.borrow_mut().alloc_send(data, addr));
 
-    let multi = with_reactor_mut(|reactor| {
+    let (multi, user_data) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
         let sqe = io_uring::opcode::SendMsgZc::new(io_uring::types::Fixed(fd.index()), msg_ptr)
@@ -241,23 +223,33 @@ pub async fn send_to_zc(fd: FixedFd, data: &[u8], addr: SocketAddr) -> io::Resul
             .user_data(ud);
 
         reactor.push_sqe(sqe);
-        MultiCompletion::new(slot_id, ud)
+        (MultiCompletion::new(slot_id, ud), ud)
     });
+
+    // Guard cancels the SQE and intentionally leaks the pool entry on drop
+    // (kernel may still hold a pointer to the msghdr during async cancel).
+    let guard = MsgGuard::new(user_data, msg_idx);
 
     // Await the completion CQE (bytes sent).
     let cqe = std::future::poll_fn(|cx| multi.poll_next(cx))
         .await
         .expect("send_to_zc: completion CQE missing");
-    let bytes_sent = check_io_result(cqe.result)? as usize;
 
-    const IORING_CQE_F_MORE: u32 = 1 << 1;
-    if cqe.flags & IORING_CQE_F_MORE != 0 {
+    // Check for notification CQE before checking the result, so we don't
+    // exit early and leave the notification CQE orphaned.
+    let has_notif = cqe.flags & IORING_CQE_F_MORE != 0;
+    let send_result = check_io_result(cqe.result);
+
+    if has_notif {
         // Await the notification CQE (buffer released by NIC).
         let _notif = std::future::poll_fn(|cx| multi.poll_next(cx)).await;
     }
 
+    // Completed normally — release the pool entry.
+    guard.disarm();
     MSG_POOL.with(|p| p.borrow_mut().release(msg_idx));
-    Ok(bytes_sent)
+
+    Ok(send_result? as usize)
 }
 
 // ── Peek ────────────────────────────────────────────────────────────────────
@@ -301,22 +293,25 @@ pub async fn peek_from(fd: FixedFd, buf: &mut [u8]) -> io::Result<(usize, Socket
 
 /// A received datagram from multishot recvmsg.
 ///
-/// Holds the underlying provided buffer alive and provides access to
-/// just the payload portion (after the `io_uring_recvmsg_out` header
-/// and name/control data). The buffer is recycled to the ring on drop.
+/// Holds the underlying provided buffer alive. The payload is accessed
+/// via offset into the buffer — no heap allocation, fully zero-copy.
+/// The buffer is recycled to the ring on drop.
 pub struct Datagram {
-    /// The full provided buffer (including recvmsg_out header + name + payload).
-    _buf: monterey_buffers::ProvidedBufRef,
-    /// Heap-copied payload data (avoids lifetime entanglement with RecvMsgOut).
-    payload: Vec<u8>,
+    /// The full provided buffer (recvmsg_out header + name + payload).
+    buf: monterey_buffers::ProvidedBufRef,
+    /// Byte offset of the payload within `buf`.
+    payload_offset: u16,
+    /// Length of the payload in bytes.
+    payload_len: u16,
     /// Sender address.
     addr: SocketAddr,
 }
 
 impl Datagram {
-    /// The datagram payload.
+    /// The datagram payload (zero-copy slice into the provided buffer).
     pub fn payload(&self) -> &[u8] {
-        &self.payload
+        let start = self.payload_offset as usize;
+        &self.buf.as_slice()[start..start + self.payload_len as usize]
     }
 
     /// The sender's address.
@@ -362,7 +357,6 @@ pub fn recv_msg_multi(fd: FixedFd, buf_group: u16) -> RecvMsgStream {
         _fd: fd,
         multi: MultiCompletion::new(slot_id, user_data),
         msg_idx,
-        namelen: std::mem::size_of::<libc::sockaddr_storage>() as u32,
     }
 }
 
@@ -373,7 +367,6 @@ pub struct RecvMsgStream {
     _fd: FixedFd,
     multi: MultiCompletion,
     msg_idx: MsgSlotIdx,
-    namelen: u32,
 }
 
 impl RecvMsgStream {
@@ -382,9 +375,18 @@ impl RecvMsgStream {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<io::Result<Datagram>>> {
+        const NAMELEN: u32 = std::mem::size_of::<libc::sockaddr_storage>() as u32;
+
         match self.multi.poll_next(cx) {
             Poll::Ready(Some(raw)) => {
+                // On error, recycle the provided buffer if the kernel allocated one.
                 if raw.result < 0 {
+                    if raw.flags & IORING_CQE_F_BUFFER != 0 {
+                        let buf_id = (raw.flags >> 16) as u16;
+                        let ring = monterey_reactor::current_provided_ring();
+                        // Construct and immediately drop to return buffer to ring.
+                        drop(monterey_buffers::ProvidedBufRef::from_cqe(ring, 0, buf_id));
+                    }
                     return Poll::Ready(Some(Err(io::Error::from_raw_os_error(-raw.result))));
                 }
 
@@ -392,38 +394,37 @@ impl RecvMsgStream {
                 let ring = monterey_reactor::current_provided_ring();
                 let buf_len = raw.result as usize;
 
-                // The provided buffer contains: io_uring_recvmsg_out header,
-                // name data (sockaddr), control data, then the payload.
                 let buf_ref =
                     monterey_buffers::ProvidedBufRef::from_cqe(ring, buf_len, buf_id);
                 let buf_data = buf_ref.as_slice();
 
                 // Build a minimal msghdr template for RecvMsgOut::parse().
                 let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
-                msghdr.msg_namelen = self.namelen;
+                msghdr.msg_namelen = NAMELEN;
                 msghdr.msg_controllen = 0;
 
                 match io_uring::types::RecvMsgOut::parse(buf_data, &msghdr) {
                     Ok(parsed) => {
                         let name_data = parsed.name_data();
-                        let payload = parsed.payload_data().to_vec();
+                        let payload_data = parsed.payload_data();
+                        let payload_len = payload_data.len();
 
-                        // Parse the source address from name_data.
+                        // Parse the source address directly from name_data.
                         let addr = parse_name_data(name_data);
                         match addr {
                             Ok(peer) => {
                                 Poll::Ready(Some(Ok(Datagram {
-                                    _buf: buf_ref,
-                                    payload,
+                                    buf: buf_ref,
+                                    payload_offset: RECVMSG_PAYLOAD_OFFSET as u16,
+                                    payload_len: payload_len as u16,
                                     addr: peer,
                                 })))
                             }
                             Err(e) => Poll::Ready(Some(Err(e))),
                         }
                     }
-                    Err(()) => Poll::Ready(Some(Err(io::Error::new(
+                    Err(()) => Poll::Ready(Some(Err(io::Error::from(
                         io::ErrorKind::InvalidData,
-                        "recvmsg: failed to parse RecvMsgOut",
                     )))),
                 }
             }
@@ -442,26 +443,37 @@ impl Drop for RecvMsgStream {
 }
 
 /// Parse a sockaddr from the name_data portion of a RecvMsgOut.
+///
+/// Dispatches on `sa_family` and casts directly to the concrete sockaddr
+/// type, avoiding an intermediate `sockaddr_storage` copy.
 fn parse_name_data(name_data: &[u8]) -> io::Result<SocketAddr> {
-    if name_data.len() >= std::mem::size_of::<libc::sockaddr_storage>() {
-        let storage = unsafe { &*(name_data.as_ptr() as *const libc::sockaddr_storage) };
-        parse_sockaddr(storage, name_data.len() as libc::socklen_t)
-    } else if name_data.len() >= std::mem::size_of::<libc::sockaddr_in>() {
-        // Name data may be smaller than sockaddr_storage (e.g. sockaddr_in is 16 bytes).
-        let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                name_data.as_ptr(),
-                &mut storage as *mut _ as *mut u8,
-                name_data.len(),
-            );
+    if name_data.len() < 2 {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+
+    // SAFETY: sa_family is the first u16 in any sockaddr variant.
+    let family = u16::from_ne_bytes([name_data[0], name_data[1]]) as libc::c_int;
+
+    match family {
+        libc::AF_INET => {
+            if name_data.len() < std::mem::size_of::<libc::sockaddr_in>() {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            let sa = unsafe { &*(name_data.as_ptr() as *const libc::sockaddr_in) };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr));
+            let port = u16::from_be(sa.sin_port);
+            Ok(SocketAddr::from((ip, port)))
         }
-        parse_sockaddr(&storage, name_data.len() as libc::socklen_t)
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "recvmsg: name data too short",
-        ))
+        libc::AF_INET6 => {
+            if name_data.len() < std::mem::size_of::<libc::sockaddr_in6>() {
+                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            }
+            let sa = unsafe { &*(name_data.as_ptr() as *const libc::sockaddr_in6) };
+            let ip = std::net::Ipv6Addr::from(sa.sin6_addr.s6_addr);
+            let port = u16::from_be(sa.sin6_port);
+            Ok(SocketAddr::from((ip, port)))
+        }
+        _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
     }
 }
 

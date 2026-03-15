@@ -284,7 +284,7 @@ pub async fn getsockopt(
 
         // SAFETY: Entry wraps io_uring_sqe directly. cmd_op is a u32 at
         // byte offset 8 in the SQE (the off/addr2 union). We patch it from
-        // SOCKET_URING_OP_SETSOCKOPT(1) to SOCKET_URING_OP_GETSOCKOPT(2).
+        // SOCKET_URING_OP_SETSOCKOPT(3) to SOCKET_URING_OP_GETSOCKOPT(2).
         // This offset is stable kernel ABI.
         unsafe {
             let ptr = &mut sqe as *mut _ as *mut u8;

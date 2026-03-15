@@ -12,6 +12,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
+use monterey_buffers::ProvidedBufRef;
 use monterey_reactor::FixedFd;
 
 use crate::tcp::close_fixed_fd_background;
@@ -166,21 +167,20 @@ impl UdpSocket {
         }
     }
 
-    /// Receive on a connected socket.
-    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+    /// Receive on a connected socket, returning a zero-copy provided buffer.
+    ///
+    /// The returned `ProvidedBufRef` holds data directly in the ring buffer —
+    /// no copy is performed. The buffer is recycled to the ring on drop.
+    pub async fn recv(&self) -> io::Result<ProvidedBufRef> {
         let fd = self.fd;
-        let timeout_dur = self.read_timeout.get();
-        let provided = if let Some(dur) = timeout_dur {
+        if let Some(dur) = self.read_timeout.get() {
             match monterey_timer::timeout(dur, crate::recv::recv_once(fd, 0)).await {
-                Ok(r) => r?,
-                Err(_) => return Err(io::Error::from(io::ErrorKind::TimedOut)),
+                Ok(r) => r,
+                Err(_) => Err(io::Error::from(io::ErrorKind::TimedOut)),
             }
         } else {
-            crate::recv::recv_once(fd, 0).await?
-        };
-        let n = provided.len().min(buf.len());
-        buf[..n].copy_from_slice(&provided.as_slice()[..n]);
-        Ok(n)
+            crate::recv::recv_once(fd, 0).await
+        }
     }
 
     // ── Zero-copy send ──────────────────────────────────────────────────────
