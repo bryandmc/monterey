@@ -1,4 +1,11 @@
 //! UDP socket wrapper with timeouts and socket options.
+//!
+//! **Getter note**: `getsockopt` via io_uring (`SOCKET_URING_OP_GETSOCKOPT`)
+//! only supports `SOL_SOCKET` level options on current kernels.
+//! For `IPPROTO_IP` / `IPPROTO_IPV6` options, setters go through io_uring
+//! `setsockopt` (fully supported), and getters return locally cached values.
+//! Values are initialized with standard Linux defaults and updated on every
+//! successful `set_*` call.
 
 use std::cell::Cell;
 use std::io;
@@ -13,8 +20,11 @@ use crate::udp::RecvMsgStream;
 /// A UDP socket with optional read/write timeouts and full socket options.
 ///
 /// Provides stdlib-equivalent functionality using io_uring under the hood.
-/// All socket options use `SOCKET_URING_OP_SETSOCKOPT` /
-/// `SOCKET_URING_OP_GETSOCKOPT` — fully async, no syscalls.
+/// All socket option setters use `SOCKET_URING_OP_SETSOCKOPT` — fully async,
+/// no syscalls. Getters for `SOL_SOCKET` options use
+/// `SOCKET_URING_OP_GETSOCKOPT`; getters for `IPPROTO_IP` / `IPPROTO_IPV6`
+/// return locally cached values (kernel `getsockopt` via io_uring only
+/// supports `SOL_SOCKET` level).
 ///
 /// # Examples
 ///
@@ -33,6 +43,17 @@ pub struct UdpSocket {
     fd: FixedFd,
     read_timeout: Cell<Option<Duration>>,
     write_timeout: Cell<Option<Duration>>,
+    // Shadow state for non-SOL_SOCKET options (getsockopt via io_uring only
+    // supports SOL_SOCKET level). Initialized with Linux defaults.
+    cached_ttl: Cell<u32>,                // IP_TTL default: 64
+    cached_multicast_ttl_v4: Cell<u32>,   // IP_MULTICAST_TTL default: 1
+    cached_multicast_loop_v4: Cell<bool>, // IP_MULTICAST_LOOP default: true
+    cached_tos: Cell<u32>,                // IP_TOS default: 0
+    cached_only_v6: Cell<bool>,           // IPV6_V6ONLY default: false
+    cached_multicast_loop_v6: Cell<bool>, // IPV6_MULTICAST_LOOP default: true
+    cached_multicast_hops_v6: Cell<u32>,  // IPV6_MULTICAST_HOPS default: 1
+    cached_unicast_hops_v6: Cell<u32>,    // IPV6_UNICAST_HOPS default: 64
+    cached_tclass_v6: Cell<u32>,          // IPV6_TCLASS default: 0
 }
 
 impl UdpSocket {
@@ -55,11 +76,24 @@ impl UdpSocket {
     }
 
     /// Wrap an existing fixed fd.
+    ///
+    /// Cached socket option values are initialized with Linux defaults.
+    /// If the fd already has non-default options set, the cached getters
+    /// may return stale values until the corresponding setter is called.
     pub fn from_fd(fd: FixedFd) -> Self {
         Self {
             fd,
             read_timeout: Cell::new(None),
             write_timeout: Cell::new(None),
+            cached_ttl: Cell::new(64),
+            cached_multicast_ttl_v4: Cell::new(1),
+            cached_multicast_loop_v4: Cell::new(true),
+            cached_tos: Cell::new(0),
+            cached_only_v6: Cell::new(false),
+            cached_multicast_loop_v6: Cell::new(true),
+            cached_multicast_hops_v6: Cell::new(1),
+            cached_unicast_hops_v6: Cell::new(64),
+            cached_tclass_v6: Cell::new(0),
         }
     }
 
@@ -198,7 +232,7 @@ impl UdpSocket {
         crate::udp::recv_msg_multi(self.fd, buf_group)
     }
 
-    // ── Broadcast ───────────────────────────────────────────────────────────
+    // ── Broadcast (SOL_SOCKET — uses io_uring getsockopt) ───────────────────
 
     /// Enable or disable `SO_BROADCAST`.
     pub async fn set_broadcast(&self, on: bool) -> io::Result<()> {
@@ -212,21 +246,21 @@ impl UdpSocket {
             .map(|v| v != 0)
     }
 
-    // ── TTL ─────────────────────────────────────────────────────────────────
+    // ── TTL (IPPROTO_IP — cached) ──────────────────────────────────────────
 
     /// Set the `IP_TTL` (time-to-live for unicast packets).
     pub async fn set_ttl(&self, ttl: u32) -> io::Result<()> {
-        set_int_sockopt(self.fd, libc::IPPROTO_IP, libc::IP_TTL, ttl as libc::c_int).await
+        set_int_sockopt(self.fd, libc::IPPROTO_IP, libc::IP_TTL, ttl as libc::c_int).await?;
+        self.cached_ttl.set(ttl);
+        Ok(())
     }
 
-    /// Get the `IP_TTL`.
-    pub async fn ttl(&self) -> io::Result<u32> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IP, libc::IP_TTL)
-            .await
-            .map(|v| v as u32)
+    /// Get the `IP_TTL`. Returns cached value (set via `set_ttl`, default: 64).
+    pub fn ttl(&self) -> u32 {
+        self.cached_ttl.get()
     }
 
-    // ── Multicast TTL ───────────────────────────────────────────────────────
+    // ── Multicast TTL (IPPROTO_IP — cached) ────────────────────────────────
 
     /// Set the multicast TTL (`IP_MULTICAST_TTL`).
     pub async fn set_multicast_ttl_v4(&self, ttl: u32) -> io::Result<()> {
@@ -236,17 +270,17 @@ impl UdpSocket {
             libc::IP_MULTICAST_TTL,
             ttl as libc::c_int,
         )
-        .await
+        .await?;
+        self.cached_multicast_ttl_v4.set(ttl);
+        Ok(())
     }
 
-    /// Get the multicast TTL.
-    pub async fn multicast_ttl_v4(&self) -> io::Result<u32> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IP, libc::IP_MULTICAST_TTL)
-            .await
-            .map(|v| v as u32)
+    /// Get the multicast TTL. Returns cached value (default: 1).
+    pub fn multicast_ttl_v4(&self) -> u32 {
+        self.cached_multicast_ttl_v4.get()
     }
 
-    // ── Multicast loopback ──────────────────────────────────────────────────
+    // ── Multicast loopback (IPPROTO_IP / IPPROTO_IPV6 — cached) ────────────
 
     /// Enable or disable multicast loopback (`IP_MULTICAST_LOOP`).
     pub async fn set_multicast_loop_v4(&self, on: bool) -> io::Result<()> {
@@ -256,14 +290,14 @@ impl UdpSocket {
             libc::IP_MULTICAST_LOOP,
             on as libc::c_int,
         )
-        .await
+        .await?;
+        self.cached_multicast_loop_v4.set(on);
+        Ok(())
     }
 
-    /// Get multicast loopback status.
-    pub async fn multicast_loop_v4(&self) -> io::Result<bool> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IP, libc::IP_MULTICAST_LOOP)
-            .await
-            .map(|v| v != 0)
+    /// Get multicast loopback status. Returns cached value (default: true).
+    pub fn multicast_loop_v4(&self) -> bool {
+        self.cached_multicast_loop_v4.get()
     }
 
     /// Enable or disable IPv6 multicast loopback (`IPV6_MULTICAST_LOOP`).
@@ -274,14 +308,14 @@ impl UdpSocket {
             libc::IPV6_MULTICAST_LOOP,
             on as libc::c_int,
         )
-        .await
+        .await?;
+        self.cached_multicast_loop_v6.set(on);
+        Ok(())
     }
 
-    /// Get IPv6 multicast loopback status.
-    pub async fn multicast_loop_v6(&self) -> io::Result<bool> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_LOOP)
-            .await
-            .map(|v| v != 0)
+    /// Get IPv6 multicast loopback status. Returns cached value (default: true).
+    pub fn multicast_loop_v6(&self) -> bool {
+        self.cached_multicast_loop_v6.get()
     }
 
     // ── Multicast membership ────────────────────────────────────────────────
@@ -412,7 +446,7 @@ impl UdpSocket {
         .await
     }
 
-    // ── Buffer sizes ────────────────────────────────────────────────────────
+    // ── Buffer sizes (SOL_SOCKET — uses io_uring getsockopt) ────────────────
 
     /// Set the kernel receive buffer size (`SO_RCVBUF`).
     pub async fn set_rcvbuf(&self, size: usize) -> io::Result<()> {
@@ -438,18 +472,18 @@ impl UdpSocket {
             .map(|v| v as usize)
     }
 
-    // ── Type of Service ─────────────────────────────────────────────────────
+    // ── Type of Service (IPPROTO_IP / IPPROTO_IPV6 — cached) ───────────────
 
     /// Set `IP_TOS` (type of service / DSCP).
     pub async fn set_tos(&self, tos: u32) -> io::Result<()> {
-        set_int_sockopt(self.fd, libc::IPPROTO_IP, libc::IP_TOS, tos as libc::c_int).await
+        set_int_sockopt(self.fd, libc::IPPROTO_IP, libc::IP_TOS, tos as libc::c_int).await?;
+        self.cached_tos.set(tos);
+        Ok(())
     }
 
-    /// Get `IP_TOS`.
-    pub async fn tos(&self) -> io::Result<u32> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IP, libc::IP_TOS)
-            .await
-            .map(|v| v as u32)
+    /// Get `IP_TOS`. Returns cached value (default: 0).
+    pub fn tos(&self) -> u32 {
+        self.cached_tos.get()
     }
 
     /// Set IPv6 traffic class (`IPV6_TCLASS`).
@@ -460,17 +494,17 @@ impl UdpSocket {
             libc::IPV6_TCLASS,
             tclass as libc::c_int,
         )
-        .await
+        .await?;
+        self.cached_tclass_v6.set(tclass);
+        Ok(())
     }
 
-    /// Get IPv6 traffic class.
-    pub async fn tclass_v6(&self) -> io::Result<u32> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS)
-            .await
-            .map(|v| v as u32)
+    /// Get IPv6 traffic class. Returns cached value (default: 0).
+    pub fn tclass_v6(&self) -> u32 {
+        self.cached_tclass_v6.get()
     }
 
-    // ── IPv6 only ───────────────────────────────────────────────────────────
+    // ── IPv6 only (IPPROTO_IPV6 — cached) ──────────────────────────────────
 
     /// Set `IPV6_V6ONLY` — restrict to IPv6 connections only.
     pub async fn set_only_v6(&self, on: bool) -> io::Result<()> {
@@ -480,17 +514,17 @@ impl UdpSocket {
             libc::IPV6_V6ONLY,
             on as libc::c_int,
         )
-        .await
+        .await?;
+        self.cached_only_v6.set(on);
+        Ok(())
     }
 
-    /// Get `IPV6_V6ONLY`.
-    pub async fn only_v6(&self) -> io::Result<bool> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY)
-            .await
-            .map(|v| v != 0)
+    /// Get `IPV6_V6ONLY`. Returns cached value (default: false).
+    pub fn only_v6(&self) -> bool {
+        self.cached_only_v6.get()
     }
 
-    // ── Multicast hops (IPv6) ───────────────────────────────────────────────
+    // ── Multicast hops (IPPROTO_IPV6 — cached) ─────────────────────────────
 
     /// Set IPv6 multicast hop limit (`IPV6_MULTICAST_HOPS`).
     pub async fn set_multicast_hops_v6(&self, hops: u32) -> io::Result<()> {
@@ -500,14 +534,14 @@ impl UdpSocket {
             libc::IPV6_MULTICAST_HOPS,
             hops as libc::c_int,
         )
-        .await
+        .await?;
+        self.cached_multicast_hops_v6.set(hops);
+        Ok(())
     }
 
-    /// Get IPv6 multicast hop limit.
-    pub async fn multicast_hops_v6(&self) -> io::Result<u32> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IPV6, libc::IPV6_MULTICAST_HOPS)
-            .await
-            .map(|v| v as u32)
+    /// Get IPv6 multicast hop limit. Returns cached value (default: 1).
+    pub fn multicast_hops_v6(&self) -> u32 {
+        self.cached_multicast_hops_v6.get()
     }
 
     /// Set IPv6 unicast hop limit (`IPV6_UNICAST_HOPS`).
@@ -518,14 +552,14 @@ impl UdpSocket {
             libc::IPV6_UNICAST_HOPS,
             hops as libc::c_int,
         )
-        .await
+        .await?;
+        self.cached_unicast_hops_v6.set(hops);
+        Ok(())
     }
 
-    /// Get IPv6 unicast hop limit.
-    pub async fn unicast_hops_v6(&self) -> io::Result<u32> {
-        get_int_sockopt(self.fd, libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS)
-            .await
-            .map(|v| v as u32)
+    /// Get IPv6 unicast hop limit. Returns cached value (default: 64).
+    pub fn unicast_hops_v6(&self) -> u32 {
+        self.cached_unicast_hops_v6.get()
     }
 }
 
@@ -554,7 +588,7 @@ async fn set_int_sockopt(
     .await
 }
 
-/// Get an integer socket option via io_uring.
+/// Get an integer socket option via io_uring (SOL_SOCKET level only).
 async fn get_int_sockopt(
     fd: FixedFd,
     level: i32,

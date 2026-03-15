@@ -11,13 +11,13 @@ use std::time::Duration;
 
 use monterey::{
     accept_once, acquire_buf, acquire_buf_async, bounded, close, current_buf_pool, fdatasync,
-    fsync, mkdir, on_typed_message, open, pipe, read, readv, readv_direct, recv, recv_bundle,
-    recv_bundle_once, recv_once, rename, rmdir, send, send_fixed, send_typed, send_zc_report,
-    shutdown,
-    sleep, spawn_on_queue, splice, statx, tcp_connect, tcp_listen, timeout,
-    unlink, write_direct, write_provided, writev, writev_direct, yield_now, BufferConfig, IoChain,
-    IoPriority, NapiConfig, OpenFlags, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags,
-    SqPollConfig, StatxMask, TaskQueue,
+    fsync, getsockopt, mkdir, on_typed_message, open, peek_from, pipe, read, readv, readv_direct,
+    recv, recv_bundle, recv_bundle_once, recv_from, recv_msg_multi, recv_once, rename, rmdir, send,
+    send_fixed, send_to, send_to_zc, send_typed, send_zc_report, setsockopt, shutdown, sleep,
+    spawn_on_queue, splice, statx, tcp_connect, tcp_listen, timeout, udp_bind, udp_bind_reuseaddr,
+    udp_bind_reuseport, udp_connect, unlink, write_direct, write_provided, writev, writev_direct,
+    yield_now, BufferConfig, IoChain, IoPriority, NapiConfig, OpenFlags, RingConfig, Runtime,
+    RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig, StatxMask, TaskQueue, UdpSocket,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -2280,4 +2280,672 @@ fn cluster_role_dispatch() {
     // Shutdown from main thread (non-monterey thread) — must not panic.
     handle.shutdown();
     join.join().expect("cluster join failed");
+}
+
+// ── UDP tests ───────────────────────────────────────────────────────────────
+
+#[test]
+fn udp_send_recv() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = udp_bind(addr).await.expect("udp_bind failed");
+
+        monterey::spawn(async move {
+            let client = udp_bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            send_to(client, b"hello udp", addr).await.expect("send_to failed");
+            close(client).await.ok();
+        });
+
+        let mut buf = [0u8; 1500];
+        let (n, peer) = recv_from(server, &mut buf).await.expect("recv_from failed");
+        assert_eq!(&buf[..n], b"hello udp");
+        assert_eq!(peer.ip(), std::net::Ipv4Addr::LOCALHOST);
+
+        close(server).await.ok();
+    });
+}
+
+#[test]
+fn udp_connected_send_recv() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = udp_bind(addr).await.expect("udp_bind failed");
+
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let client = udp_bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            udp_connect(client, addr).await.expect("connect failed");
+
+            // Send on connected socket (no address needed).
+            send(client, b"connected msg").await.expect("send failed");
+
+            // Recv reply on connected socket.
+            let reply = recv_once(client, 0).await.expect("recv_once failed");
+            tx.send(reply.as_slice().to_vec()).await.ok();
+            close(client).await.ok();
+        });
+
+        let mut buf = [0u8; 1500];
+        let (n, peer) = recv_from(server, &mut buf).await.expect("recv_from failed");
+        assert_eq!(&buf[..n], b"connected msg");
+
+        // Reply to client.
+        send_to(server, b"reply", peer).await.expect("send_to reply failed");
+
+        let reply = rx.recv().await.expect("channel recv failed");
+        assert_eq!(&reply, b"reply");
+
+        close(server).await.ok();
+    });
+}
+
+#[test]
+fn udp_bind_reuseport_works() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let sock1 = udp_bind_reuseport(addr).await.expect("bind_reuseport 1 failed");
+        let sock2 = udp_bind_reuseport(addr).await.expect("bind_reuseport 2 failed");
+
+        // Both bound successfully to the same address.
+        close(sock1).await.ok();
+        close(sock2).await.ok();
+    });
+}
+
+#[test]
+fn udp_bind_reuseaddr_works() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let sock = udp_bind_reuseaddr(addr).await.expect("bind_reuseaddr failed");
+        close(sock).await.ok();
+    });
+}
+
+#[test]
+fn udp_send_to_zc() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = udp_bind(addr).await.expect("udp_bind failed");
+
+        monterey::spawn(async move {
+            let client = udp_bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            let sent = send_to_zc(client, b"zero-copy udp", addr)
+                .await
+                .expect("send_to_zc failed");
+            assert_eq!(sent, 13);
+            close(client).await.ok();
+        });
+
+        let mut buf = [0u8; 1500];
+        let (n, _peer) = recv_from(server, &mut buf).await.expect("recv_from failed");
+        assert_eq!(&buf[..n], b"zero-copy udp");
+
+        close(server).await.ok();
+    });
+}
+
+#[test]
+fn udp_peek_from() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = udp_bind(addr).await.expect("udp_bind failed");
+
+        monterey::spawn(async move {
+            let client = udp_bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            send_to(client, b"peek me", addr).await.expect("send_to failed");
+            close(client).await.ok();
+        });
+
+        // Small delay for datagram to arrive.
+        sleep(Duration::from_millis(50)).await;
+
+        // Peek — datagram stays in queue.
+        let mut buf = [0u8; 1500];
+        let (n1, peer1) = peek_from(server, &mut buf).await.expect("peek_from failed");
+        assert_eq!(&buf[..n1], b"peek me");
+
+        // Read again — same datagram, now consumed.
+        let (n2, peer2) = recv_from(server, &mut buf).await.expect("recv_from failed");
+        assert_eq!(&buf[..n2], b"peek me");
+        assert_eq!(peer1, peer2);
+
+        close(server).await.ok();
+    });
+}
+
+#[test]
+fn udp_socket_wrapper_basic() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = UdpSocket::bind(addr).await.expect("UdpSocket::bind failed");
+
+        monterey::spawn(async move {
+            let client = UdpSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            client
+                .send_to(b"wrapper msg", addr)
+                .await
+                .expect("send_to failed");
+        });
+
+        let mut buf = [0u8; 1500];
+        let (n, _peer) = server.recv_from(&mut buf).await.expect("recv_from failed");
+        assert_eq!(&buf[..n], b"wrapper msg");
+    });
+}
+
+#[test]
+fn udp_socket_bind_reuseport() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let s1 = UdpSocket::bind_reuseport(addr)
+            .await
+            .expect("bind_reuseport 1 failed");
+        let s2 = UdpSocket::bind_reuseport(addr)
+            .await
+            .expect("bind_reuseport 2 failed");
+
+        // Both bound to the same address.
+        assert_eq!(s1.fd().index() != s2.fd().index(), true);
+    });
+}
+
+#[test]
+fn udp_socket_connected() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = UdpSocket::bind(addr).await.expect("bind failed");
+
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let client = UdpSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            client.connect(addr).await.expect("connect failed");
+            client.send(b"via connect").await.expect("send failed");
+
+            let mut buf = [0u8; 1500];
+            let n = client.recv(&mut buf).await.expect("recv failed");
+            tx.send(buf[..n].to_vec()).await.ok();
+        });
+
+        let mut buf = [0u8; 1500];
+        let (n, peer) = server.recv_from(&mut buf).await.expect("recv_from failed");
+        assert_eq!(&buf[..n], b"via connect");
+
+        server
+            .send_to(b"reply back", peer)
+            .await
+            .expect("send_to reply failed");
+
+        let reply = rx.recv().await.expect("channel recv failed");
+        assert_eq!(&reply, b"reply back");
+    });
+}
+
+#[test]
+fn udp_socket_timeout() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+        sock.set_read_timeout(Some(Duration::from_millis(100)));
+
+        let mut buf = [0u8; 1500];
+        let result = sock.recv_from(&mut buf).await;
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    });
+}
+
+#[test]
+fn udp_socket_set_broadcast() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        // Default: broadcast disabled.
+        let before = sock.broadcast().await.expect("get broadcast failed");
+        assert!(!before);
+
+        // Enable broadcast.
+        sock.set_broadcast(true)
+            .await
+            .expect("set broadcast failed");
+        let after = sock.broadcast().await.expect("get broadcast failed");
+        assert!(after);
+
+        // Disable again.
+        sock.set_broadcast(false)
+            .await
+            .expect("set broadcast failed");
+        let reverted = sock.broadcast().await.expect("get broadcast failed");
+        assert!(!reverted);
+    });
+}
+
+#[test]
+fn udp_socket_ttl() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        sock.set_ttl(42).await.expect("set_ttl failed");
+        assert_eq!(sock.ttl(), 42);
+
+        sock.set_ttl(128).await.expect("set_ttl failed");
+        assert_eq!(sock.ttl(), 128);
+    });
+}
+
+#[test]
+fn udp_socket_multicast_ttl_v4() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        sock.set_multicast_ttl_v4(5)
+            .await
+            .expect("set_multicast_ttl_v4 failed");
+        assert_eq!(sock.multicast_ttl_v4(), 5);
+    });
+}
+
+#[test]
+fn udp_socket_multicast_loop_v4() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        // Default: multicast loopback is typically enabled.
+        assert!(sock.multicast_loop_v4());
+
+        // Disable.
+        sock.set_multicast_loop_v4(false)
+            .await
+            .expect("set_multicast_loop_v4 failed");
+        assert!(!sock.multicast_loop_v4());
+
+        // Re-enable.
+        sock.set_multicast_loop_v4(true)
+            .await
+            .expect("set_multicast_loop_v4 failed");
+        assert!(sock.multicast_loop_v4());
+    });
+}
+
+#[test]
+fn udp_socket_multicast_join_leave_v4() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        let mcast_addr: std::net::Ipv4Addr = "239.255.0.1".parse().unwrap();
+        let iface = std::net::Ipv4Addr::UNSPECIFIED;
+
+        sock.join_multicast_v4(mcast_addr, iface)
+            .await
+            .expect("join_multicast_v4 failed");
+
+        sock.leave_multicast_v4(mcast_addr, iface)
+            .await
+            .expect("leave_multicast_v4 failed");
+    });
+}
+
+#[test]
+fn udp_socket_multicast_join_leave_v6() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("[::]:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        let mcast_addr: std::net::Ipv6Addr = "ff02::1".parse().unwrap();
+
+        sock.join_multicast_v6(mcast_addr, 0)
+            .await
+            .expect("join_multicast_v6 failed");
+
+        sock.leave_multicast_v6(mcast_addr, 0)
+            .await
+            .expect("leave_multicast_v6 failed");
+    });
+}
+
+#[test]
+fn udp_socket_buffer_sizes() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        // Set receive buffer size.
+        sock.set_rcvbuf(65536).await.expect("set_rcvbuf failed");
+        let rcvbuf = sock.rcvbuf().await.expect("rcvbuf failed");
+        // Linux doubles SO_RCVBUF internally, so the reported value
+        // will be >= what we set.
+        assert!(rcvbuf >= 65536, "rcvbuf={rcvbuf}, expected >= 65536");
+
+        // Set send buffer size.
+        sock.set_sndbuf(65536).await.expect("set_sndbuf failed");
+        let sndbuf = sock.sndbuf().await.expect("sndbuf failed");
+        assert!(sndbuf >= 65536, "sndbuf={sndbuf}, expected >= 65536");
+    });
+}
+
+#[test]
+fn udp_socket_tos() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        // Set DSCP EF (Expedited Forwarding) = 0xB8.
+        sock.set_tos(0xB8).await.expect("set_tos failed");
+        assert_eq!(sock.tos(), 0xB8);
+    });
+}
+
+#[test]
+fn udp_socket_only_v6() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("[::]:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        // IPV6_V6ONLY must be set before bind() on Linux, so we can only
+        // verify the cached default here. The setter works for pre-bind
+        // scenarios (e.g. from_fd + setsockopt before bind).
+        assert!(!sock.only_v6());
+    });
+}
+
+#[test]
+fn udp_socket_multicast_loop_v6() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("[::]:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        sock.set_multicast_loop_v6(false)
+            .await
+            .expect("set_multicast_loop_v6 failed");
+        assert!(!sock.multicast_loop_v6());
+
+        sock.set_multicast_loop_v6(true)
+            .await
+            .expect("set_multicast_loop_v6 failed");
+        assert!(sock.multicast_loop_v6());
+    });
+}
+
+#[test]
+fn udp_socket_multicast_hops_v6() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("[::]:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        sock.set_multicast_hops_v6(10)
+            .await
+            .expect("set_multicast_hops_v6 failed");
+        assert_eq!(sock.multicast_hops_v6(), 10);
+    });
+}
+
+#[test]
+fn udp_socket_unicast_hops_v6() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("[::]:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        sock.set_unicast_hops_v6(32)
+            .await
+            .expect("set_unicast_hops_v6 failed");
+        assert_eq!(sock.unicast_hops_v6(), 32);
+    });
+}
+
+#[test]
+fn udp_socket_tclass_v6() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("[::]:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        sock.set_tclass_v6(0x28)
+            .await
+            .expect("set_tclass_v6 failed");
+        assert_eq!(sock.tclass_v6(), 0x28);
+    });
+}
+
+#[test]
+fn udp_socket_peek() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = UdpSocket::bind(addr).await.expect("bind failed");
+
+        monterey::spawn(async move {
+            let client = UdpSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            client
+                .send_to(b"peek test", addr)
+                .await
+                .expect("send_to failed");
+        });
+
+        sleep(Duration::from_millis(50)).await;
+
+        // Peek — datagram stays in queue.
+        let mut buf = [0u8; 1500];
+        let (n1, _) = server.peek_from(&mut buf).await.expect("peek_from failed");
+        assert_eq!(&buf[..n1], b"peek test");
+
+        // Consume it.
+        let (n2, _) = server.recv_from(&mut buf).await.expect("recv_from failed");
+        assert_eq!(&buf[..n2], b"peek test");
+    });
+}
+
+#[test]
+fn udp_socket_send_to_zc() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = UdpSocket::bind(addr).await.expect("bind failed");
+
+        monterey::spawn(async move {
+            let client = UdpSocket::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            let sent = client
+                .send_to_zc(b"zc from wrapper", addr)
+                .await
+                .expect("send_to_zc failed");
+            assert_eq!(sent, 15);
+        });
+
+        let mut buf = [0u8; 1500];
+        let (n, _) = server.recv_from(&mut buf).await.expect("recv_from failed");
+        assert_eq!(&buf[..n], b"zc from wrapper");
+    });
+}
+
+#[test]
+fn udp_getsockopt_setsockopt_roundtrip() {
+    run_async_test(move || async move {
+        let sock = udp_bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        // Set SO_BROADCAST via raw setsockopt.
+        let one: libc::c_int = 1;
+        setsockopt(
+            sock,
+            libc::SOL_SOCKET as u32,
+            libc::SO_BROADCAST as u32,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&one) as u32,
+        )
+        .await
+        .expect("setsockopt failed");
+
+        // Read it back via getsockopt.
+        let mut val: libc::c_int = 0;
+        getsockopt(
+            sock,
+            libc::SOL_SOCKET as u32,
+            libc::SO_BROADCAST as u32,
+            &mut val as *mut _ as *mut libc::c_void,
+            std::mem::size_of_val(&val) as u32,
+        )
+        .await
+        .expect("getsockopt failed");
+        assert_eq!(val, 1);
+
+        close(sock).await.ok();
+    });
+}
+
+#[test]
+fn udp_multicast_send_recv_v4() {
+    let port = free_port();
+    let mcast_addr: std::net::Ipv4Addr = "239.255.0.2".parse().unwrap();
+    let bind_addr: std::net::SocketAddr = format!("0.0.0.0:{port}").parse().unwrap();
+    let dest_addr: std::net::SocketAddr = format!("239.255.0.2:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        // Receiver: bind, join multicast group.
+        let receiver = UdpSocket::bind(bind_addr).await.expect("bind failed");
+        receiver
+            .join_multicast_v4(mcast_addr, std::net::Ipv4Addr::UNSPECIFIED)
+            .await
+            .expect("join_multicast_v4 failed");
+
+        let (tx, mut rx) = bounded::<Vec<u8>>(1);
+        monterey::spawn(async move {
+            let mut buf = [0u8; 1500];
+            let (n, _peer) = receiver.recv_from(&mut buf).await.expect("recv_from failed");
+            tx.send(buf[..n].to_vec()).await.ok();
+        });
+
+        // Sender: send to multicast group.
+        let sender = UdpSocket::bind("0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("sender bind failed");
+        sender
+            .set_multicast_ttl_v4(1)
+            .await
+            .expect("set_multicast_ttl_v4 failed");
+
+        // Give receiver time to join.
+        sleep(Duration::from_millis(50)).await;
+
+        sender
+            .send_to(b"multicast hello", dest_addr)
+            .await
+            .expect("send_to multicast failed");
+
+        let received = rx.recv().await.expect("channel recv failed");
+        assert_eq!(&received, b"multicast hello");
+    });
+}
+
+#[test]
+fn udp_socket_multicast_if_v4() {
+    run_async_test(move || async move {
+        let sock = UdpSocket::bind("0.0.0.0:0".parse().unwrap())
+            .await
+            .expect("bind failed");
+
+        // Set multicast interface to loopback.
+        sock.set_multicast_if_v4(std::net::Ipv4Addr::LOCALHOST)
+            .await
+            .expect("set_multicast_if_v4 failed");
+    });
+}
+
+#[test]
+fn udp_recv_msg_multi() {
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let server = udp_bind(addr).await.expect("udp_bind failed");
+
+        // Sender: fire 3 datagrams.
+        monterey::spawn(async move {
+            let client = udp_bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .expect("client bind failed");
+            for msg in &[b"msg1" as &[u8], b"msg2", b"msg3"] {
+                send_to(client, msg, addr).await.expect("send_to failed");
+                sleep(Duration::from_millis(10)).await;
+            }
+            close(client).await.ok();
+        });
+
+        // Use multishot recvmsg to receive all 3.
+        let mut stream = recv_msg_multi(server, 0);
+        let mut received = Vec::new();
+
+        for _ in 0..3 {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(datagram)) => {
+                    assert_eq!(datagram.addr().ip(), std::net::Ipv4Addr::LOCALHOST);
+                    received.push(datagram.payload().to_vec());
+                }
+                Some(Err(e)) => panic!("recv_msg_multi error: {e}"),
+                None => break,
+            }
+        }
+
+        assert_eq!(received.len(), 3);
+        assert_eq!(&received[0], b"msg1");
+        assert_eq!(&received[1], b"msg2");
+        assert_eq!(&received[2], b"msg3");
+
+        drop(stream);
+        close(server).await.ok();
+    });
 }
