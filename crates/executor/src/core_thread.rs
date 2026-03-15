@@ -193,6 +193,16 @@ pub fn core_main(
     // Pre-allocate scratch buffer for MSG_RING events — reused each turn.
     let mut msg_events: Vec<(i32, u64)> = Vec::with_capacity(8);
 
+    // Persistent idle timer for cluster mode: a single in-flight TIMEOUT SQE
+    // that wakes submit_and_wait() to check the shutdown flag. Rearmed when
+    // it fires — never accumulates stale timeouts.
+    let mut idle_timer: Option<IdleTimer> = if config.shutdown_flag.is_some() {
+        let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
+        Some(IdleTimer::arm(reactor, IDLE_TIMER_INTERVAL))
+    } else {
+        None
+    };
+
     // 11. Event loop.
     loop {
         // a. Poll completions from both rings → wake tasks.
@@ -206,6 +216,18 @@ pub fn core_main(
         }
         for (result, payload) in msg_events.drain(..) {
             executor.handle_msg_ring_cqe(result, payload);
+        }
+
+        // a1b. Check persistent idle timer — rearm if fired, check shutdown.
+        if let Some(ref mut timer) = idle_timer {
+            let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
+            if timer.check_and_rearm(reactor) {
+                if let Some(ref flag) = config.shutdown_flag {
+                    if flag.load(Ordering::Acquire) {
+                        executor.initiate_shutdown();
+                    }
+                }
+            }
         }
 
         // a2. BusyPoll XDP: drain Rx/Completion rings, refill Fill, kick Tx.
@@ -292,18 +314,21 @@ pub fn core_main(
                 // triggers kernel softirq processing (NAPI), ensuring veth
                 // and NIC packets reach the XDP Rx ring.
                 let _ = reactor.submit_and_flush();
-            } else if config.shutdown_flag.is_some() {
-                // Cluster mode: periodic timeout so we check the shutdown
-                // flag even if the eventfd signal is missed. 1s keeps
-                // idle SQE overhead to 1/sec (vs 20/sec at 50ms).
-                let _ = reactor.submit_and_wait_timeout(
-                    1,
-                    std::time::Duration::from_secs(1),
-                );
             } else {
+                // Plain blocking wait. In cluster mode, the persistent
+                // idle timer (armed above) wakes this to check shutdown.
+                // No new TIMEOUT SQEs submitted — the timer is already
+                // in-flight.
                 let _ = reactor.submit_and_wait(1);
             }
         }
+    }
+
+    // Cancel the idle timer before teardown to avoid leaking the slab slot.
+    if let Some(timer) = idle_timer {
+        let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
+        reactor.cancel_op(timer.user_data);
+        reactor.release_timespec(timer.ts_idx);
     }
 
     // ── Explicit teardown ────────────────────────────────────────────────
@@ -475,5 +500,55 @@ fn prefault_pool(pool: &std::rc::Rc<std::cell::RefCell<FixedBufferPool>>) {
             unsafe { (iov.iov_base as *mut u8).add(offset).write_volatile(0) };
             offset += page_size;
         }
+    }
+}
+
+// ── Persistent idle timer ─────────────────────────────────────────────────────
+
+/// How often the idle timer fires to check the shutdown flag.
+const IDLE_TIMER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A single persistent `IORING_OP_TIMEOUT` that wakes `submit_and_wait(1)`
+/// in cluster mode so the event loop can check the shutdown flag.
+///
+/// Unlike `submit_and_wait_timeout()` which submits a NEW timeout SQE every
+/// time (accumulating stale in-flight timeouts), this struct maintains exactly
+/// one in-flight timeout and rearms it only when it fires.
+struct IdleTimer {
+    user_data: u64,
+    slot_id: monterey_reactor::SlotId,
+    ts_idx: monterey_reactor::TimespecIdx,
+    interval: std::time::Duration,
+}
+
+impl IdleTimer {
+    /// Submit the initial `IORING_OP_TIMEOUT` SQE.
+    fn arm(reactor: &mut monterey_reactor::Reactor, interval: std::time::Duration) -> Self {
+        let deadline = std::time::Instant::now() + interval;
+        let ts = monterey_reactor::instant_to_timespec(deadline);
+        let waker = std::task::Waker::noop();
+        let (user_data, slot_id, ts_idx) = reactor.submit_timeout(ts, &waker);
+        Self { user_data, slot_id, ts_idx, interval }
+    }
+
+    /// Check if the timer fired. If so, rearm it and return true.
+    fn check_and_rearm(&mut self, reactor: &mut monterey_reactor::Reactor) -> bool {
+        if reactor.slab().peek(self.slot_id).is_none() {
+            return false; // Still in-flight — hasn't fired yet.
+        }
+
+        // Timer fired. Release the old slab slot, rearm with a fresh one.
+        reactor.slab().release(self.slot_id);
+        reactor.release_timespec(self.ts_idx);
+
+        let deadline = std::time::Instant::now() + self.interval;
+        let ts = monterey_reactor::instant_to_timespec(deadline);
+        let waker = std::task::Waker::noop();
+        let (user_data, slot_id, ts_idx) = reactor.submit_timeout(ts, &waker);
+        self.user_data = user_data;
+        self.slot_id = slot_id;
+        self.ts_idx = ts_idx;
+
+        true
     }
 }

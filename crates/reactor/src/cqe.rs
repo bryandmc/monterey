@@ -245,6 +245,17 @@ impl CompletionSlab {
         }
     }
 
+    /// Non-blocking peek at a slot's result without registering a waker.
+    ///
+    /// Returns `Some((result, flags))` if the CQE has arrived, `None` otherwise.
+    pub fn peek(&self, id: SlotId) -> Option<(i32, u32)> {
+        let entry = &self.entries[id.index as usize];
+        if entry.generation.get() != id.generation || !entry.occupied.get() {
+            return None;
+        }
+        entry.result.get()
+    }
+
     /// Poll a multi-shot slot for the next CQE.
     ///
     /// Returns `Ready(Some(cqe))` if a CQE is queued, `Ready(None)` if the
@@ -322,6 +333,19 @@ impl TimespecPool {
         self.chunks[chunk_idx][slot_idx] = ts;
         let ptr = &self.chunks[chunk_idx][slot_idx] as *const _;
         (TimespecIdx(idx), ptr)
+    }
+
+    /// Write a new value into an existing slot and return a stable pointer.
+    ///
+    /// Used to update a persistent timer's deadline without allocating a new slot.
+    pub fn update(
+        &mut self,
+        idx: TimespecIdx,
+        ts: io_uring::types::Timespec,
+    ) -> *const io_uring::types::Timespec {
+        let (chunk_idx, slot_idx) = (idx.0 as usize / self.chunk_size, idx.0 as usize % self.chunk_size);
+        self.chunks[chunk_idx][slot_idx] = ts;
+        &self.chunks[chunk_idx][slot_idx] as *const _
     }
 
     /// Return a slot to the pool.

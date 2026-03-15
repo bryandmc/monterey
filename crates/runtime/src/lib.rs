@@ -478,6 +478,7 @@ impl RuntimeJoinHandle {
             t.join()
                 .map_err(|_| io::Error::other("monterey core thread panicked"))?;
         }
+        blocking::shutdown_pool();
         Ok(())
     }
 }

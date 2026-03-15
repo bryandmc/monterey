@@ -943,6 +943,15 @@ impl Reactor {
         self.timespec_pool.release(idx);
     }
 
+    /// Write a new value into an existing timespec slot and return a stable pointer.
+    pub fn update_timespec(
+        &mut self,
+        idx: TimespecIdx,
+        ts: io_uring::types::Timespec,
+    ) -> *const io_uring::types::Timespec {
+        self.timespec_pool.update(idx, ts)
+    }
+
     /// Submit `IORING_OP_ASYNC_CANCEL` targeting `user_data`.
     pub fn cancel_op(&mut self, user_data: u64) {
         let (_, slot_id) = decode_user_data(user_data);

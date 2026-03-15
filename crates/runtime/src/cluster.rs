@@ -93,6 +93,7 @@ pub struct ClusterConfig {
     pub buffers: BufferConfig,
     pub ring: RingConfig,
     pub queues: Vec<crate::QueueConfig>,
+    pub blocking_threads: Option<usize>,
 }
 
 // ── ClusterHandle ────────────────────────────────────────────────────────────
@@ -167,6 +168,7 @@ pub struct ClusterBuilder {
     buffers: BufferConfig,
     ring: RingConfig,
     queues: Vec<crate::QueueConfig>,
+    blocking_threads: Option<usize>,
     // Homogeneous mode fields.
     homogeneous_cores: Option<usize>,
     homogeneous_init: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -250,6 +252,20 @@ impl ClusterBuilder {
         self
     }
 
+    /// Set the number of threads in the blocking pool for `spawn_blocking`.
+    ///
+    /// When set, a pool of `n` threads is pre-spawned. `spawn_blocking` calls
+    /// dispatch work via a bounded channel (non-blocking `try_send`), so
+    /// monterey core threads are never stalled. If the queue is full, work
+    /// overflows to a fresh OS thread.
+    ///
+    /// By default (when not set), each `spawn_blocking` call spawns a fresh
+    /// OS thread, which is correct for workloads with infrequent blocking.
+    pub fn blocking_threads(mut self, n: usize) -> Self {
+        self.blocking_threads = Some(n);
+        self
+    }
+
     // ── Terminal methods ─────────────────────────────────────────────────
 
     /// Build the cluster configuration.
@@ -295,6 +311,7 @@ impl ClusterBuilder {
                 buffers: self.buffers,
                 ring: self.ring,
                 queues: self.queues,
+                blocking_threads: self.blocking_threads,
             },
         }
     }
@@ -328,6 +345,7 @@ impl Cluster {
             buffers: BufferConfig::default(),
             ring: RingConfig::default(),
             queues: Vec::new(),
+            blocking_threads: None,
             homogeneous_cores: None,
             homogeneous_init: None,
         }
@@ -340,6 +358,11 @@ impl Cluster {
     pub fn start(self) -> io::Result<(ClusterHandle, RuntimeJoinHandle)> {
         let total_cores: usize = self.config.roles.iter().map(|r| r.core_count).sum();
         assert!(total_cores > 0, "cluster must have at least one core");
+
+        // Initialize blocking thread pool if configured.
+        if let Some(n) = self.config.blocking_threads {
+            crate::blocking::init_pool(n);
+        }
 
         // Shared shutdown flag — checked by the event loop, set by ClusterHandle::shutdown().
         let shutdown_flag = Arc::new(AtomicBool::new(false));
