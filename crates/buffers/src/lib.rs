@@ -1,10 +1,11 @@
 //! Buffer management for the monterey runtime.
 //!
-//! Provides two buffer tiers registered in a single `IORING_REGISTER_BUFFERS` call:
-//! - **Small tier** (`ProvidedBufRing`): kernel-selected buffers for network recv
+//! Provides a tiered buffer system registered in a single `IORING_REGISTER_BUFFERS` call:
+//! - **Provided ring** (`ProvidedBufRing`): kernel-selected buffers for network recv
 //!   and multishot operations. Indexes `0..ring_count`.
-//! - **Large tier** (`FixedBufferPool`): pre-allocated, kernel-pinned buffers
-//!   for NVMe passthrough and O_DIRECT I/O. Indexes `ring_count..total`.
+//! - **Fixed pools** (`FixedBufferPool`): user-defined pools of pre-allocated,
+//!   kernel-pinned buffers. Each pool has its own size and count. Pools occupy
+//!   contiguous index ranges after the provided ring.
 
 pub mod aligned;
 pub mod fixed;
@@ -15,10 +16,29 @@ pub mod waiting;
 pub use aligned::{AlignedBuffer, MmapRegion};
 pub use fixed::FixedBufferPool;
 pub use pool::{
-    acquire_buf, BufferPool, BufferRef, FixedBuf, FixedBufSlice, OwnedBuf, SharedBufferPool,
+    try_acquire_buf, BufferPool, BufferRef, DetachedFixedBuf, FixedBuf, FixedBufSlice, OwnedBuf,
 };
 pub use provided::{DetachedBuf, ProvidedBufRef, ProvidedBufRing};
 pub use waiting::{AcquireFuture, SharedWaitingPool, WaitingBufferPool};
+
+/// Identifies a fixed buffer pool within the per-core tiered buffer system.
+///
+/// Pool IDs are position-based: the index of a [`FixedPoolTier`] in
+/// [`BufferConfig::pools`] is its `PoolId`. `PoolId(0)` is the default pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PoolId(pub u8);
+
+/// The default buffer pool (index 0 in [`BufferConfig::pools`]).
+pub const DEFAULT_POOL: PoolId = PoolId(0);
+
+/// Configuration for a single fixed buffer pool tier.
+#[derive(Clone, Debug)]
+pub struct FixedPoolTier {
+    /// Number of buffers in this pool.
+    pub count: usize,
+    /// Size of each buffer in bytes.
+    pub buf_size: usize,
+}
 
 /// Huge page policy for buffer memory allocations.
 ///
@@ -37,17 +57,21 @@ pub enum HugePages {
 
 /// Configuration for the per-core tiered buffer system.
 ///
-/// Two tiers share a single `IORING_REGISTER_BUFFERS` registration:
-/// - **Large tier** (fixed pool): indexes `ring_count..ring_count+fixed_count`
-/// - **Small tier** (provided ring): indexes `0..ring_count`
+/// All tiers share a single `IORING_REGISTER_BUFFERS` registration:
+/// - **Provided ring** (`ProvidedBufRing`): kernel-selected buffers for network recv.
+///   Indexes `0..ring_count`.
+/// - **Fixed pools** (`FixedBufferPool`): user-defined pools occupying contiguous
+///   index ranges after the provided ring. Each pool's position in the `pools`
+///   vec determines its [`PoolId`].
 #[derive(Clone, Debug)]
 pub struct BufferConfig {
-    /// Number of large fixed buffers per core. Default: 64.
-    pub fixed_count: usize,
-    /// Size of each large fixed buffer in bytes. Should be aligned to LBA size.
-    /// Cannot exceed MDTS. Default: 128 KiB.
-    pub fixed_buf_size: usize,
-    /// Alignment for fixed buffers. Must match device LBA size.
+    /// Fixed buffer pool tiers. Each entry becomes a separate [`FixedBufferPool`]
+    /// with its own size and count. The position in this vec is the [`PoolId`].
+    ///
+    /// Default: two pools — `PoolId(0)` with 256 x 128 KiB buffers (large I/O)
+    /// and `PoolId(1)` with 256 x 4 KiB buffers (small I/O).
+    pub pools: Vec<FixedPoolTier>,
+    /// Alignment for all fixed buffers. Must match device LBA size.
     /// Default: 4096 (covers both 512-byte and 4K LBA devices).
     pub alignment: usize,
     /// Number of provided ring buffers (must be a power of 2). Default: 256.
@@ -64,14 +88,27 @@ pub struct BufferConfig {
     /// reuses it across successive receives until it's fully consumed. Fewer,
     /// larger buffers are needed. The buffer is NOT recycled until the CQE
     /// clears the `BUF_MORE` flag. Default: `false`.
+    ///
+    /// **WARNING**: When `true`, the kernel may share a single incremental
+    /// buffer across multiple concurrent multishot recv operations on different
+    /// fds sharing the same `ring_group_id`. The per-buf_id offset tracking
+    /// in `consume_inc()` is global (not per-stream), so task polling order
+    /// can desynchronize offsets and cause cross-stream data corruption. Only
+    /// enable when a single multishot recv uses the buffer group, or when each
+    /// recv has its own `ring_group_id`.
+    // TODO: fix by tracking offsets per-stream, allocating per-recv buf_groups,
+    // or filing upstream if the kernel shouldn't share incremental buffers
+    // across different multishot SQEs on different fds.
     pub incremental_ring: bool,
 }
 
 impl Default for BufferConfig {
     fn default() -> Self {
         Self {
-            fixed_count: 256,
-            fixed_buf_size: 128 * 1024,
+            pools: vec![
+                FixedPoolTier { count: 256, buf_size: 128 * 1024 }, // PoolId(0) — large
+                FixedPoolTier { count: 256, buf_size: 4096 },       // PoolId(1) — small
+            ],
             alignment: 4096,
             ring_count: 256,
             ring_buf_size: 4096,
