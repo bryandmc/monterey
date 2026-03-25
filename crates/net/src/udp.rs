@@ -16,6 +16,7 @@ use crate::setsockopt;
 
 const IORING_CQE_F_MORE: u32 = 1 << 1;
 const IORING_CQE_F_BUFFER: u32 = 1 << 0;
+const IORING_CQE_F_BUF_MORE: u32 = 1 << 4;
 
 /// Payload offset within a provided buffer for multishot recvmsg.
 ///
@@ -383,19 +384,21 @@ impl RecvMsgStream {
                 if raw.result < 0 {
                     if raw.flags & IORING_CQE_F_BUFFER != 0 {
                         let buf_id = (raw.flags >> 16) as u16;
+                        let buf_more = raw.flags & IORING_CQE_F_BUF_MORE != 0;
                         let ring = monterey_reactor::current_provided_ring();
                         // Construct and immediately drop to return buffer to ring.
-                        drop(monterey_buffers::ProvidedBufRef::from_cqe(ring, 0, buf_id));
+                        drop(monterey_buffers::ProvidedBufRef::from_cqe_inc(ring, 0, buf_id, buf_more));
                     }
                     return Poll::Ready(Some(Err(io::Error::from_raw_os_error(-raw.result))));
                 }
 
                 let buf_id = (raw.flags >> 16) as u16;
+                let buf_more = raw.flags & IORING_CQE_F_BUF_MORE != 0;
                 let ring = monterey_reactor::current_provided_ring();
                 let buf_len = raw.result as usize;
 
                 let buf_ref =
-                    monterey_buffers::ProvidedBufRef::from_cqe(ring, buf_len, buf_id);
+                    monterey_buffers::ProvidedBufRef::from_cqe_inc(ring, buf_len, buf_id, buf_more);
                 let buf_data = buf_ref.as_slice();
 
                 // Build a minimal msghdr template for RecvMsgOut::parse().
@@ -491,7 +494,7 @@ fn parse_name_data(name_data: &[u8]) -> io::Result<SocketAddr> {
 /// the pool entry explicitly.
 struct MsgGuard {
     user_data: u64,
-    _msg_idx: MsgSlotIdx,
+    msg_idx: MsgSlotIdx,
     armed: std::cell::Cell<bool>,
 }
 
@@ -499,7 +502,7 @@ impl MsgGuard {
     fn new(user_data: u64, msg_idx: MsgSlotIdx) -> Self {
         Self {
             user_data,
-            _msg_idx: msg_idx,
+            msg_idx,
             armed: std::cell::Cell::new(true),
         }
     }
@@ -518,7 +521,13 @@ impl Drop for MsgGuard {
         try_with_reactor_mut(|reactor| {
             reactor.cancel_op(self.user_data);
         });
-        // Pool entry is intentionally NOT released — leaked to prevent
-        // the kernel from accessing recycled memory during async cancel.
+        // Defer MsgPool release until the kernel is done with the memory.
+        // The deferred cleanup runs after at least one full event loop
+        // iteration, ensuring the cancel SQE has been flushed and the
+        // -ECANCELED CQE has been processed.
+        let msg_idx = self.msg_idx;
+        monterey_reactor::defer_cleanup(move || {
+            MSG_POOL.with(|p| p.borrow_mut().release(msg_idx));
+        });
     }
 }
