@@ -46,7 +46,11 @@
 //! ```
 
 mod blocking;
+pub mod buffer_channel;
 pub mod cluster;
+pub mod cross_channel;
+mod select;
+pub mod spsc;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,61 +58,66 @@ use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
 use monterey_reactor::with_reactor_mut;
+use monterey_reactor::RING_FD_TABLE;
+use monterey_executor::{
+    core_main, CoreConfig, CURRENT_EXECUTOR, QueueScheduler,
+};
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
 // Blocking / spawn_blocking.
 pub use blocking::{spawn_blocking, BlockingJoinHandle};
 
-// Buffer management.
+// Buffer management (always available — core infrastructure).
 pub use monterey_buffers::{
-    acquire_buf, AcquireFuture, AlignedBuffer, BufferConfig, BufferPool, BufferRef, DetachedBuf,
-    FixedBuf, FixedBufSlice, FixedBufferPool, HugePages, MmapRegion, OwnedBuf, ProvidedBufRef,
-    ProvidedBufRing, SharedBufferPool, SharedWaitingPool, WaitingBufferPool,
+    try_acquire_buf, AcquireFuture, AlignedBuffer, BufferConfig, BufferPool, BufferRef,
+    DetachedBuf, FixedBuf, FixedBufSlice, FixedBufferPool, FixedPoolTier, HugePages, OwnedBuf,
+    PoolId, ProvidedBufRef, SharedWaitingPool, WaitingBufferPool, DEFAULT_POOL,
 };
+pub use monterey_reactor::{acquire_buf, acquire_from, current_provided_ring, waiting_pool};
 
-// Re-export from reactor (new consolidated API).
-pub use monterey_reactor::{
-    acquire_buf_async, current_buf_pool, current_provided_ring, current_waiting_pool,
+// Cross-core channels (always available — core infrastructure).
+pub use cross_channel::{
+    cross_channel, cross_channel_mpsc, CrossMpscSender, CrossReceiver, CrossSender,
 };
+pub use buffer_channel::{buffer_channel, BufferReceiver, BufferSender, RemoteBuf};
+pub use spsc::{spsc_channel, SpscReceiver, SpscSender};
 
-// Reactor / io_uring layer (low-level; most apps don't need these directly).
+// Reactor — configuration and low-level submission (always available).
 pub use monterey_reactor::{
     submit_linked_chain, submit_sqe, write_fixed, ChainError, ChainFuture, FixedFd, IoPollConfig,
-    IoStrategy, LinkedChain, NapiConfig, RingConfig, SqPollConfig, RING_FD_TABLE,
+    IoStrategy, LinkedChain, NapiConfig, RingConfig, SqPollConfig,
 };
 
-// Executor and task system.
+// Executor — spawn API and task system (always available).
 pub use monterey_executor::{
-    core_main, create_waker, CoreConfig, Executor, FifoScheduler, QueueScheduler, JoinHandle,
-    RemoteJoinHandle, CURRENT_EXECUTOR,
+    join_all, spawn, spawn_on, spawn_on_queue, yield_if_needed, yield_now, JoinHandle,
+    RemoteJoinHandle,
 };
+pub use monterey_executor::request_shutdown;
 
-// Task queues.
+// Task queues (always available).
 pub use monterey_executor::{
     IoPriority, QueueConfig, QueueId, TaskQueue, TaskQueueBuilder, DEFAULT_QUEUE, MAX_QUEUES,
 };
 
-// High-level spawn API.
-pub use monterey_executor::join_all;
-pub use monterey_executor::spawn;
-pub use monterey_executor::spawn_on;
-pub use monterey_executor::spawn_on_queue;
-pub use monterey_executor::yield_if_needed;
-pub use monterey_executor::yield_now;
+// Select macro support (doc-hidden helper called by macro expansion).
+#[doc(hidden)]
+pub use select::__select_start;
 
-// Runtime lifecycle.
-pub use monterey_executor::request_shutdown;
+// ── Feature-gated re-exports ─────────────────────────────────────────────────
 
-// NVMe passthrough.
-pub use monterey_nvme::{
-    nvme_compare_and_write, nvme_flush, nvme_passthru, nvme_read, nvme_reservation_acquire,
-    nvme_reservation_register, nvme_reservation_release, nvme_reservation_report, nvme_verify,
-    nvme_write, nvme_write_fua, nvme_write_fua_stream, nvme_write_stream, nvme_write_zeroes,
-    nvme_write_zeroes_dealloc, NvmeCommand, NvmeDevice, NvmeDeviceParams, NvmeError, NvmeResult,
+// Filesystem.
+#[cfg(feature = "fs")]
+pub use monterey_fs::{
+    dirsync, fadvise, fallocate, fdatasync, fsync, ftruncate, mkdir, open, pipe, read, read_buf,
+    read_buf_n, read_direct, read_into, readv, readv_direct, rename, rename_noreplace, rmdir,
+    splice, statx, sync_file_range, tee, unlink, write, write_buf, write_buf_n, write_direct,
+    write_provided, writev, writev_direct, IoChain, OpenFlags, SpliceFlags, StatxMask,
 };
 
 // Network I/O.
+#[cfg(feature = "net")]
 pub use monterey_net::{
     accept, accept_once, close, getsockopt, peek_from, recv, recv_bundle, recv_bundle_once,
     recv_from, recv_msg_multi, recv_once, recv_zc, send, send_bundle, send_fixed, send_to,
@@ -120,35 +129,41 @@ pub use monterey_net::{
 };
 
 // Local channels.
+#[cfg(feature = "channel")]
 pub use monterey_channel::{
     bounded, oneshot, unbounded, OneshotReceiver, OneshotSender, Receiver, RecvError, SendError,
     Sender, TryRecvError, TrySendError, UnboundedReceiver, UnboundedSender,
 };
 
 // Sync primitives.
+#[cfg(feature = "sync")]
 pub use monterey_sync::{
     Barrier, BarrierWaitResult, FutexCondvar, FutexMutex, FutexMutexGuard, Mutex, MutexGuard,
     Notify, ReadGuard, RwLock, Semaphore, SemaphorePermit, WriteGuard,
 };
 
-// Filesystem.
-pub use monterey_fs::{
-    dirsync, fadvise, fallocate, fdatasync, fsync, ftruncate, mkdir, open, pipe, read, read_buf,
-    read_buf_n, read_direct, read_into, readv, readv_direct, rename, rename_noreplace, rmdir,
-    splice, statx, sync_file_range, tee, unlink, write, write_buf, write_buf_n, write_direct,
-    write_provided, writev, writev_direct, IoChain, OpenFlags, SpliceFlags, StatxMask,
-};
-
 // Timers.
+#[cfg(feature = "timer")]
 pub use monterey_timer::{sleep, sleep_until, timeout, Elapsed, SleepFuture};
 
+// NVMe passthrough.
+#[cfg(feature = "nvme")]
+pub use monterey_nvme::{
+    nvme_compare_and_write, nvme_flush, nvme_passthru, nvme_read, nvme_reservation_acquire,
+    nvme_reservation_register, nvme_reservation_release, nvme_reservation_report, nvme_verify,
+    nvme_write, nvme_write_fua, nvme_write_fua_stream, nvme_write_stream, nvme_write_zeroes,
+    nvme_write_zeroes_dealloc, NvmeCommand, NvmeDevice, NvmeDeviceParams, NvmeError, NvmeResult,
+};
+
 // AF_XDP raw sockets.
+#[cfg(feature = "xdp")]
 pub use monterey_xdp::{
     RecvFuture, Umem, UmemConfig, XdpBindFlags, XdpConfig, XdpDesc, XdpFrame, XdpPollMode,
     XdpProgram, XdpRxStream, XdpSocket, XdpTx, XdpTxFrame,
 };
 
 // XDP userspace network stack (UDP/IPv4 over AF_XDP).
+#[cfg(feature = "xdp-net")]
 pub use monterey_xdp_net::{
     MacAddr, ReceivedDatagram, UdpPeer, XdpBuf, XdpNetConfig, XdpNetStack, XdpUdpSocket,
 };
@@ -171,6 +186,16 @@ pub enum MsgType {
     Shutdown = 4,
     /// Typed cross-core message (payload = `Box<TypedEnvelope>` ptr).
     TypedMessage = 5,
+    /// Cross-core channel message (payload = `Box<ChannelEnvelope>` ptr).
+    ChannelMessage = 6,
+    /// Cross-core channel close notification (payload = inbox ptr).
+    ChannelClose = 7,
+    /// Cross-core buffer transfer (payload = `Box<BufferEnvelope>` ptr).
+    BufferTransfer = 8,
+    /// Buffer return to origin pool (payload = packed pool_id + index).
+    BufferReturn = 9,
+    /// Buffer channel close notification (payload = Box<BufferCloseEnvelope> ptr).
+    BufferChannelClose = 10,
 }
 
 // ── Cross-core API ────────────────────────────────────────────────────────────
@@ -400,8 +425,8 @@ impl Runtime {
             let user_init = config.init_fn.as_ref().map(Arc::clone);
             let init_fn = {
                 Box::new(move || {
-                    // Spawn the eventfd reader task for external wake support.
-                    blocking::spawn_eventfd_reader(core_id);
+                    // Eventfd wake is now handled by the event loop directly
+                    // (no reader task needed).
                     // Run the user's init function, if any.
                     if let Some(f) = user_init {
                         f();

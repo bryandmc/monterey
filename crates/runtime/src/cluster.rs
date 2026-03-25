@@ -36,7 +36,8 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::{BufferConfig, CoreConfig, QueueScheduler, RingConfig, RuntimeJoinHandle};
+use crate::{BufferConfig, RingConfig, RuntimeJoinHandle};
+use monterey_executor::{CoreConfig, QueueScheduler};
 
 // ── RoleContext ───────────────────────────────────────────────────────────────
 
@@ -442,7 +443,6 @@ impl Cluster {
             let role_ctx = core_role.ctx.clone();
 
             let init_fn = Box::new(move || {
-                crate::blocking::spawn_eventfd_reader(core_id);
                 role_init(role_ctx);
             }) as Box<dyn FnOnce() + Send>;
 
