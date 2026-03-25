@@ -18,10 +18,13 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-authors = []
+authors = ["Bryan"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/example/monterey"
 rust-version = "1.75"
+description = "Thread-per-core async runtime built on io_uring"
+keywords = ["io-uring", "async", "runtime", "thread-per-core", "linux"]
+categories = ["asynchronous", "network-programming", "filesystem"]
 
 [workspace.dependencies]
 # io_uring bindings

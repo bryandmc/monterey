@@ -1,3 +1,5 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 //! monterey — Thread-per-core async runtime with io_uring and NVMe passthrough.
 //!
 //! # Overview
@@ -109,6 +111,7 @@ pub use select::__select_start;
 
 // Filesystem.
 #[cfg(feature = "fs")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fs")))]
 pub use monterey_fs::{
     dirsync, fadvise, fallocate, fdatasync, fsync, ftruncate, mkdir, open, pipe, read, read_buf,
     read_buf_n, read_direct, read_into, readv, readv_direct, rename, rename_noreplace, rmdir,
@@ -118,6 +121,7 @@ pub use monterey_fs::{
 
 // Network I/O.
 #[cfg(feature = "net")]
+#[cfg_attr(docsrs, doc(cfg(feature = "net")))]
 pub use monterey_net::{
     accept, accept_once, close, getsockopt, peek_from, recv, recv_bundle, recv_bundle_once,
     recv_from, recv_msg_multi, recv_once, recv_zc, send, send_bundle, send_fixed, send_to,
@@ -130,6 +134,7 @@ pub use monterey_net::{
 
 // Local channels.
 #[cfg(feature = "channel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "channel")))]
 pub use monterey_channel::{
     bounded, oneshot, unbounded, OneshotReceiver, OneshotSender, Receiver, RecvError, SendError,
     Sender, TryRecvError, TrySendError, UnboundedReceiver, UnboundedSender,
@@ -137,6 +142,7 @@ pub use monterey_channel::{
 
 // Sync primitives.
 #[cfg(feature = "sync")]
+#[cfg_attr(docsrs, doc(cfg(feature = "sync")))]
 pub use monterey_sync::{
     Barrier, BarrierWaitResult, FutexCondvar, FutexMutex, FutexMutexGuard, Mutex, MutexGuard,
     Notify, ReadGuard, RwLock, Semaphore, SemaphorePermit, WriteGuard,
@@ -144,10 +150,12 @@ pub use monterey_sync::{
 
 // Timers.
 #[cfg(feature = "timer")]
+#[cfg_attr(docsrs, doc(cfg(feature = "timer")))]
 pub use monterey_timer::{sleep, sleep_until, timeout, Elapsed, SleepFuture};
 
 // NVMe passthrough.
 #[cfg(feature = "nvme")]
+#[cfg_attr(docsrs, doc(cfg(feature = "nvme")))]
 pub use monterey_nvme::{
     nvme_compare_and_write, nvme_flush, nvme_passthru, nvme_read, nvme_reservation_acquire,
     nvme_reservation_register, nvme_reservation_release, nvme_reservation_report, nvme_verify,
@@ -157,6 +165,7 @@ pub use monterey_nvme::{
 
 // AF_XDP raw sockets.
 #[cfg(feature = "xdp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "xdp")))]
 pub use monterey_xdp::{
     RecvFuture, Umem, UmemConfig, XdpBindFlags, XdpConfig, XdpDesc, XdpFrame, XdpPollMode,
     XdpProgram, XdpRxStream, XdpSocket, XdpTx, XdpTxFrame,
@@ -164,6 +173,7 @@ pub use monterey_xdp::{
 
 // XDP userspace network stack (UDP/IPv4 over AF_XDP).
 #[cfg(feature = "xdp-net")]
+#[cfg_attr(docsrs, doc(cfg(feature = "xdp-net")))]
 pub use monterey_xdp_net::{
     MacAddr, ReceivedDatagram, UdpPeer, XdpBuf, XdpNetConfig, XdpNetStack, XdpUdpSocket,
 };

@@ -4,6 +4,14 @@ description = "Thread-per-core async runtime with io_uring and NVMe passthrough"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["fs", "net", "channel", "sync", "timer"]
