@@ -5,23 +5,39 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["fs", "net", "channel", "sync", "timer"]
+fs = ["dep:monterey-fs"]
+net = ["dep:monterey-net"]
+channel = ["dep:monterey-channel"]
+sync = ["dep:monterey-sync"]
+timer = ["dep:monterey-timer"]
+nvme = ["dep:monterey-nvme"]
+xdp = ["dep:monterey-xdp"]
+xdp-net = ["xdp", "dep:monterey-xdp-net"]
+full = ["fs", "net", "channel", "sync", "timer", "nvme", "xdp", "xdp-net"]
+
 [dependencies]
 libc.workspace = true
 nix.workspace = true
 slab.workspace = true
 futures.workspace = true
 io-uring.workspace = true
+
+# Core (always required)
 monterey-reactor.workspace = true
 monterey-executor.workspace = true
 monterey-buffers.workspace = true
-monterey-nvme.workspace = true
-monterey-net.workspace = true
-monterey-channel.workspace = true
-monterey-sync.workspace = true
-monterey-fs.workspace = true
-monterey-timer.workspace = true
-monterey-xdp.workspace = true
-monterey-xdp-net.workspace = true
+
+# Optional subsystems
+monterey-fs = { workspace = true, optional = true }
+monterey-net = { workspace = true, optional = true }
+monterey-channel = { workspace = true, optional = true }
+monterey-sync = { workspace = true, optional = true }
+monterey-timer = { workspace = true, optional = true }
+monterey-nvme = { workspace = true, optional = true }
+monterey-xdp = { workspace = true, optional = true }
+monterey-xdp-net = { workspace = true, optional = true }
 
 [dev-dependencies]
 flume = { version = "0.11", features = ["async"] }
@@ -30,14 +46,17 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 [[example]]
 name = "hello_nvme"
 path = "../../examples/hello_nvme.rs"
+required-features = ["nvme"]
 
 [[example]]
 name = "echo_server"
 path = "../../examples/echo_server.rs"
+required-features = ["net"]
 
 [[example]]
 name = "tcp_proxy"
 path = "../../examples/tcp_proxy.rs"
+required-features = ["net"]
 
 [[example]]
 name = "priority_tasks"
@@ -46,27 +65,33 @@ path = "../../examples/priority_tasks.rs"
 [[example]]
 name = "multi_core_nvme"
 path = "../../examples/multi_core_nvme.rs"
+required-features = ["nvme"]
 
 [[example]]
 name = "cross_core_channels"
 path = "../../examples/cross_core_channels.rs"
+required-features = ["channel"]
 
 [[example]]
 name = "spawn_blocking"
 path = "../../examples/spawn_blocking.rs"
+required-features = ["channel"]
 
 [[example]]
 name = "xdp_recv"
 path = "../../examples/xdp_recv.rs"
+required-features = ["xdp"]
 
 [[example]]
 name = "xdp_udp_echo"
 path = "../../examples/xdp_udp_echo.rs"
+required-features = ["xdp-net"]
 
 [[bench]]
 name = "nvme_iops"
 path = "../../benches/nvme_iops.rs"
 harness = false
+required-features = ["nvme"]
 
 [[bench]]
 name = "task_spawn"
@@ -87,26 +112,31 @@ harness = false
 name = "chain"
 path = "../../benches/chain.rs"
 harness = false
+required-features = ["fs"]
 
 [[bench]]
 name = "channel"
 path = "../../benches/channel.rs"
 harness = false
+required-features = ["channel"]
 
 [[bench]]
 name = "suite"
 path = "../../benches/suite.rs"
 harness = false
+required-features = ["full"]
 
 [[bench]]
 name = "fs"
 path = "../../benches/fs.rs"
 harness = false
+required-features = ["fs"]
 
 [[bench]]
 name = "net"
 path = "../../benches/net.rs"
 harness = false
+required-features = ["net"]
 
 [[bench]]
 name = "buffers"
@@ -117,16 +147,19 @@ harness = false
 name = "sqpoll"
 path = "../../benches/sqpoll.rs"
 harness = false
+required-features = ["fs"]
 
 [[bench]]
 name = "nvme_latency"
 path = "../../benches/nvme_latency.rs"
 harness = false
+required-features = ["nvme"]
 
 [[bench]]
 name = "sync"
 path = "../../benches/sync.rs"
 harness = false
+required-features = ["sync"]
 
 [[bench]]
 name = "hugepages"
@@ -137,17 +170,31 @@ harness = false
 name = "xdp"
 path = "../../benches/xdp.rs"
 harness = false
+required-features = ["xdp"]
 
 [[bench]]
 name = "xdp_udp"
 path = "../../benches/xdp_udp.rs"
 harness = false
+required-features = ["xdp-net"]
 
 [[bench]]
 name = "queues"
 path = "../../benches/queues.rs"
 harness = false
 
+[[bench]]
+name = "cross_channel"
+path = "../../benches/cross_channel.rs"
+harness = false
+
+[[bench]]
+name = "incremental"
+path = "../../benches/incremental.rs"
+harness = false
+required-features = ["net"]
+
 [[bin]]
 name = "nvme_bench"
 path = "../../tools/nvme_bench.rs"
+required-features = ["nvme"]

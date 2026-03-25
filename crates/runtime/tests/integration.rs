@@ -10,14 +10,15 @@ use std::sync::{
 use std::time::Duration;
 
 use monterey::{
-    accept_once, acquire_buf, acquire_buf_async, bounded, close, current_buf_pool, fdatasync,
-    fsync, getsockopt, mkdir, on_typed_message, open, peek_from, pipe, read, readv, readv_direct,
-    recv, recv_bundle, recv_bundle_once, recv_from, recv_msg_multi, recv_once, rename, rmdir, send,
-    send_fixed, send_to, send_to_zc, send_typed, send_zc_report, setsockopt, shutdown, sleep,
-    spawn_on_queue, splice, statx, tcp_connect, tcp_listen, timeout, udp_bind, udp_bind_reuseaddr,
-    udp_bind_reuseport, udp_connect, unlink, write_direct, write_provided, writev, writev_direct,
-    yield_now, BufferConfig, IoChain, IoPriority, NapiConfig, OpenFlags, RingConfig, Runtime,
-    RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig, StatxMask, TaskQueue, UdpSocket,
+    accept_once, acquire_buf, bounded, close, fdatasync, fsync, getsockopt, mkdir,
+    on_typed_message, open, peek_from, pipe, read, readv, readv_direct, recv, recv_bundle,
+    recv_bundle_once, recv_from, recv_msg_multi, recv_once, rename, rmdir, send, send_fixed,
+    send_to, send_to_zc, send_typed, send_zc_report, setsockopt, shutdown, sleep, spawn_on_queue,
+    splice, statx, tcp_connect, tcp_listen, timeout, try_acquire_buf, udp_bind, udp_bind_reuseaddr,
+    udp_bind_reuseport, udp_connect, unlink, waiting_pool, write_direct, write_provided,
+    writev, writev_direct, yield_now, BufferConfig, IoChain, IoPriority, NapiConfig, OpenFlags,
+    RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig, StatxMask, TaskQueue,
+    UdpSocket, BufferPool, DEFAULT_POOL,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -313,8 +314,8 @@ fn fs_write_read_roundtrip() {
             .expect("open failed");
 
             let data = b"roundtrip write+read via monterey";
-            let pool = current_buf_pool();
-            let mut buf = acquire_buf(&pool).expect("no buffer available");
+            let pool = waiting_pool(DEFAULT_POOL);
+            let mut buf = try_acquire_buf(&pool).expect("no buffer available");
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
             buf.set_len(data.len());
             let written = write_direct(fd, 0, &buf).await.expect("write failed");
@@ -436,8 +437,8 @@ fn fs_fsync_fdatasync() {
             .await
             .expect("open failed");
 
-            let pool = current_buf_pool();
-            let mut buf = acquire_buf(&pool).expect("no buffer available");
+            let pool = waiting_pool(DEFAULT_POOL);
+            let mut buf = try_acquire_buf(&pool).expect("no buffer available");
             let data = b"fsync test data";
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
             buf.set_len(data.len());
@@ -891,8 +892,8 @@ fn tcp_send_zc_report() {
         monterey::spawn(async move {
             let client = tcp_connect(addr).await.expect("tcp_connect failed");
 
-            let pool = current_buf_pool();
-            let mut buf = acquire_buf(&pool).expect("acquire buf");
+            let pool = waiting_pool(DEFAULT_POOL);
+            let mut buf = try_acquire_buf(&pool).expect("acquire buf");
             let data = b"zc report test";
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
             buf.set_len(data.len());
@@ -1287,8 +1288,8 @@ fn runtime_auto_hugepages() {
     // Start a 1-core runtime with default config (HugePages::Auto).
     // Acquire a buffer, write/read, proving the full stack works.
     run_async_test(|| async {
-        let pool = current_buf_pool();
-        let mut buf = acquire_buf(&pool).expect("acquire buf");
+        let pool = waiting_pool(DEFAULT_POOL);
+        let mut buf = try_acquire_buf(&pool).expect("acquire buf");
         let data = b"hugepage auto test";
         buf.as_mut_slice()[..data.len()].copy_from_slice(data);
         buf.set_len(data.len());
@@ -1361,7 +1362,7 @@ fn typed_message_cross_core() {
 fn buffer_pool_exhaustion_waits() {
     // Use a tiny pool (4 fixed buffers) and spawn 8 concurrent file reads.
     // With the old sync acquire_buf(), the 5th task would panic. With the
-    // new read() (backed by acquire_buf_async), tasks beyond the pool size
+    // new read() (backed by acquire_buf), tasks beyond the pool size
     // suspend until a buffer is released, and all 8 complete successfully.
     let path = test_path("pool_exhaust");
     let data = b"pool exhaustion test data padding!"; // 33 bytes
@@ -1369,8 +1370,7 @@ fn buffer_pool_exhaustion_waits() {
 
     let config = RuntimeConfig {
         buffers: BufferConfig {
-            fixed_count: 4,
-            fixed_buf_size: 4096,
+            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
             alignment: 4096,
             ..BufferConfig::default()
         },
@@ -1391,7 +1391,7 @@ fn buffer_pool_exhaustion_waits() {
             for i in 0..concurrent {
                 let tx = tx.clone();
                 monterey::spawn(async move {
-                    // read() internally calls acquire_buf_async — will wait if pool exhausted.
+                    // read() internally calls acquire_buf — will wait if pool exhausted.
                     let result = read(fd, 0).await.expect("read failed");
                     assert!(
                         !result.is_empty(),
@@ -1418,18 +1418,18 @@ fn buffer_pool_exhaustion_waits() {
                 completed.len(),
             );
 
-            // Also verify acquire_buf_async directly: exhaust the pool, then
+            // Also verify acquire_buf directly: exhaust the pool, then
             // spawn a task that releases a buffer, proving the waiter wakes.
-            let pool = current_buf_pool();
+            let pool = waiting_pool(DEFAULT_POOL);
             let mut held = Vec::new();
-            while let Some(buf) = acquire_buf(&pool) {
+            while let Some(buf) = try_acquire_buf(&pool) {
                 held.push(buf);
             }
             assert_eq!(held.len(), 4, "should have acquired all 4 buffers");
 
             let (done_tx, done_rx) = monterey::oneshot::<()>();
             monterey::spawn(async move {
-                let _buf = acquire_buf_async().await;
+                let _buf = acquire_buf().await;
                 done_tx.send(()).ok();
             });
 
@@ -1441,6 +1441,151 @@ fn buffer_pool_exhaustion_waits() {
             close(fd).await.ok();
             std::fs::remove_file(&path).ok();
         }
+    });
+}
+
+// ── Multi-pool integration tests ─────────────────────────────────────────
+
+/// Verify that a 3-pool config creates pools with the correct buffer sizes
+/// and that buffers acquired from each pool have the expected capacity.
+#[test]
+fn multi_pool_three_tiers() {
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            pools: vec![
+                monterey::FixedPoolTier { count: 4, buf_size: 128 * 1024 }, // PoolId(0) — large
+                monterey::FixedPoolTier { count: 8, buf_size: 4096 },       // PoolId(1) — small
+                monterey::FixedPoolTier { count: 2, buf_size: 4096 },       // PoolId(2) — extra
+            ],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    run_async_test_with_config(config, || async {
+        // Pool 0: 128 KiB buffers
+        let pool0 = waiting_pool(monterey::PoolId(0));
+        let buf0 = try_acquire_buf(&pool0).expect("pool 0 acquire");
+        assert_eq!(buf0.capacity(), 128 * 1024);
+
+        // Pool 1: 4 KiB buffers
+        let pool1 = waiting_pool(monterey::PoolId(1));
+        let buf1 = try_acquire_buf(&pool1).expect("pool 1 acquire");
+        assert_eq!(buf1.capacity(), 4096);
+
+        // Pool 2: 4 KiB buffers (separate pool, same size as pool 1)
+        let pool2 = waiting_pool(monterey::PoolId(2));
+        let buf2 = try_acquire_buf(&pool2).expect("pool 2 acquire");
+        assert_eq!(buf2.capacity(), 4096);
+
+        // Buffers release back to the correct pool on drop.
+        let idx0 = buf0.index();
+        let idx1 = buf1.index();
+        drop(buf0);
+        drop(buf1);
+        let buf0b = try_acquire_buf(&pool0).unwrap();
+        let buf1b = try_acquire_buf(&pool1).unwrap();
+        assert_eq!(buf0b.index(), idx0);
+        assert_eq!(buf1b.index(), idx1);
+    });
+}
+
+/// Verify that per-pool exhaustion is independent: exhausting pool 1 does not
+/// affect acquire from pool 0.
+#[test]
+fn multi_pool_independent_exhaustion() {
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            pools: vec![
+                monterey::FixedPoolTier { count: 4, buf_size: 8192 },
+                monterey::FixedPoolTier { count: 2, buf_size: 4096 },
+            ],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    run_async_test_with_config(config, || async {
+        let pool1 = waiting_pool(monterey::PoolId(1));
+        // Exhaust pool 1 (2 buffers).
+        let _b1a = try_acquire_buf(&pool1).unwrap();
+        let _b1b = try_acquire_buf(&pool1).unwrap();
+        assert!(try_acquire_buf(&pool1).is_none(), "pool 1 should be exhausted");
+
+        // Pool 0 is still fully available.
+        let pool0 = waiting_pool(DEFAULT_POOL);
+        let _b0 = try_acquire_buf(&pool0).unwrap();
+        assert_eq!(_b0.capacity(), 8192);
+    });
+}
+
+/// Verify that `acquire_from(PoolId)` correctly suspends when a specific pool
+/// is exhausted and wakes when a buffer is released.
+#[test]
+fn multi_pool_async_acquire_from() {
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            pools: vec![
+                monterey::FixedPoolTier { count: 4, buf_size: 8192 },
+                monterey::FixedPoolTier { count: 1, buf_size: 4096 },
+            ],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    run_async_test_with_config(config, || async {
+        // Exhaust pool 1 (1 buffer).
+        let pool1 = waiting_pool(monterey::PoolId(1));
+        let held = try_acquire_buf(&pool1).unwrap();
+        assert_eq!(held.capacity(), 4096);
+
+        let (done_tx, done_rx) = monterey::oneshot();
+
+        // Spawn a task that acquires from pool 1 — it should suspend.
+        monterey::spawn(async move {
+            let _buf = monterey::acquire_from(monterey::PoolId(1)).await;
+            assert_eq!(_buf.capacity(), 4096);
+            done_tx.send(()).ok();
+        });
+
+        // Yield to let the spawned task register its waker.
+        yield_now().await;
+
+        // Release the held buffer — should wake the waiter.
+        drop(held);
+
+        // Wait for the spawned task to complete.
+        let result = monterey::select! {
+            biased;
+            _ = done_rx.recv() => true,
+            _ = sleep(std::time::Duration::from_secs(2)) => false,
+        };
+        assert!(result, "acquire_from(PoolId(1)) should have completed after release");
+    });
+}
+
+/// Verify that `acquire_buf()` (default pool) works with a single-pool config.
+#[test]
+fn single_pool_config() {
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            pools: vec![
+                monterey::FixedPoolTier { count: 8, buf_size: 16384 },
+            ],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+    run_async_test_with_config(config, || async {
+        // acquire_buf() should acquire from the only pool (PoolId(0)).
+        let buf = acquire_buf().await;
+        assert_eq!(buf.capacity(), 16384);
     });
 }
 
@@ -1918,8 +2063,8 @@ fn iochain_write_fsync() {
             .await
             .expect("open failed");
 
-            let pool = current_buf_pool();
-            let mut buf = acquire_buf(&pool).expect("acquire buf");
+            let pool = waiting_pool(DEFAULT_POOL);
+            let mut buf = try_acquire_buf(&pool).expect("acquire buf");
             let data = b"chain write + fsync test";
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
 
@@ -1972,15 +2117,15 @@ fn iochain_three_op_chain() {
             .await
             .expect("open failed");
 
-            let pool = current_buf_pool();
+            let pool = waiting_pool(DEFAULT_POOL);
 
             // First buffer: initial data.
-            let mut buf1 = acquire_buf(&pool).expect("acquire buf1");
+            let mut buf1 = try_acquire_buf(&pool).expect("acquire buf1");
             let data1 = b"first write data____";
             buf1.as_mut_slice()[..data1.len()].copy_from_slice(data1);
 
             // Second buffer: header/footer data.
-            let mut buf2 = acquire_buf(&pool).expect("acquire buf2");
+            let mut buf2 = try_acquire_buf(&pool).expect("acquire buf2");
             let data2 = b"HDR_";
             buf2.as_mut_slice()[..data2.len()].copy_from_slice(data2);
 
@@ -2197,8 +2342,8 @@ fn sqpoll_with_iochain() {
             .await
             .expect("open failed");
 
-            let pool = current_buf_pool();
-            let mut buf = acquire_buf(&pool).expect("acquire buf");
+            let pool = waiting_pool(DEFAULT_POOL);
+            let mut buf = try_acquire_buf(&pool).expect("acquire buf");
             let data = b"sqpoll chain test";
             buf.as_mut_slice()[..data.len()].copy_from_slice(data);
 
@@ -2946,5 +3091,1757 @@ fn udp_recv_msg_multi() {
 
         drop(stream);
         close(server).await.ok();
+    });
+}
+
+// ── select! macro tests ─────────────────────────────────────────────────
+
+#[test]
+fn select_first_ready_wins() {
+    run_async_test(|| async {
+        let result = monterey::select! {
+            v = std::future::ready(1) => v,
+            v = std::future::ready(2) => v,
+        };
+        // Both are immediately ready; biased-default (fair) picks one.
+        assert!(result == 1 || result == 2);
+    });
+}
+
+#[test]
+fn select_biased_order() {
+    run_async_test(|| async {
+        let result = monterey::select! {
+            biased;
+            v = std::future::ready(10) => v,
+            v = std::future::ready(20) => v,
+        };
+        // Biased mode always polls first branch first.
+        assert_eq!(result, 10);
+    });
+}
+
+#[test]
+fn select_timer_vs_channel() {
+    run_async_test(|| async {
+        let (tx, mut rx) = monterey::bounded::<u32>(1);
+        tx.send(42).await.unwrap();
+
+        let result = monterey::select! {
+            biased;
+            v = rx.recv() => v.unwrap(),
+            _ = sleep(Duration::from_secs(5)) => panic!("timeout"),
+        };
+        assert_eq!(result, 42);
+    });
+}
+
+#[test]
+fn select_timeout_fires() {
+    run_async_test(|| async {
+        let (_tx, mut rx) = monterey::bounded::<u32>(1);
+
+        let result = monterey::select! {
+            biased;
+            _ = rx.recv() => "msg",
+            _ = sleep(Duration::from_millis(50)) => "timeout",
+        };
+        assert_eq!(result, "timeout");
+    });
+}
+
+#[test]
+fn select_three_branches() {
+    run_async_test(|| async {
+        let result = monterey::select! {
+            biased;
+            _ = std::future::pending::<()>() => 1,
+            v = std::future::ready(2) => v,
+            v = std::future::ready(3) => v,
+        };
+        assert_eq!(result, 2);
+    });
+}
+
+#[test]
+fn select_four_branches() {
+    run_async_test(|| async {
+        let result = monterey::select! {
+            biased;
+            _ = std::future::pending::<()>() => 1,
+            _ = std::future::pending::<()>() => 2,
+            _ = std::future::pending::<()>() => 3,
+            v = std::future::ready(4) => v,
+        };
+        assert_eq!(result, 4);
+    });
+}
+
+#[test]
+fn select_precondition_disables_branch() {
+    run_async_test(|| async {
+        let result = monterey::select! {
+            biased;
+            v = std::future::ready(1), if false => v,
+            v = std::future::ready(2) => v,
+        };
+        assert_eq!(result, 2);
+    });
+}
+
+#[test]
+fn select_else_when_all_disabled() {
+    run_async_test(|| async {
+        let result = monterey::select! {
+            v = std::future::ready(1), if false => v,
+            v = std::future::ready(2), if false => v,
+            else => 99,
+        };
+        assert_eq!(result, 99);
+    });
+}
+
+#[test]
+fn select_body_is_block() {
+    run_async_test(|| async {
+        let result = monterey::select! {
+            biased;
+            v = std::future::ready(5) => {
+                let doubled = v * 2;
+                doubled + 1
+            },
+            _ = std::future::pending::<()>() => 0,
+        };
+        assert_eq!(result, 11);
+    });
+}
+
+#[test]
+fn select_wildcard_pattern() {
+    run_async_test(|| async {
+        let result = monterey::select! {
+            biased;
+            _ = std::future::ready(()) => "first",
+            _ = std::future::pending::<()>() => "second",
+        };
+        assert_eq!(result, "first");
+    });
+}
+
+#[test]
+fn select_in_loop() {
+    run_async_test(|| async {
+        let (tx, mut rx) = monterey::bounded::<u32>(4);
+        for i in 0..3 {
+            tx.send(i).await.unwrap();
+        }
+        drop(tx);
+
+        let mut sum = 0;
+        loop {
+            let msg = monterey::select! {
+                biased;
+                v = rx.recv() => v,
+                _ = sleep(Duration::from_millis(100)) => None,
+            };
+            match msg {
+                Some(v) => sum += v,
+                None => break,
+            }
+        }
+        assert_eq!(sum, 3); // 0 + 1 + 2
+    });
+}
+
+// ── Cross-core channel tests ────────────────────────────────────────────────
+
+#[test]
+fn cross_channel_spsc_basic() {
+    // Core 0: receiver. Core 1: sender. Send u64 values cross-core.
+    let received = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let received2 = received.clone();
+    let done2 = done.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 0 {
+                // Create channel on receiver core.
+                let (tx, rx) = monterey::cross_channel::<u64>(0);
+                let received = received2.clone();
+                let done = done2.clone();
+
+                // Send the sender to core 1.
+                monterey::spawn_on(1, async move {
+                    tx.send(42);
+                    tx.send(99);
+                    tx.send(7);
+                    // tx drops here → close notification
+                });
+
+                // Receive on core 0.
+                monterey::spawn(async move {
+                    let mut vals = Vec::new();
+                    loop {
+                        match rx.recv().await {
+                            Some(v) => vals.push(v),
+                            None => break,
+                        }
+                    }
+                    *received.lock().unwrap() = vals;
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("cross_channel_spsc_basic timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let vals = received.lock().unwrap();
+    assert_eq!(*vals, vec![42, 99, 7]);
+}
+
+#[test]
+fn cross_channel_mpsc_multi_sender() {
+    // 3 senders on cores 1, 2, 3 → receiver on core 0.
+    // Each sender sends its core_id. Verify all values arrive.
+    let received = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let received2 = received.clone();
+    let done2 = done.clone();
+
+    let config = RuntimeConfig {
+        core_count: 4,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 0 {
+                let (tx, rx) = monterey::cross_channel_mpsc::<u64>(0);
+                let received = received2.clone();
+                let done = done2.clone();
+
+                // Clone and send senders to cores 1, 2, 3.
+                for target in 1..=3 {
+                    let tx = tx.clone();
+                    monterey::spawn_on(target, async move {
+                        // Send core_id 10 times to get volume.
+                        for _ in 0..10 {
+                            tx.send(target as u64);
+                        }
+                        // tx clone drops here
+                    });
+                }
+                // Drop the original sender on core 0.
+                drop(tx);
+
+                monterey::spawn(async move {
+                    let mut vals = Vec::new();
+                    loop {
+                        match rx.recv().await {
+                            Some(v) => vals.push(v),
+                            None => break,
+                        }
+                    }
+                    vals.sort();
+                    *received.lock().unwrap() = vals;
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("cross_channel_mpsc_multi_sender timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let vals = received.lock().unwrap();
+    // 10 from each of cores 1, 2, 3 = 30 total.
+    assert_eq!(vals.len(), 30);
+    assert_eq!(vals.iter().filter(|&&v| v == 1).count(), 10);
+    assert_eq!(vals.iter().filter(|&&v| v == 2).count(), 10);
+    assert_eq!(vals.iter().filter(|&&v| v == 3).count(), 10);
+}
+
+#[test]
+fn cross_channel_receiver_drop_no_crash() {
+    // Receiver drops before sender finishes. Sender's subsequent sends
+    // should not crash — the envelope push_fn checks alive flag.
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 0 {
+                let (tx, rx) = monterey::cross_channel::<String>(0);
+                let done = done2.clone();
+
+                // Spawn receiver that reads one value then drops.
+                monterey::spawn(async move {
+                    let _ = rx.recv().await; // read one
+                    drop(rx); // drop receiver — inbox.alive = false
+                });
+
+                // Send sender to core 1, which sends many values.
+                monterey::spawn_on(1, async move {
+                    sleep(Duration::from_millis(50)).await;
+                    for i in 0..100 {
+                        tx.send(format!("msg-{i}"));
+                    }
+                    // tx drops → close message → inbox.alive is false → no crash
+                    sleep(Duration::from_millis(50)).await;
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("cross_channel_receiver_drop_no_crash timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    // Success = no crash, no leak.
+}
+
+#[test]
+fn cross_channel_same_core() {
+    // Sender and receiver on the same core — MSG_RING to self.
+    run_async_test(|| async {
+        let core_id = monterey::current_core_id();
+        let (tx, rx) = monterey::cross_channel::<i32>(core_id);
+
+        monterey::spawn(async move {
+            tx.send(1);
+            tx.send(2);
+            tx.send(3);
+        });
+
+        let mut vals = Vec::new();
+        loop {
+            match rx.recv().await {
+                Some(v) => vals.push(v),
+                None => break,
+            }
+        }
+        assert_eq!(vals, vec![1, 2, 3]);
+    });
+}
+
+#[test]
+fn cross_channel_high_volume() {
+    // Send 1,000,000 values cross-core to stress the MSG_RING path.
+    let total = Arc::new(std::sync::Mutex::new(0u64));
+    let done = Arc::new(AtomicBool::new(false));
+    let total2 = total.clone();
+    let done2 = done.clone();
+
+    let n = 1_000_000u64;
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 0 {
+                let (tx, rx) = monterey::cross_channel::<u64>(0);
+                let total = total2.clone();
+                let done = done2.clone();
+
+                monterey::spawn_on(1, async move {
+                    for i in 0..n {
+                        tx.send(i);
+                    }
+                });
+
+                monterey::spawn(async move {
+                    let mut sum = 0u64;
+                    loop {
+                        match rx.recv().await {
+                            Some(v) => sum += v,
+                            None => break,
+                        }
+                    }
+                    *total.lock().unwrap() = sum;
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(30) {
+            panic!("cross_channel_high_volume timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let sum = *total.lock().unwrap();
+    let expected = n * (n - 1) / 2; // sum of 0..n
+    assert_eq!(sum, expected);
+}
+
+// ── Cross-core channel tests with complex types ─────────────────────────────
+
+#[test]
+fn cross_channel_boxed_structs() {
+    // Send heap-allocated, non-Copy structs across cores.
+    #[derive(Debug, PartialEq)]
+    struct Payload {
+        id: u64,
+        data: Vec<u8>,
+        nested: Box<String>,
+    }
+
+    let received = Arc::new(std::sync::Mutex::new(Vec::<Payload>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let received2 = received.clone();
+    let done2 = done.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+            if core_id == 0 {
+                let (tx, rx) = monterey::cross_channel::<Payload>(0);
+                let received = received2.clone();
+                let done = done2.clone();
+
+                monterey::spawn_on(1, async move {
+                    tx.send(Payload {
+                        id: 1,
+                        data: vec![0xAA; 1024],
+                        nested: Box::new("hello".into()),
+                    });
+                    tx.send(Payload {
+                        id: 2,
+                        data: vec![0xBB; 4096],
+                        nested: Box::new("world".into()),
+                    });
+                });
+
+                monterey::spawn(async move {
+                    let mut vals = Vec::new();
+                    loop {
+                        match rx.recv().await {
+                            Some(v) => vals.push(v),
+                            None => break,
+                        }
+                    }
+                    *received.lock().unwrap() = vals;
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("cross_channel_boxed_structs timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let vals = received.lock().unwrap();
+    assert_eq!(vals.len(), 2);
+    assert_eq!(vals[0].id, 1);
+    assert_eq!(vals[0].data.len(), 1024);
+    assert!(vals[0].data.iter().all(|&b| b == 0xAA));
+    assert_eq!(*vals[0].nested, "hello");
+    assert_eq!(vals[1].id, 2);
+    assert_eq!(vals[1].data.len(), 4096);
+    assert_eq!(*vals[1].nested, "world");
+}
+
+#[test]
+fn cross_channel_arc_shared_data() {
+    // Send Arc-wrapped data across cores — verifies refcount works.
+    let shared = Arc::new(vec![1u64, 2, 3, 4, 5]);
+    let received = Arc::new(std::sync::Mutex::new(None::<Arc<Vec<u64>>>));
+    let done = Arc::new(AtomicBool::new(false));
+    let received2 = received.clone();
+    let done2 = done.clone();
+    let shared2 = shared.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+            if core_id == 0 {
+                let (tx, rx) = monterey::cross_channel::<Arc<Vec<u64>>>(0);
+                let received = received2.clone();
+                let done = done2.clone();
+                let shared = shared2.clone();
+
+                monterey::spawn_on(1, async move {
+                    tx.send(shared);
+                });
+
+                monterey::spawn(async move {
+                    if let Some(v) = rx.recv().await {
+                        *received.lock().unwrap() = Some(v);
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("cross_channel_arc_shared_data timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let val = received.lock().unwrap();
+    let val = val.as_ref().unwrap();
+    assert_eq!(**val, vec![1u64, 2, 3, 4, 5]);
+}
+
+// ── Buffer channel tests ────────────────────────────────────────────────────
+
+#[test]
+fn buffer_channel_send_recv() {
+    // Send a FixedBuf from core 0 → core 1. Verify data arrives intact.
+    let received_data = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let received2 = received_data.clone();
+    let done2 = done.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::BufferSender>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        buffers: BufferConfig {
+            pools: vec![monterey::FixedPoolTier { count: 16, buf_size: 4096 }],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 1 {
+                let (tx, mut rx) = monterey::buffer_channel();
+                *tx_slot2.lock().unwrap() = Some(tx);
+                let received = received2.clone();
+                let done = done2.clone();
+
+                monterey::spawn(async move {
+                    match rx.recv().await {
+                        Some(remote) => {
+                            *received.lock().unwrap() = remote.as_slice().to_vec();
+                        }
+                        None => panic!("expected a buffer"),
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+
+            if core_id == 0 {
+                let tx_slot = tx_slot.clone();
+                monterey::spawn(async move {
+                    sleep(Duration::from_millis(50)).await;
+                    let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
+
+                    let pool = waiting_pool(DEFAULT_POOL);
+                    let mut buf = try_acquire_buf(&pool).expect("acquire buf");
+                    let data = b"hello from core 0!";
+                    buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+                    buf.set_len(data.len());
+                    tx.send(buf, DEFAULT_POOL);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("buffer_channel_send_recv timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+
+    let data = received_data.lock().unwrap();
+    assert_eq!(&*data, b"hello from core 0!");
+}
+
+#[test]
+fn buffer_channel_return_to_pool() {
+    // Verify that when RemoteBuf is dropped on core 1, the buffer is
+    // returned to core 0's pool (pool available count recovers).
+    let pool_avail_after = Arc::new(std::sync::Mutex::new(0usize));
+    let done = Arc::new(AtomicBool::new(false));
+    let avail2 = pool_avail_after.clone();
+    let done2 = done.clone();
+
+    // Use Arc<Mutex> to pass the sender from core 1 (where channel is created)
+    // to core 0 (where buffers are sent from).
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::BufferSender>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        buffers: BufferConfig {
+            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 1 {
+                // Create channel on receiver core (1).
+                let (tx, mut rx) = monterey::buffer_channel();
+                *tx_slot2.lock().unwrap() = Some(tx);
+
+                // Receive and immediately drop.
+                monterey::spawn(async move {
+                    let remote = rx.recv().await.expect("expected buffer");
+                    assert_eq!(remote.capacity(), 4096);
+                    drop(remote); // triggers BufferReturn MSG_RING
+                });
+            }
+
+            if core_id == 0 {
+                let avail = avail2.clone();
+                let done = done2.clone();
+                let tx_slot = tx_slot.clone();
+
+                monterey::spawn(async move {
+                    // Wait for sender to be available.
+                    sleep(Duration::from_millis(50)).await;
+                    let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
+
+                    let pool = waiting_pool(DEFAULT_POOL);
+                    assert_eq!(pool.borrow().available(), 4);
+
+                    let buf = try_acquire_buf(&pool).expect("acquire buf");
+                    assert_eq!(pool.borrow().available(), 3);
+                    tx.send(buf, DEFAULT_POOL);
+
+                    // Wait for the receiver to drop the RemoteBuf.
+                    sleep(Duration::from_millis(500)).await;
+
+                    // Drain the return ring — releases buffer back to pool.
+                    tx.drain_returns();
+
+                    *avail.lock().unwrap() = pool.borrow().available();
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("buffer_channel_return_to_pool timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    // Pool should have recovered to 4.
+    assert_eq!(*pool_avail_after.lock().unwrap(), 4);
+}
+
+// ── Incremental provided buffer: exhaustion & wraparound ──────────────────────
+
+#[test]
+fn incremental_buffer_exhaustion_wraparound() {
+    // Use a small provided ring (16 buffers, 512 bytes each) and send more data
+    // than fits in all buffers combined. This forces the kernel to exhaust
+    // buffers, recycle them, and reuse buffer IDs — exercising the offset
+    // reset in recycle() and the wraparound of the ring tail pointer.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 16,
+            ring_buf_size: 512,
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            // Send 32KiB total — 4x the 16 * 512 = 8KiB of ring buffer space.
+            // This forces multiple rounds of buffer exhaustion and recycling.
+            // Send in chunks with yields to give the receiver time to recycle.
+            let chunk = vec![0xCDu8; 1024];
+            for _ in 0..32 {
+                send(client, &chunk).await.expect("send failed");
+                yield_now().await;
+            }
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _peer) = accept_once(listener).await.expect("accept_once failed");
+        let mut stream = recv(conn, 0);
+        let mut received = Vec::new();
+
+        loop {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(bref)) => {
+                    // Each chunk must fit within a single 512-byte buffer.
+                    assert!(bref.len() <= 512, "chunk exceeds buf_size: {}", bref.len());
+                    received.extend_from_slice(bref.as_slice());
+                }
+                Some(Err(e)) => panic!("recv error: {e}"),
+                None => break,
+            }
+        }
+
+        assert_eq!(received.len(), 32 * 1024);
+        assert!(received.iter().all(|&b| b == 0xCD));
+
+        drop(stream);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+// ── Incremental provided buffer: concurrent TCP streams ───────────────────────
+
+#[test]
+fn incremental_buffer_concurrent_streams() {
+    // Multiple TCP connections sharing the same provided ring in incremental
+    // mode. Each connection's recv stream independently consumes and recycles
+    // buffers. Verifies no cross-stream data corruption.
+    let port1 = free_port();
+    let port2 = free_port();
+    let addr1: std::net::SocketAddr = format!("127.0.0.1:{port1}").parse().unwrap();
+    let addr2: std::net::SocketAddr = format!("127.0.0.1:{port2}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 8,
+            ring_buf_size: 1024,
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener1 = tcp_listen(addr1, 128).await.expect("listen1 failed");
+        let listener2 = tcp_listen(addr2, 128).await.expect("listen2 failed");
+
+        // Client 1: sends pattern 0xAA
+        monterey::spawn(async move {
+            let c = tcp_connect(addr1).await.expect("connect1 failed");
+            let payload = vec![0xAAu8; 2048];
+            send(c, &payload).await.expect("send1 failed");
+            shutdown(c, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(c).await.ok();
+        });
+
+        // Client 2: sends pattern 0xBB
+        monterey::spawn(async move {
+            let c = tcp_connect(addr2).await.expect("connect2 failed");
+            let payload = vec![0xBBu8; 2048];
+            send(c, &payload).await.expect("send2 failed");
+            shutdown(c, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(c).await.ok();
+        });
+
+        let (conn1, _) = accept_once(listener1).await.expect("accept1 failed");
+        let (conn2, _) = accept_once(listener2).await.expect("accept2 failed");
+
+        // Drain both streams concurrently.
+        let (tx1, mut rx1) = bounded::<Vec<u8>>(1);
+        let (tx2, mut rx2) = bounded::<Vec<u8>>(1);
+
+        monterey::spawn(async move {
+            let mut stream = recv(conn1, 0);
+            let mut data = Vec::new();
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => data.extend_from_slice(bref.as_slice()),
+                    Some(Err(e)) => panic!("recv1 error: {e}"),
+                    None => break,
+                }
+            }
+            drop(stream);
+            close(conn1).await.ok();
+            tx1.send(data).await.ok();
+        });
+
+        monterey::spawn(async move {
+            let mut stream = recv(conn2, 0);
+            let mut data = Vec::new();
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => data.extend_from_slice(bref.as_slice()),
+                    Some(Err(e)) => panic!("recv2 error: {e}"),
+                    None => break,
+                }
+            }
+            drop(stream);
+            close(conn2).await.ok();
+            tx2.send(data).await.ok();
+        });
+
+        let data1 = rx1.recv().await.expect("rx1 failed");
+        let data2 = rx2.recv().await.expect("rx2 failed");
+
+        // Verify no cross-contamination.
+        assert_eq!(data1.len(), 2048);
+        assert_eq!(data2.len(), 2048);
+        assert!(data1.iter().all(|&b| b == 0xAA), "stream1 has corrupted data");
+        assert!(data2.iter().all(|&b| b == 0xBB), "stream2 has corrupted data");
+
+        close(listener1).await.ok();
+        close(listener2).await.ok();
+    });
+}
+
+// ── Incremental buffer: single-listener concurrent recv streams ───────────────
+
+#[test]
+fn incremental_buffer_single_listener_concurrent_recv() {
+    // Reproducer: two clients connect to the SAME listener. Both accepted
+    // connections use multishot recv with the same provided ring in
+    // incremental mode. This is the pattern used by a server accepting
+    // multiple client connections on one core.
+    //
+    // The bug: data from one connection's recv appears in the other's
+    // stream. Each client sends a distinct byte pattern (0xAA vs 0xBB)
+    // and we verify no cross-contamination.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 8,
+            ring_buf_size: 1024,
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("listen failed");
+
+        // Client 1: sends 4KB of 0xAA
+        monterey::spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            let c = tcp_connect(addr).await.expect("connect1 failed");
+            for _ in 0..4 {
+                let payload = vec![0xAAu8; 1024];
+                send(c, &payload).await.expect("send1 failed");
+            }
+            shutdown(c, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(100)).await;
+            close(c).await.ok();
+        });
+
+        // Client 2: sends 4KB of 0xBB
+        monterey::spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            let c = tcp_connect(addr).await.expect("connect2 failed");
+            for _ in 0..4 {
+                let payload = vec![0xBBu8; 1024];
+                send(c, &payload).await.expect("send2 failed");
+            }
+            shutdown(c, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(100)).await;
+            close(c).await.ok();
+        });
+
+        // Accept both connections from the single listener.
+        let (conn1, _) = accept_once(listener).await.expect("accept1 failed");
+        let (conn2, _) = accept_once(listener).await.expect("accept2 failed");
+
+        // Drain both streams concurrently using multishot recv on the
+        // shared provided ring.
+        let (tx1, mut rx1) = bounded::<Vec<u8>>(1);
+        let (tx2, mut rx2) = bounded::<Vec<u8>>(1);
+
+        monterey::spawn(async move {
+            let mut stream = recv(conn1, 0);
+            let mut data = Vec::new();
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => data.extend_from_slice(bref.as_slice()),
+                    Some(Err(e)) => panic!("recv1 error: {e}"),
+                    None => break,
+                }
+            }
+            drop(stream);
+            close(conn1).await.ok();
+            tx1.send(data).await.ok();
+        });
+
+        monterey::spawn(async move {
+            let mut stream = recv(conn2, 0);
+            let mut data = Vec::new();
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => data.extend_from_slice(bref.as_slice()),
+                    Some(Err(e)) => panic!("recv2 error: {e}"),
+                    None => break,
+                }
+            }
+            drop(stream);
+            close(conn2).await.ok();
+            tx2.send(data).await.ok();
+        });
+
+        let data1 = rx1.recv().await.expect("rx1 failed");
+        let data2 = rx2.recv().await.expect("rx2 failed");
+
+        // Verify no cross-contamination.
+        assert!(
+            data1.len() >= 4096,
+            "stream1 short: got {} bytes, expected 4096",
+            data1.len()
+        );
+        assert!(
+            data2.len() >= 4096,
+            "stream2 short: got {} bytes, expected 4096",
+            data2.len()
+        );
+
+        let aa_count = data1.iter().filter(|&&b| b == 0xAA).count();
+        let bb_count = data1.iter().filter(|&&b| b == 0xBB).count();
+        assert!(
+            bb_count == 0,
+            "stream1 has {bb_count} bytes of 0xBB (should be all 0xAA), {aa_count} 0xAA bytes"
+        );
+
+        let aa_count2 = data2.iter().filter(|&&b| b == 0xAA).count();
+        let bb_count2 = data2.iter().filter(|&&b| b == 0xBB).count();
+        assert!(
+            aa_count2 == 0,
+            "stream2 has {aa_count2} bytes of 0xAA (should be all 0xBB), {bb_count2} 0xBB bytes"
+        );
+
+        close(listener).await.ok();
+    });
+}
+
+// ── Incremental buffer: exact buffer fill ─────────────────────────────────────
+
+#[test]
+fn incremental_buffer_exact_fill() {
+    // Send exactly buf_size bytes in a single write. With incremental mode,
+    // the buffer should be completely filled, causing the kernel to either:
+    //  - return buf_more=false (buffer consumed), or
+    //  - return buf_more=true but allocate a new buffer for the next recv.
+    // Either way, the next message must be received correctly.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let buf_size = 512;
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 4,
+            ring_buf_size: buf_size,
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            // First: exactly buf_size bytes to fill one buffer completely.
+            let fill = vec![0xFFu8; buf_size];
+            send(client, &fill).await.expect("send fill failed");
+            sleep(Duration::from_millis(20)).await;
+            // Second: a follow-up message that must land in a new buffer.
+            send(client, b"after-fill").await.expect("send after failed");
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _) = accept_once(listener).await.expect("accept_once failed");
+        let mut stream = recv(conn, 0);
+        let mut received = Vec::new();
+
+        loop {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(bref)) => received.extend_from_slice(bref.as_slice()),
+                Some(Err(e)) => panic!("recv error: {e}"),
+                None => break,
+            }
+        }
+
+        let expected_len = buf_size + b"after-fill".len();
+        assert_eq!(received.len(), expected_len);
+        assert!(received[..buf_size].iter().all(|&b| b == 0xFF));
+        assert_eq!(&received[buf_size..], b"after-fill");
+
+        drop(stream);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+// ── Incremental buffer: detach for zero-copy write-to-disk ────────────────────
+
+#[test]
+fn incremental_detach_write_to_disk() {
+    // Receive with incremental provided buffers, detach the buffer, then
+    // write it to a file via WriteFixed — zero copy. This tests that
+    // detached incremental buffers have correct fixed_index and data pointers
+    // even when the kernel was using incremental offsets.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let path = test_path("inc_detach_write");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ring: RingConfig {
+            iopoll: None, // write_provided needs main ring
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
+
+            let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+            monterey::spawn(async move {
+                let client = tcp_connect(addr).await.expect("tcp_connect failed");
+                send(client, b"incremental-detach-test-payload")
+                    .await
+                    .expect("send failed");
+                shutdown(client, Shutdown::Write).await.ok();
+                sleep(Duration::from_millis(50)).await;
+                close(client).await.ok();
+            });
+
+            let (conn, _) = accept_once(listener).await.expect("accept_once failed");
+            let recv_buf = recv_once(conn, 0).await.expect("recv_once failed");
+            let expected = b"incremental-detach-test-payload";
+            assert_eq!(recv_buf.as_slice(), &expected[..]);
+            let recv_len = recv_buf.len();
+
+            // Detach and write to file — zero copy.
+            let detached = recv_buf.detach();
+            let written = write_provided(fd, 0, detached)
+                .await
+                .expect("write_provided failed");
+            assert_eq!(written, recv_len);
+
+            // Read back and verify.
+            let result = read(fd, 0).await.expect("read failed");
+            assert_eq!(&result.as_slice()[..recv_len], &expected[..]);
+
+            close(conn).await.ok();
+            close(listener).await.ok();
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+// ── Incremental buffer: detach mid-stream with multiple messages ──────────────
+
+#[test]
+fn incremental_detach_mid_stream() {
+    // With incremental mode, receive multiple messages, detach some buffers
+    // mid-stream (preventing recycling), and verify the stream continues to
+    // work correctly with remaining ring buffers.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let path = test_path("inc_detach_mid");
+    let _ = std::fs::remove_file(&path);
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 8,
+            ring_buf_size: 4096,
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ring: RingConfig {
+            iopoll: None,
+            ..RingConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || {
+        let path = path.clone();
+        async move {
+            let fd = open(
+                &path,
+                OpenFlags {
+                    read: true,
+                    write: true,
+                    create: true,
+                    truncate: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("open failed");
+
+            let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+            monterey::spawn(async move {
+                let client = tcp_connect(addr).await.expect("tcp_connect failed");
+                // Send 5 distinct messages with delays to force separate CQEs.
+                for i in 0u8..5 {
+                    let msg = vec![b'A' + i; 100]; // "AAA...", "BBB...", etc.
+                    send(client, &msg).await.expect("send failed");
+                    sleep(Duration::from_millis(15)).await;
+                }
+                shutdown(client, Shutdown::Write).await.ok();
+                sleep(Duration::from_millis(50)).await;
+                close(client).await.ok();
+            });
+
+            let (conn, _) = accept_once(listener).await.expect("accept_once failed");
+            let mut stream = recv(conn, 0);
+            let mut file_offset = 0u64;
+            let mut received_all = Vec::new();
+
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => {
+                        received_all.extend_from_slice(bref.as_slice());
+                        // Detach every other buffer and write to disk.
+                        // Others are simply dropped (recycled normally).
+                        if (received_all.len() / 100) % 2 == 0 {
+                            let len = bref.len();
+                            let detached = bref.detach();
+                            let written = write_provided(fd, file_offset, detached)
+                                .await
+                                .expect("write_provided failed");
+                            assert_eq!(written, len);
+                            file_offset += written as u64;
+                        }
+                    }
+                    Some(Err(e)) => panic!("recv error: {e}"),
+                    None => break,
+                }
+            }
+
+            // All 500 bytes received.
+            assert_eq!(received_all.len(), 500);
+
+            // Verify each 100-byte segment has the right pattern.
+            for i in 0u8..5 {
+                let start = i as usize * 100;
+                let segment = &received_all[start..start + 100];
+                assert!(
+                    segment.iter().all(|&b| b == b'A' + i),
+                    "segment {i} corrupted"
+                );
+            }
+
+            drop(stream);
+            close(conn).await.ok();
+            close(listener).await.ok();
+            close(fd).await.ok();
+            std::fs::remove_file(&path).ok();
+        }
+    });
+}
+
+// ── Incremental buffer: large message spanning full buffer ─────────────────────
+
+#[test]
+fn incremental_buffer_large_message() {
+    // Send a message larger than buf_size. With incremental mode the kernel
+    // will fill one buffer, then move to the next. We verify all data arrives
+    // intact and that buffer transitions happen correctly.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let buf_size = 256;
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 32,
+            ring_buf_size: buf_size,
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            // Send 3000 bytes — much larger than any single buffer (256).
+            // Creates a sequential pattern so we can verify byte ordering.
+            let payload: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+            send(client, &payload).await.expect("send failed");
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(50)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _) = accept_once(listener).await.expect("accept_once failed");
+        let mut stream = recv(conn, 0);
+        let mut received = Vec::new();
+        let mut chunk_count = 0usize;
+
+        loop {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(bref)) => {
+                    assert!(
+                        bref.len() <= buf_size,
+                        "chunk {chunk_count} exceeds buf_size: {} > {buf_size}",
+                        bref.len()
+                    );
+                    received.extend_from_slice(bref.as_slice());
+                    chunk_count += 1;
+                }
+                Some(Err(e)) => panic!("recv error: {e}"),
+                None => break,
+            }
+        }
+
+        // Must have needed multiple chunks.
+        assert!(
+            chunk_count >= 3000 / buf_size,
+            "expected at least {} chunks, got {chunk_count}",
+            3000 / buf_size,
+        );
+
+        // Verify byte ordering is intact.
+        let expected: Vec<u8> = (0..3000).map(|i| (i % 251) as u8).collect();
+        assert_eq!(received, expected);
+
+        drop(stream);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+// ── Incremental buffer: rapid send without delays ─────────────────────────────
+
+#[test]
+fn incremental_buffer_rapid_fire() {
+    // Send many small messages without any delays, so the kernel may coalesce
+    // them into the same buffer using incremental offsets. Verifies that the
+    // offset tracking correctly separates or aggregates messages.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 8,
+            ring_buf_size: 4096,
+            incremental_ring: true,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+        let msg_count = 50;
+
+        monterey::spawn(async move {
+            let client = tcp_connect(addr).await.expect("tcp_connect failed");
+            // Rapid-fire 50 small messages — no delays.
+            for i in 0u32..msg_count {
+                let msg = i.to_le_bytes();
+                send(client, &msg).await.expect("send failed");
+            }
+            shutdown(client, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(100)).await;
+            close(client).await.ok();
+        });
+
+        let (conn, _) = accept_once(listener).await.expect("accept_once failed");
+        let mut stream = recv(conn, 0);
+        let mut received = Vec::new();
+
+        loop {
+            let item =
+                futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx)).await;
+            match item {
+                Some(Ok(bref)) => received.extend_from_slice(bref.as_slice()),
+                Some(Err(e)) => panic!("recv error: {e}"),
+                None => break,
+            }
+        }
+
+        // Should have received all 50 * 4 = 200 bytes.
+        assert_eq!(received.len(), (msg_count as usize) * 4);
+
+        // Verify sequential u32 values.
+        for i in 0u32..msg_count {
+            let offset = (i as usize) * 4;
+            let val = u32::from_le_bytes(received[offset..offset + 4].try_into().unwrap());
+            assert_eq!(val, i, "mismatch at message {i}");
+        }
+
+        drop(stream);
+        close(conn).await.ok();
+        close(listener).await.ok();
+    });
+}
+
+// ── Concurrent multishot recv: shared provided ring corruption repro ───────────
+
+#[test]
+fn concurrent_multishot_recv_two_streams() {
+    // Minimal repro: two TCP connections accepted on the same listener, each
+    // with its own multishot recv stream sharing buf_group=0. Each client sends
+    // distinct tagged messages. Detects cross-stream data contamination from
+    // shared inc_offsets tracking in incremental provided buffer mode.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test_with_config(RuntimeConfig::default(), move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        let num_msgs = 20;
+        let msg_size = 64;
+
+        // Client 0: sends messages tagged with 0xAA fill.
+        monterey::spawn(async move {
+            let c = tcp_connect(addr).await.expect("connect0 failed");
+            for i in 0u32..num_msgs {
+                let mut msg = vec![0xAAu8; msg_size];
+                msg[0..4].copy_from_slice(&i.to_le_bytes());
+                send(c, &msg).await.expect("send0 failed");
+                sleep(Duration::from_millis(5)).await;
+            }
+            shutdown(c, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(100)).await;
+            close(c).await.ok();
+        });
+
+        // Client 1: sends messages tagged with 0xBB fill.
+        monterey::spawn(async move {
+            let c = tcp_connect(addr).await.expect("connect1 failed");
+            for i in 0u32..num_msgs {
+                let mut msg = vec![0xBBu8; msg_size];
+                msg[0..4].copy_from_slice(&i.to_le_bytes());
+                send(c, &msg).await.expect("send1 failed");
+                sleep(Duration::from_millis(5)).await;
+            }
+            shutdown(c, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(100)).await;
+            close(c).await.ok();
+        });
+
+        let (conn0, _) = accept_once(listener).await.expect("accept0 failed");
+        let (conn1, _) = accept_once(listener).await.expect("accept1 failed");
+
+        let (tx0, mut rx0) = bounded::<Vec<u8>>(1);
+        let (tx1, mut rx1) = bounded::<Vec<u8>>(1);
+
+        // Stream 0: drain conn0.
+        monterey::spawn(async move {
+            let mut stream = recv(conn0, 0);
+            let mut data = Vec::new();
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => data.extend_from_slice(bref.as_slice()),
+                    Some(Err(e)) => panic!("recv0 error: {e}"),
+                    None => break,
+                }
+            }
+            drop(stream);
+            close(conn0).await.ok();
+            tx0.send(data).await.ok();
+        });
+
+        // Stream 1: drain conn1.
+        monterey::spawn(async move {
+            let mut stream = recv(conn1, 0);
+            let mut data = Vec::new();
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => data.extend_from_slice(bref.as_slice()),
+                    Some(Err(e)) => panic!("recv1 error: {e}"),
+                    None => break,
+                }
+            }
+            drop(stream);
+            close(conn1).await.ok();
+            tx1.send(data).await.ok();
+        });
+
+        let data0 = rx0.recv().await.expect("rx0 failed");
+        let data1 = rx1.recv().await.expect("rx1 failed");
+
+        let expected_len = (num_msgs as usize) * msg_size;
+        assert_eq!(data0.len(), expected_len, "stream0 length mismatch");
+        assert_eq!(data1.len(), expected_len, "stream1 length mismatch");
+
+        // Accept order may differ from connect order. Detect which stream
+        // got which client by looking at the fill byte of the first message.
+        let tag0 = data0[4]; // first non-sequence byte
+        let tag1 = data1[4];
+        assert_ne!(tag0, tag1, "both streams have the same tag — test setup error");
+        assert!(
+            (tag0 == 0xAA || tag0 == 0xBB) && (tag1 == 0xAA || tag1 == 0xBB),
+            "unexpected tags: 0x{tag0:02X}, 0x{tag1:02X}"
+        );
+
+        // Verify each stream's data is internally consistent — no mixing.
+        for (label, data, expected_tag) in [("stream0", &data0, tag0), ("stream1", &data1, tag1)] {
+            for i in 0..(num_msgs as usize) {
+                let chunk = &data[i * msg_size..(i + 1) * msg_size];
+                for (j, &b) in chunk[4..].iter().enumerate() {
+                    assert_eq!(
+                        b, expected_tag,
+                        "{label} msg {i} byte {}: 0x{b:02X} != 0x{expected_tag:02X} — \
+                         cross-stream contamination!",
+                        j + 4
+                    );
+                }
+            }
+        }
+
+        close(listener).await.ok();
+    });
+}
+
+#[test]
+fn concurrent_multishot_recv_stress_4_clients() {
+    // Stress test: 4 concurrent TCP connections, small buffers (16 x 512B)
+    // to force buffer recycling, high message rate. Each client sends a
+    // unique byte pattern; we verify zero cross-stream contamination.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 16,
+            ring_buf_size: 512,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        let num_clients: u8 = 4;
+        let num_msgs: u32 = 50;
+        let msg_size: usize = 128;
+
+        // Spawn 4 clients, each with a distinct fill byte (0x10..0x13).
+        for client_id in 0..num_clients {
+            let fill = 0x10 + client_id;
+            monterey::spawn(async move {
+                let c = tcp_connect(addr).await.expect("connect failed");
+                for seq in 0u32..num_msgs {
+                    let mut msg = vec![fill; msg_size];
+                    msg[0] = client_id;
+                    msg[1..5].copy_from_slice(&seq.to_le_bytes());
+                    send(c, &msg).await.expect("send failed");
+                    if seq % 3 == 0 {
+                        yield_now().await;
+                    }
+                }
+                shutdown(c, Shutdown::Write).await.ok();
+                sleep(Duration::from_millis(100)).await;
+                close(c).await.ok();
+            });
+        }
+
+        // Accept all 4 and recv concurrently.
+        let mut channels = Vec::new();
+        for _ in 0..num_clients {
+            let (conn, _) = accept_once(listener).await.expect("accept failed");
+            let (tx, rx) = bounded::<(u8, Vec<u8>)>(1);
+            channels.push(rx);
+
+            monterey::spawn(async move {
+                let mut stream = recv(conn, 0);
+                let mut data = Vec::new();
+                let mut detected_id: Option<u8> = None;
+                loop {
+                    let item = futures::future::poll_fn(|cx| {
+                        std::pin::Pin::new(&mut stream).poll_next(cx)
+                    })
+                    .await;
+                    match item {
+                        Some(Ok(bref)) => {
+                            let slice = bref.as_slice();
+                            if detected_id.is_none() && !slice.is_empty() {
+                                detected_id = Some(slice[0]);
+                            }
+                            data.extend_from_slice(slice);
+                        }
+                        Some(Err(e)) => panic!("recv error: {e}"),
+                        None => break,
+                    }
+                }
+                let id = detected_id.unwrap_or(255);
+                drop(stream);
+                close(conn).await.ok();
+                tx.send((id, data)).await.ok();
+            });
+        }
+
+        let mut seen = [false; 4];
+        for mut rx in channels {
+            let (cid, data) = rx.recv().await.expect("channel recv failed");
+            let idx = cid as usize;
+            assert!(idx < 4, "unexpected client_id: {cid}");
+            seen[idx] = true;
+
+            let expected_fill = 0x10 + cid;
+            let expected_len = (num_msgs as usize) * msg_size;
+            assert_eq!(data.len(), expected_len, "client {cid}: length mismatch");
+
+            for seq in 0..(num_msgs as usize) {
+                let chunk = &data[seq * msg_size..(seq + 1) * msg_size];
+                assert_eq!(chunk[0], cid, "client {cid} msg {seq}: wrong client_id byte");
+                for (j, &b) in chunk[5..].iter().enumerate() {
+                    assert_eq!(
+                        b, expected_fill,
+                        "client {cid} msg {seq} byte {}: 0x{b:02X} != 0x{expected_fill:02X} — \
+                         cross-stream contamination!",
+                        j + 5
+                    );
+                }
+            }
+        }
+        for i in 0..4 {
+            assert!(seen[i], "client {i} never received");
+        }
+
+        close(listener).await.ok();
+    });
+}
+
+#[test]
+fn concurrent_multishot_recv_non_incremental() {
+    // Same 2-stream test with incremental explicitly disabled.
+    // If this passes but the incremental version fails, the bug is
+    // isolated to IOU_PBUF_RING_INC offset tracking.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    let config = RuntimeConfig {
+        buffers: BufferConfig {
+            ring_count: 16,
+            ring_buf_size: 512,
+            incremental_ring: false,
+            ..BufferConfig::default()
+        },
+        ..RuntimeConfig::default()
+    };
+
+    run_async_test_with_config(config, move || async move {
+        let listener = tcp_listen(addr, 128).await.expect("tcp_listen failed");
+
+        let num_msgs: u32 = 50;
+        let msg_size: usize = 128;
+
+        monterey::spawn(async move {
+            let c = tcp_connect(addr).await.expect("connect A failed");
+            for seq in 0u32..num_msgs {
+                let mut msg = vec![0xAAu8; msg_size];
+                msg[0..4].copy_from_slice(&seq.to_le_bytes());
+                send(c, &msg).await.expect("send A failed");
+                if seq % 3 == 0 { yield_now().await; }
+            }
+            shutdown(c, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(100)).await;
+            close(c).await.ok();
+        });
+
+        monterey::spawn(async move {
+            let c = tcp_connect(addr).await.expect("connect B failed");
+            for seq in 0u32..num_msgs {
+                let mut msg = vec![0xBBu8; msg_size];
+                msg[0..4].copy_from_slice(&seq.to_le_bytes());
+                send(c, &msg).await.expect("send B failed");
+                if seq % 3 == 0 { yield_now().await; }
+            }
+            shutdown(c, Shutdown::Write).await.ok();
+            sleep(Duration::from_millis(100)).await;
+            close(c).await.ok();
+        });
+
+        let (conn_a, _) = accept_once(listener).await.expect("accept A failed");
+        let (conn_b, _) = accept_once(listener).await.expect("accept B failed");
+
+        let (tx_a, mut rx_a) = bounded::<Vec<u8>>(1);
+        let (tx_b, mut rx_b) = bounded::<Vec<u8>>(1);
+
+        monterey::spawn(async move {
+            let mut stream = recv(conn_a, 0);
+            let mut data = Vec::new();
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => data.extend_from_slice(bref.as_slice()),
+                    Some(Err(e)) => panic!("recv A error: {e}"),
+                    None => break,
+                }
+            }
+            drop(stream);
+            close(conn_a).await.ok();
+            tx_a.send(data).await.ok();
+        });
+
+        monterey::spawn(async move {
+            let mut stream = recv(conn_b, 0);
+            let mut data = Vec::new();
+            loop {
+                let item =
+                    futures::future::poll_fn(|cx| std::pin::Pin::new(&mut stream).poll_next(cx))
+                        .await;
+                match item {
+                    Some(Ok(bref)) => data.extend_from_slice(bref.as_slice()),
+                    Some(Err(e)) => panic!("recv B error: {e}"),
+                    None => break,
+                }
+            }
+            drop(stream);
+            close(conn_b).await.ok();
+            tx_b.send(data).await.ok();
+        });
+
+        let data_a = rx_a.recv().await.expect("rx_a failed");
+        let data_b = rx_b.recv().await.expect("rx_b failed");
+
+        let expected_len = (num_msgs as usize) * msg_size;
+        assert_eq!(data_a.len(), expected_len, "stream A length mismatch");
+        assert_eq!(data_b.len(), expected_len, "stream B length mismatch");
+
+        // Accept order may differ from connect order — detect and verify consistency.
+        let tag_a = data_a[4];
+        let tag_b = data_b[4];
+        assert_ne!(tag_a, tag_b, "both streams same tag — test setup error");
+        assert!(
+            (tag_a == 0xAA || tag_a == 0xBB) && (tag_b == 0xAA || tag_b == 0xBB),
+            "unexpected tags: 0x{tag_a:02X}, 0x{tag_b:02X}"
+        );
+
+        for (label, data, tag) in [("stream A", &data_a, tag_a), ("stream B", &data_b, tag_b)] {
+            for i in 0..(num_msgs as usize) {
+                for (j, &b) in data[i * msg_size + 4..(i + 1) * msg_size].iter().enumerate() {
+                    assert_eq!(
+                        b, tag,
+                        "{label} msg {i} byte {}: 0x{b:02X} != 0x{tag:02X} — contamination (non-inc)!",
+                        j + 4
+                    );
+                }
+            }
+        }
+
+        close(listener).await.ok();
     });
 }
