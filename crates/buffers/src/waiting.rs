@@ -45,6 +45,11 @@ impl WaitingBufferPool<FixedBufferPool> {
     pub fn owns_index(&self, index: u16) -> bool {
         self.inner.borrow().owns_index(index)
     }
+
+    /// Human-readable name of the underlying pool.
+    pub fn name(&self) -> &'static str {
+        self.inner.borrow().name()
+    }
 }
 
 impl<P: BufferPool + 'static> BufferPool for WaitingBufferPool<P> {
@@ -95,9 +100,10 @@ impl Future for AcquireFuture {
             if !this.logged_block {
                 this.logged_block = true;
                 let pool = this.pool.borrow();
-                let buf_size = pool.buf_size();
+                let name = pool.name();
                 tracing::warn!(
-                    buf_size,
+                    pool = name,
+                    buf_size = pool.buf_size(),
                     capacity = pool.capacity(),
                     waiters = pool.waiters.len() + 1,
                     "buffer pool exhausted, task suspended"
@@ -130,7 +136,7 @@ mod tests {
     }
 
     fn make_pool(count: usize) -> SharedWaitingPool {
-        let inner = FixedBufferPool::new_shared_with_size(count, 4096, 4096, HugePages::Never, 0);
+        let inner = FixedBufferPool::new_shared_with_size(count, 4096, 4096, HugePages::Never, 0, "test");
         WaitingBufferPool::new(inner)
     }
 

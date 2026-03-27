@@ -149,7 +149,7 @@ impl BufferLease {
                 (slot, true)
             } else {
                 monterey_reactor::free_remote_slot(slot);
-                tracing::warn!(
+                tracing::error!(
                     origin_core = self.origin_core,
                     origin_index = self.origin_index,
                     "CLONE_BUFFERS failed, falling back to origin index"
@@ -157,7 +157,7 @@ impl BufferLease {
                 (self.origin_index, false)
             }
         } else {
-            tracing::warn!(
+            tracing::error!(
                 origin_core = self.origin_core,
                 "no free remote slots for CLONE_BUFFERS"
             );

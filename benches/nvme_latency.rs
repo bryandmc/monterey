@@ -300,6 +300,7 @@ fn run_phase(
     cfg.core_count = 1;
     cfg.buffers = BufferConfig {
         pools: vec![monterey::FixedPoolTier {
+            name: "test",
             count: 256,
             buf_size: 4096,
         }],

@@ -43,6 +43,7 @@ fn main() {
         core_count: 1,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 256,
                 buf_size: BUF_SIZE,
             }],

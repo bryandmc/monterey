@@ -36,6 +36,8 @@ pub const DEFAULT_POOL: PoolId = PoolId(0);
 /// Configuration for a single fixed buffer pool tier.
 #[derive(Clone, Debug)]
 pub struct FixedPoolTier {
+    /// Human-readable name for this pool (used in log messages).
+    pub name: &'static str,
     /// Number of buffers in this pool.
     pub count: usize,
     /// Size of each buffer in bytes.
@@ -109,13 +111,15 @@ impl Default for BufferConfig {
         Self {
             pools: vec![
                 FixedPoolTier {
+                    name: "large",
                     count: 256,
                     buf_size: 128 * 1024,
-                }, // PoolId(0) — large
+                },
                 FixedPoolTier {
+                    name: "small",
                     count: 256,
                     buf_size: 4096,
-                }, // PoolId(1) — small
+                },
             ],
             alignment: 4096,
             ring_count: 256,

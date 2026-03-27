@@ -74,6 +74,7 @@ fn run_phase(huge_pages: HugePages, prefix: &'static str) -> Option<Vec<BenchRes
         core_count: 1,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 64,
                 buf_size: BUF_SIZE,
             }],

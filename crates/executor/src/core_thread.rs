@@ -80,6 +80,7 @@ pub fn core_main(
             config.buffers.alignment,
             config.buffers.huge_pages,
             index_offset,
+            tier.name,
         );
         if config.buffers.huge_pages == HugePages::Never {
             prefault_pool(&pool);

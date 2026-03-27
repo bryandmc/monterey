@@ -1371,6 +1371,7 @@ fn buffer_pool_exhaustion_waits() {
     let config = RuntimeConfig {
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 4,
                 buf_size: 4096,
             }],
@@ -1457,14 +1458,17 @@ fn multi_pool_three_tiers() {
         buffers: BufferConfig {
             pools: vec![
                 monterey::FixedPoolTier {
+                    name: "large",
                     count: 4,
                     buf_size: 128 * 1024,
                 }, // PoolId(0) — large
                 monterey::FixedPoolTier {
+                    name: "small",
                     count: 8,
                     buf_size: 4096,
                 }, // PoolId(1) — small
                 monterey::FixedPoolTier {
+                    name: "extra",
                     count: 2,
                     buf_size: 4096,
                 }, // PoolId(2) — extra
@@ -1511,10 +1515,12 @@ fn multi_pool_independent_exhaustion() {
         buffers: BufferConfig {
             pools: vec![
                 monterey::FixedPoolTier {
+                    name: "large",
                     count: 4,
                     buf_size: 8192,
                 },
                 monterey::FixedPoolTier {
+                    name: "small",
                     count: 2,
                     buf_size: 4096,
                 },
@@ -1550,10 +1556,12 @@ fn multi_pool_async_acquire_from() {
         buffers: BufferConfig {
             pools: vec![
                 monterey::FixedPoolTier {
+                    name: "large",
                     count: 4,
                     buf_size: 8192,
                 },
                 monterey::FixedPoolTier {
+                    name: "small",
                     count: 1,
                     buf_size: 4096,
                 },
@@ -1604,6 +1612,7 @@ fn single_pool_config() {
     let config = RuntimeConfig {
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 8,
                 buf_size: 16384,
             }],
@@ -3699,6 +3708,7 @@ fn buffer_channel_send_recv() {
         core_count: 2,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 16,
                 buf_size: 4096,
             }],
@@ -3777,6 +3787,7 @@ fn buffer_channel_return_to_pool() {
         core_count: 2,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 4,
                 buf_size: 4096,
             }],
@@ -4942,6 +4953,7 @@ fn lease_channel_send_recv() {
         core_count: 2,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 16,
                 buf_size: 4096,
             }],
@@ -5021,6 +5033,7 @@ fn lease_channel_auto_return_to_pool() {
         core_count: 2,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 4,
                 buf_size: 4096,
             }],
@@ -5102,6 +5115,7 @@ fn lease_channel_multiple_buffers() {
         core_count: 2,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 16,
                 buf_size: 4096,
             }],
@@ -5186,6 +5200,7 @@ fn lease_drop_without_into_local() {
         core_count: 2,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 4,
                 buf_size: 4096,
             }],
@@ -5259,6 +5274,7 @@ fn lease_channel_sender_drop_closes_receiver() {
         core_count: 2,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 4,
                 buf_size: 4096,
             }],
@@ -5335,6 +5351,7 @@ fn lease_channel_n_to_1_fan_in() {
         core_count: 4,
         buffers: BufferConfig {
             pools: vec![monterey::FixedPoolTier {
+                name: "test",
                 count: 32,
                 buf_size: 4096,
             }],

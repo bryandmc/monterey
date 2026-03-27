@@ -57,6 +57,8 @@ pub struct FixedBufferPool {
     buf_size: usize,
     /// Global index offset. Free stack stores indexes in `[offset..offset+count)`.
     index_offset: u16,
+    /// Human-readable name for log messages.
+    name: &'static str,
 }
 
 impl FixedBufferPool {
@@ -67,6 +69,7 @@ impl FixedBufferPool {
         alignment: usize,
         huge_pages: HugePages,
         index_offset: u16,
+        name: &'static str,
     ) -> Rc<RefCell<Self>> {
         let storage = if huge_pages == HugePages::Never {
             let buffers: Vec<_> = (0..count)
@@ -94,12 +97,18 @@ impl FixedBufferPool {
             free_stack,
             buf_size,
             index_offset,
+            name,
         }))
     }
 
     /// Convenience: acquire a `FixedBuf` from a shared waiting pool.
     pub fn acquire(pool: &SharedWaitingPool) -> Option<FixedBuf> {
         try_acquire_buf(pool)
+    }
+
+    /// Human-readable name for this pool.
+    pub fn name(&self) -> &'static str {
+        self.name
     }
 
     /// Check whether a buffer index belongs to this pool's range.
@@ -160,7 +169,7 @@ mod tests {
 
     fn make_pool(count: usize, buf_size: usize, offset: u16) -> SharedWaitingPool {
         let inner =
-            FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Never, offset);
+            FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Never, offset, "test");
         WaitingBufferPool::new(inner)
     }
 
@@ -221,7 +230,7 @@ mod tests {
 
     #[test]
     fn pool_mmap_auto_acquire_release() {
-        let inner = FixedBufferPool::new_shared_with_size(4, 4096, 4096, HugePages::Auto, 0);
+        let inner = FixedBufferPool::new_shared_with_size(4, 4096, 4096, HugePages::Auto, 0, "test");
         let pool = WaitingBufferPool::new(inner);
         assert_eq!(pool.borrow().capacity(), 4);
 
@@ -236,7 +245,7 @@ mod tests {
 
     #[test]
     fn pool_mmap_iovecs_contiguous() {
-        let inner = FixedBufferPool::new_shared_with_size(4, 8192, 4096, HugePages::Auto, 0);
+        let inner = FixedBufferPool::new_shared_with_size(4, 8192, 4096, HugePages::Auto, 0, "test");
         let iovecs = inner.borrow().as_iovecs();
         assert_eq!(iovecs.len(), 4);
 
@@ -254,7 +263,7 @@ mod tests {
         let count = 64;
         let buf_size = 4096;
         let inner =
-            FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Auto, 0);
+            FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Auto, 0, "test");
         let pool = WaitingBufferPool::new(inner.clone());
 
         assert_eq!(pool.borrow().capacity(), count);
