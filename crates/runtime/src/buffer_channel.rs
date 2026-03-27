@@ -16,7 +16,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use monterey_buffers::{BufferPool, FixedBuf, PoolId};
-use monterey_reactor::RING_FD_TABLE;
 
 use crate::spsc::{self, SpscReceiver, SpscSender};
 
@@ -289,12 +288,10 @@ impl BufferReceiver {
         // Try to clone the buffer slot from the origin ring.
         let (local_index, cloned) = if let Some(slot) = monterey_reactor::alloc_remote_slot() {
             let clone_result = monterey_reactor::with_reactor(|reactor| {
-                RING_FD_TABLE.with(|t| {
-                    let table_guard = t.borrow();
-                    let table = table_guard.as_ref().expect("buffer_channel: ring fd table");
-                    let src_ring_fd = table.get(meta.origin_core);
-                    reactor.clone_buffer_slot(src_ring_fd, meta.origin_index as u32, slot as u32)
-                })
+                let shared_ptr = monterey_executor::current_shared();
+                let shared = unsafe { &*shared_ptr };
+                let src_ring_fd = shared.ring_fd_table.get(meta.origin_core);
+                reactor.clone_buffer_slot(src_ring_fd, meta.origin_index as u32, slot as u32)
             });
             if clone_result.is_ok() {
                 (slot, true)

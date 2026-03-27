@@ -40,6 +40,7 @@ pub struct BufferLease {
     capacity: usize,
     origin_index: u16,
     origin_core: u16,
+    runtime_id: u8,
 }
 
 // SAFETY: BufferLease contains a raw pointer to kernel-pinned memory
@@ -59,10 +60,14 @@ impl BufferLease {
     /// Panics if called outside a monterey core thread.
     pub fn new(buf: FixedBuf) -> Self {
         let core_id = CORE_ID.with(|id| id.get());
-        debug_assert!(
-            !monterey_executor::return_inbox_for(core_id).is_null(),
-            "BufferLease::new: return inbox not initialized for core {core_id}"
-        );
+        let runtime_id = monterey_executor::current_runtime_id();
+        debug_assert!({
+            if let Some(shared) = monterey_executor::get_runtime(runtime_id) {
+                !shared.return_inboxes[core_id].load(std::sync::atomic::Ordering::Acquire).is_null()
+            } else {
+                false
+            }
+        }, "BufferLease::new: return inbox not initialized for core {core_id}");
 
         let detached = buf.detach();
         tracing::trace!(
@@ -78,6 +83,7 @@ impl BufferLease {
             capacity: detached.capacity,
             origin_index: detached.index,
             origin_core: core_id as u16,
+            runtime_id,
         }
     }
 
@@ -128,14 +134,10 @@ impl BufferLease {
     pub fn into_local(self) -> LocalLease {
         let (local_index, cloned) = if let Some(slot) = monterey_reactor::alloc_remote_slot() {
             let clone_result = monterey_reactor::with_reactor(|reactor| {
-                monterey_reactor::RING_FD_TABLE.with(|t| {
-                    let table_guard = t.borrow();
-                    let table = table_guard
-                        .as_ref()
-                        .expect("lease: ring fd table not installed");
-                    let src_ring_fd = table.get(self.origin_core as usize);
-                    reactor.clone_buffer_slot(src_ring_fd, self.origin_index as u32, slot as u32)
-                })
+                let shared_ptr = monterey_executor::current_shared();
+                let shared = unsafe { &*shared_ptr };
+                let src_ring_fd = shared.ring_fd_table.get(self.origin_core as usize);
+                reactor.clone_buffer_slot(src_ring_fd, self.origin_index as u32, slot as u32)
             });
             if clone_result.is_ok() {
                 tracing::trace!(
@@ -170,6 +172,7 @@ impl BufferLease {
             cloned,
             origin_index: self.origin_index,
             origin_core: self.origin_core,
+            runtime_id: self.runtime_id,
         };
 
         // Skip our Drop — LocalLease now owns the return responsibility.
@@ -180,9 +183,13 @@ impl BufferLease {
 
 impl Drop for BufferLease {
     fn drop(&mut self) {
-        // Re-read the inbox pointer from the global array to handle the case
+        // Re-read the inbox pointer from the runtime registry to handle the case
         // where the origin core has shut down and freed its inbox.
-        let inbox_ptr = monterey_executor::return_inbox_for(self.origin_core as usize);
+        let inbox_ptr = if let Some(shared) = monterey_executor::get_runtime(self.runtime_id) {
+            shared.return_inboxes[self.origin_core as usize].load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            std::ptr::null()
+        };
         if !inbox_ptr.is_null() {
             // SAFETY: pointer is valid — origin core hasn't torn down yet.
             unsafe { &*inbox_ptr }.push(self.origin_index);
@@ -219,6 +226,7 @@ pub struct LocalLease {
     cloned: bool,
     origin_index: u16,
     origin_core: u16,
+    runtime_id: u8,
 }
 
 // LocalLease is intentionally !Send — it has a local clone slot that's only
@@ -271,10 +279,13 @@ impl Drop for LocalLease {
             monterey_reactor::free_remote_slot(self.local_index);
         }
 
-        // Re-read the inbox pointer from the global array — the origin core
+        // Re-read the inbox pointer from the runtime registry — the origin core
         // may have already shut down and freed its inbox.
-        let inbox_ptr =
-            monterey_executor::return_inbox_for(self.origin_core as usize);
+        let inbox_ptr = if let Some(shared) = monterey_executor::get_runtime(self.runtime_id) {
+            shared.return_inboxes[self.origin_core as usize].load(std::sync::atomic::Ordering::Acquire)
+        } else {
+            std::ptr::null()
+        };
         if !inbox_ptr.is_null() {
             unsafe { &*inbox_ptr }.push(self.origin_index);
             tracing::trace!(

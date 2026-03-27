@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use monterey_reactor::{with_reactor_mut, RING_FD_TABLE};
+use monterey_reactor::with_reactor_mut;
 
 use crate::MsgType;
 
@@ -163,14 +163,10 @@ impl<T: Send + 'static> CrossSender<T> {
         }));
 
         with_reactor_mut(|reactor| {
-            RING_FD_TABLE.with(|t| {
-                let table_guard = t.borrow();
-                let table = table_guard
-                    .as_ref()
-                    .expect("cross_channel: ring fd table not set");
-                let target_fd = table.get(self.target_core);
-                reactor.send_msg(target_fd, MsgType::ChannelMessage as u32, envelope as u64);
-            });
+            let shared_ptr = monterey_executor::current_shared();
+            let shared = unsafe { &*shared_ptr };
+            let target_fd = shared.ring_fd_table.get(self.target_core);
+            reactor.send_msg(target_fd, MsgType::ChannelMessage as u32, envelope as u64);
         });
     }
 }
@@ -191,19 +187,18 @@ impl<T: Send + 'static> Drop for CrossSender<T> {
         // process shutdown), skip the close message. The inbox will be
         // cleaned up when the receiver drops.
         let _ = monterey_reactor::try_with_reactor_mut(|reactor| {
-            RING_FD_TABLE.with(|t| {
-                let table_guard = t.borrow();
-                if let Some(table) = table_guard.as_ref() {
-                    let target_fd = table.get(self.target_core);
-                    reactor.send_msg(target_fd, MsgType::ChannelClose as u32, close as u64);
-                } else {
-                    // Not on a monterey core — free the Rc locally.
-                    unsafe {
-                        let _ = Rc::from_raw(self.sender_rc as *const Inbox<T>);
-                        let _ = Box::from_raw(close);
-                    }
+            let shared_ptr = monterey_executor::current_shared();
+            if !shared_ptr.is_null() {
+                let shared = unsafe { &*shared_ptr };
+                let target_fd = shared.ring_fd_table.get(self.target_core);
+                reactor.send_msg(target_fd, MsgType::ChannelClose as u32, close as u64);
+            } else {
+                // Not on a monterey core — free the Rc locally.
+                unsafe {
+                    let _ = Rc::from_raw(self.sender_rc as *const Inbox<T>);
+                    let _ = Box::from_raw(close);
                 }
-            });
+            }
         });
     }
 }
@@ -350,14 +345,10 @@ impl<T: Send + 'static> CrossMpscSender<T> {
         }));
 
         with_reactor_mut(|reactor| {
-            RING_FD_TABLE.with(|t| {
-                let table_guard = t.borrow();
-                let table = table_guard
-                    .as_ref()
-                    .expect("cross_channel_mpsc: ring fd table not set");
-                let target_fd = table.get(self.target_core);
-                reactor.send_msg(target_fd, MsgType::ChannelMessage as u32, envelope as u64);
-            });
+            let shared_ptr = monterey_executor::current_shared();
+            let shared = unsafe { &*shared_ptr };
+            let target_fd = shared.ring_fd_table.get(self.target_core);
+            reactor.send_msg(target_fd, MsgType::ChannelMessage as u32, envelope as u64);
         });
     }
 }
@@ -375,18 +366,17 @@ impl<T: Send + 'static> Drop for CrossMpscSender<T> {
             }));
 
             let _ = monterey_reactor::try_with_reactor_mut(|reactor| {
-                RING_FD_TABLE.with(|t| {
-                    let table_guard = t.borrow();
-                    if let Some(table) = table_guard.as_ref() {
-                        let target_fd = table.get(self.target_core);
-                        reactor.send_msg(target_fd, MsgType::ChannelClose as u32, close as u64);
-                    } else {
-                        unsafe {
-                            let _ = Rc::from_raw(self.sender_rc as *const Inbox<T>);
-                            let _ = Box::from_raw(close);
-                        }
+                let shared_ptr = monterey_executor::current_shared();
+                if !shared_ptr.is_null() {
+                    let shared = unsafe { &*shared_ptr };
+                    let target_fd = shared.ring_fd_table.get(self.target_core);
+                    reactor.send_msg(target_fd, MsgType::ChannelClose as u32, close as u64);
+                } else {
+                    unsafe {
+                        let _ = Rc::from_raw(self.sender_rc as *const Inbox<T>);
+                        let _ = Box::from_raw(close);
                     }
-                });
+                }
             });
         }
     }

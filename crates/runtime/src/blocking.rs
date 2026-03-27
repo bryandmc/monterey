@@ -14,7 +14,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
-use monterey_executor::{TaskId, EVENTFD_RAW, EXTERNAL_WAKES};
+use monterey_executor::{TaskId, EVENTFD_RAW};
 
 // ── Blocking thread pool ────────────────────────────────────────────────────
 
@@ -117,10 +117,10 @@ pub(crate) fn shutdown_pool() {
 struct BlockingState<T> {
     result: Option<T>,
     panic: Option<Box<dyn std::any::Any + Send>>,
-    /// Wake target captured at poll time: (core_id, task_id, eventfd_raw_fd).
+    /// Wake target captured at poll time: (runtime_id, core_id, task_id, eventfd_raw_fd).
     /// Using captured values ensures we signal the correct core's eventfd even
     /// if the global WAKE_EVENTFDS array is later overwritten by another runtime.
-    wake_target: Option<(usize, TaskId, i32)>,
+    wake_target: Option<(u8, usize, TaskId, i32)>,
 }
 
 /// A future that resolves to the result of a blocking closure run on an OS thread.
@@ -147,10 +147,11 @@ impl<T: Send + 'static> Future for BlockingJoinHandle<T> {
         // Capture the wake target from the current core's thread-local context.
         // Using the thread-local EVENTFD_RAW ensures we get THIS runtime's eventfd,
         // not one that was overwritten by another runtime sharing the same core_id.
+        let runtime_id = monterey_executor::current_runtime_id();
         let core_id = monterey_executor::CORE_ID.with(|id| id.get());
         let task_id_raw = monterey_executor::CURRENT_TASK_ID.with(|id| id.get());
         let eventfd_raw = EVENTFD_RAW.with(|f| f.get());
-        state.wake_target = Some((core_id, TaskId(task_id_raw), eventfd_raw));
+        state.wake_target = Some((runtime_id, core_id, TaskId(task_id_raw), eventfd_raw));
 
         Poll::Pending
     }
@@ -206,9 +207,9 @@ where
         // Signal the correct core's eventfd using the captured wake target.
         // This bypasses the waker's do_wake → external_wake path, which would
         // look up WAKE_EVENTFDS[core_id] (potentially overwritten by another runtime).
-        if let Some((core_id, task_id, eventfd_raw)) = wake_target {
-            if let Some(queues) = EXTERNAL_WAKES.get() {
-                queues[core_id].lock().unwrap().push(task_id);
+        if let Some((runtime_id, core_id, task_id, eventfd_raw)) = wake_target {
+            if let Some(shared) = monterey_executor::get_runtime(runtime_id) {
+                shared.external_wakes[core_id].lock().unwrap().push(task_id);
             }
             if eventfd_raw >= 0 {
                 let val: u64 = 1;

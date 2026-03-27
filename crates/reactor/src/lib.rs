@@ -97,11 +97,8 @@ thread_local! {
     static CORE_CTX: Cell<*mut CoreContext> = const { Cell::new(std::ptr::null_mut()) };
 }
 
-thread_local! {
-    // Thread-local reference to the ring fd table (for cross-core messaging).
-    pub static RING_FD_TABLE: std::cell::RefCell<Option<std::sync::Arc<RingFdTable>>> =
-        const { std::cell::RefCell::new(None) };
-}
+// RING_FD_TABLE thread-local removed — ring fd table now lives in
+// RuntimeShared (monterey_executor::shared::RuntimeShared).
 
 // ── Install / Take ──────────────────────────────────────────────────────────
 

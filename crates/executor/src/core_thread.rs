@@ -7,14 +7,12 @@ use monterey_buffers::{
     BufferConfig, BufferPool, FixedBufferPool, HugePages, ProvidedBufRing, ReturnInbox,
     WaitingBufferPool,
 };
-use monterey_reactor::{
-    install_core_context, take_core_context, CoreContext, RingConfig, RingFdTable, RING_FD_TABLE,
-};
+use monterey_reactor::{install_core_context, take_core_context, CoreContext, RingConfig};
 
 use monterey_reactor::FixedFd;
 
 use crate::executor::Executor;
-use crate::waker::WAKE_EVENTFDS;
+use crate::shared::RuntimeShared;
 use crate::{Scheduler, CORE_ID, CURRENT_EXECUTOR};
 
 thread_local! {
@@ -50,6 +48,8 @@ pub struct CoreConfig {
     /// Optional shared shutdown flag. When set to `true` by an external thread,
     /// the event loop initiates graceful shutdown. Used by `ClusterHandle::shutdown()`.
     pub shutdown_flag: Option<Arc<AtomicBool>>,
+    /// Per-runtime shared state (wake queues, ring fd table, return inboxes).
+    pub shared: Arc<RuntimeShared>,
 }
 
 /// Entry point for each core thread.
@@ -57,10 +57,10 @@ pub struct CoreConfig {
 /// Called by `Runtime::start()` on a freshly-spawned OS thread.
 pub fn core_main(
     config: CoreConfig,
-    ring_fd_table: Arc<RingFdTable>,
     init_barrier: Arc<Barrier>,
     abort: Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let shared = &config.shared;
     // 1. Pin to physical core.
     pin_to_core(config.physical_core);
 
@@ -145,26 +145,22 @@ pub fn core_main(
         .into_iter()
         .next()
         .unwrap();
-    // Store raw fd in the global array so external threads can signal this core.
-    if let Some(fds) = WAKE_EVENTFDS.get() {
-        fds[config.core_id].store(eventfd_raw, std::sync::atomic::Ordering::Release);
-    }
+    // Store raw fd in the shared state so other cores/threads can signal this core.
+    shared.eventfds[config.core_id].store(eventfd_raw, std::sync::atomic::Ordering::Release);
     // Store FixedFd and raw fd in thread-locals for the eventfd reader task.
     EVENTFD_FIXED.with(|f| f.set(Some(eventfd_fixed)));
     EVENTFD_RAW.with(|f| f.set(eventfd_raw));
 
     // 7. Publish our ring fd and wait for all cores to be ready.
-    ring_fd_table.publish(config.core_id, reactor.ring_fd());
+    shared.ring_fd_table.publish(config.core_id, reactor.ring_fd());
     init_barrier.wait();
 
     // If another thread failed to spawn, abort this core early.
     if abort.load(std::sync::atomic::Ordering::Acquire) {
         // Clean up: close eventfd, unregister buffers, drop reactor.
-        if let Some(fds) = WAKE_EVENTFDS.get() {
-            let raw = fds[config.core_id].swap(-1, std::sync::atomic::Ordering::Release);
-            if raw >= 0 {
-                unsafe { libc::close(raw) };
-            }
+        let raw = shared.eventfds[config.core_id].swap(-1, std::sync::atomic::Ordering::Release);
+        if raw >= 0 {
+            unsafe { libc::close(raw) };
         }
         let _ = reactor.unregister_buffers();
         let _ = reactor.unregister_buf_ring(provided_ring.group_id());
@@ -182,10 +178,10 @@ pub fn core_main(
     let ctx = Box::new(CoreContext::new(reactor, provided_ring, waiting_pools));
     let ctx_ptr = install_core_context(ctx);
 
-    // Also install ring fd table, core ID, and remote slot bitmap.
-    RING_FD_TABLE.with(|t| *t.borrow_mut() = Some(ring_fd_table));
+    // Install core ID, remote slot bitmap, and CURRENT_RUNTIME TLS.
     CORE_ID.with(|id| id.set(config.core_id));
     monterey_reactor::install_remote_slots(remote_slots_base);
+    crate::shared::CURRENT_RUNTIME.with(|r| r.set(&*config.shared as *const RuntimeShared));
 
     // Store shutdown flag pointer for request_shutdown().
     if let Some(ref flag) = config.shutdown_flag {
@@ -215,7 +211,7 @@ pub fn core_main(
     let total_bufs: usize = config.buffers.pools.iter().map(|t| t.count).sum();
     let return_inbox = Box::new(ReturnInbox::new(total_bufs));
     let return_inbox_ptr = Box::into_raw(return_inbox);
-    crate::waker::publish_return_inbox(config.core_id, return_inbox_ptr);
+    shared.return_inboxes[config.core_id].store(return_inbox_ptr, std::sync::atomic::Ordering::Release);
     let mut return_drain_buf: Vec<u16> = Vec::with_capacity(64);
     tracing::info!(
         core_id = config.core_id,
@@ -277,10 +273,10 @@ pub fn core_main(
             if reactor.eventfd_wake_pending {
                 reactor.eventfd_wake_pending = false;
                 // Drain wakes from the shared queue into the thread-local PENDING_WAKES.
-                crate::waker::drain_external_wakes(config.core_id);
+                crate::waker::drain_external_wakes(shared, config.core_id);
                 executor.drain_pending_wakes();
                 // Drain cross-core spawn payloads.
-                for sp in crate::waker::drain_external_spawns(config.core_id) {
+                for sp in crate::waker::drain_external_spawns(shared, config.core_id) {
                     let spawn_fn: Box<crate::executor::SpawnPayload> =
                         unsafe { Box::from_raw(sp.0 as *mut crate::executor::SpawnPayload) };
                     executor.spawn_in_queue((spawn_fn.make_future)(), spawn_fn.queue_id);
@@ -449,12 +445,10 @@ pub fn core_main(
         for index in return_drain_buf.drain(..) {
             monterey_reactor::release_to_pool_by_index(index);
         }
-        // Null the global pointer so future lease Drops see the core is gone.
+        // Null the shared pointer so future lease Drops see the core is gone.
         // The inbox memory is intentionally leaked (not Box::from_raw'd).
-        if let Some(inboxes) = crate::waker::RETURN_INBOXES.get() {
-            inboxes[config.core_id]
-                .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
-        }
+        shared.return_inboxes[config.core_id]
+            .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
     }
 
     // 2. Take the CoreContext back from TLS for controlled teardown.
@@ -482,21 +476,19 @@ pub fn core_main(
     drop(provided_ring); // ProvidedBufRing::drop → munmap
     drop(waiting_pools); // All WaitingBufferPool Rcs
 
-    // 7. Close the eventfd raw fd and reset the global slot.
+    // 7. Close the eventfd raw fd and reset the shared slot.
     let core_id = CORE_ID.with(|id| id.get());
-    if let Some(fds) = WAKE_EVENTFDS.get() {
-        let raw = fds[core_id].swap(-1, std::sync::atomic::Ordering::Release);
-        if raw >= 0 {
-            unsafe { libc::close(raw) };
-        }
+    let raw = shared.eventfds[core_id].swap(-1, std::sync::atomic::Ordering::Release);
+    if raw >= 0 {
+        unsafe { libc::close(raw) };
     }
 
     // 8. Clear remaining thread-locals and drain stale wake queues.
-    RING_FD_TABLE.with(|t| *t.borrow_mut() = None);
+    crate::shared::CURRENT_RUNTIME.with(|r| r.set(std::ptr::null()));
     SHUTDOWN_FLAG.with(|f| f.set(std::ptr::null()));
     // Drain any stale entries from the external wake queue to prevent
     // the next runtime on this core_id from seeing phantom task IDs.
-    crate::waker::drain_external_wakes(core_id);
+    crate::waker::drain_external_wakes(shared, core_id);
 }
 
 /// Request graceful shutdown of all runtime cores.
@@ -517,15 +509,11 @@ pub fn request_shutdown() {
     unsafe { &*ptr }.store(true, Ordering::Release);
 
     // Signal all core eventfds to wake blocked submit_and_wait calls.
-    if let Some(fds) = WAKE_EVENTFDS.get() {
-        for fd in fds.iter() {
-            let raw = fd.load(Ordering::Acquire);
-            if raw >= 0 {
-                let val: u64 = 1;
-                unsafe {
-                    libc::write(raw, &val as *const u64 as *const libc::c_void, 8);
-                }
-            }
+    let shared_ptr = crate::shared::current_shared();
+    if !shared_ptr.is_null() {
+        let shared = unsafe { &*shared_ptr };
+        for i in 0..shared.core_count {
+            shared.signal_eventfd(i);
         }
     }
 }

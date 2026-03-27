@@ -110,6 +110,8 @@ pub struct ClusterHandle {
     roles: HashMap<&'static str, RoleInfo>,
     /// Shared shutdown flag checked by the event loop on each core.
     shutdown_flag: Arc<AtomicBool>,
+    /// Per-runtime shared state (eventfds for shutdown signaling).
+    shared: Arc<monterey_executor::RuntimeShared>,
 }
 
 #[derive(Clone, Debug)]
@@ -141,16 +143,8 @@ impl ClusterHandle {
         self.shutdown_flag.store(true, Ordering::Release);
 
         // Signal each core's eventfd to unblock submit_and_wait.
-        if let Some(fds) = monterey_executor::WAKE_EVENTFDS.get() {
-            for i in 0..self.core_count {
-                let fd = fds[i].load(Ordering::Acquire);
-                if fd >= 0 {
-                    let val: u64 = 1;
-                    unsafe {
-                        libc::write(fd, &val as *const u64 as *const libc::c_void, 8);
-                    }
-                }
-            }
+        for i in 0..self.core_count {
+            self.shared.signal_eventfd(i);
         }
     }
 }
@@ -406,11 +400,10 @@ impl Cluster {
 
         // Build per-core configs. Each core gets its role's buffer/ring config
         // or falls back to the cluster defaults.
-        let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(total_cores));
+        let shared = Arc::new(monterey_executor::RuntimeShared::new(total_cores, 0));
+        let runtime_id = monterey_executor::register_runtime(shared.clone());
         let barrier = Arc::new(std::sync::Barrier::new(total_cores));
         let abort = Arc::new(AtomicBool::new(false));
-
-        monterey_executor::init_external_wake_arrays();
 
         let queue_configs = Arc::new(self.config.queues);
         let mut threads = Vec::with_capacity(total_cores);
@@ -434,7 +427,7 @@ impl Cluster {
         }
 
         for core_id in 0..total_cores {
-            let thread_rfd = Arc::clone(&ring_fd_table);
+            let thread_shared = Arc::clone(&shared);
             let thread_barrier = Arc::clone(&barrier);
             let thread_abort = Arc::clone(&abort);
             let buffers = per_core_buffers[core_id].clone();
@@ -468,6 +461,7 @@ impl Cluster {
                 },
                 init_fn: Some(init_fn),
                 shutdown_flag: Some(shutdown_flag),
+                shared: thread_shared,
             };
 
             match std::thread::Builder::new()
@@ -478,7 +472,6 @@ impl Cluster {
                 .spawn(move || {
                     monterey_executor::core_main(
                         core_cfg,
-                        thread_rfd,
                         thread_barrier,
                         thread_abort,
                     );
@@ -501,8 +494,12 @@ impl Cluster {
             core_count: total_cores,
             roles: role_map,
             shutdown_flag,
+            shared: shared.clone(),
         };
-        let join = RuntimeJoinHandle { threads };
+        let join = RuntimeJoinHandle {
+            threads,
+            runtime_id,
+        };
 
         Ok((handle, join))
     }

@@ -62,9 +62,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
-use monterey_executor::{core_main, CoreConfig, QueueScheduler, CURRENT_EXECUTOR};
+use monterey_executor::{
+    core_main, CoreConfig, QueueScheduler, RuntimeShared, CURRENT_EXECUTOR,
+};
 use monterey_reactor::with_reactor_mut;
-use monterey_reactor::RING_FD_TABLE;
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
@@ -224,14 +225,14 @@ pub enum MsgType {
 /// Panics if called outside a monterey runtime thread.
 pub fn send_to_core(core_id: usize, message: u64) {
     with_reactor_mut(|reactor| {
-        RING_FD_TABLE.with(|t| {
-            let table_guard = t.borrow();
-            let table = table_guard
-                .as_ref()
-                .expect("send_to_core: ring fd table not set");
-            let target_fd = table.get(core_id);
-            reactor.send_msg(target_fd, MsgType::AppMessage as u32, message);
-        });
+        let shared_ptr = monterey_executor::current_shared();
+        assert!(
+            !shared_ptr.is_null(),
+            "send_to_core: not on a monterey core thread"
+        );
+        let shared = unsafe { &*shared_ptr };
+        let target_fd = shared.ring_fd_table.get(core_id);
+        reactor.send_msg(target_fd, MsgType::AppMessage as u32, message);
     });
 }
 
@@ -269,14 +270,14 @@ pub fn send_typed<T: Send + 'static>(core_id: usize, message: T) {
     let ptr = Box::into_raw(Box::new(envelope)) as u64;
 
     with_reactor_mut(|reactor| {
-        RING_FD_TABLE.with(|t| {
-            let table_guard = t.borrow();
-            let table = table_guard
-                .as_ref()
-                .expect("send_typed: ring fd table not set");
-            let target_fd = table.get(core_id);
-            reactor.send_msg(target_fd, MsgType::TypedMessage as u32, ptr);
-        });
+        let shared_ptr = monterey_executor::current_shared();
+        assert!(
+            !shared_ptr.is_null(),
+            "send_typed: not on a monterey core thread"
+        );
+        let shared = unsafe { &*shared_ptr };
+        let target_fd = shared.ring_fd_table.get(core_id);
+        reactor.send_msg(target_fd, MsgType::TypedMessage as u32, ptr);
     });
 }
 
@@ -311,7 +312,12 @@ pub fn current_core_id() -> usize {
 ///
 /// Returns 1 if called outside a runtime thread (e.g., during startup).
 pub fn core_count() -> usize {
-    RING_FD_TABLE.with(|t| t.borrow().as_ref().map(|tbl| tbl.len()).unwrap_or(1))
+    let ptr = monterey_executor::current_shared();
+    if ptr.is_null() {
+        1
+    } else {
+        unsafe { (*ptr).core_count }
+    }
 }
 
 // ── Convenience entrypoints ───────────────────────────────────────────────────
@@ -413,7 +419,8 @@ impl Runtime {
     /// `RuntimeJoinHandle` to wait for all cores to exit.
     pub fn start(config: RuntimeConfig) -> io::Result<(RuntimeHandle, RuntimeJoinHandle)> {
         let core_count = config.core_count;
-        let ring_fd_table = Arc::new(monterey_reactor::RingFdTable::new(core_count));
+        let shared = Arc::new(RuntimeShared::new(core_count, 0));
+        let runtime_id = monterey_executor::register_runtime(shared.clone());
         let barrier = Arc::new(StdBarrier::new(core_count));
         // Abort flag: set if any thread fails to spawn. Threads check this
         // after the barrier and exit early, preventing a partial startup from
@@ -422,14 +429,11 @@ impl Runtime {
         // Shared shutdown flag so request_shutdown() works from within tasks.
         let shutdown_flag = Arc::new(AtomicBool::new(false));
 
-        // Initialize per-core external wake arrays (idempotent).
-        monterey_executor::init_external_wake_arrays();
-
         let queue_configs = Arc::new(config.queues);
         let mut threads = Vec::with_capacity(core_count);
 
         for core_id in 0..core_count {
-            let thread_rfd = Arc::clone(&ring_fd_table);
+            let thread_shared = Arc::clone(&shared);
             let thread_barrier = Arc::clone(&barrier);
             let thread_abort = Arc::clone(&abort);
             let ring = config.ring.clone();
@@ -466,12 +470,13 @@ impl Runtime {
                 },
                 init_fn: Some(init_fn),
                 shutdown_flag: Some(Arc::clone(&shutdown_flag)),
+                shared: thread_shared,
             };
 
             match thread::Builder::new()
                 .name(format!("monterey-core-{core_id}"))
                 .spawn(move || {
-                    core_main(core_cfg, thread_rfd, thread_barrier, thread_abort);
+                    core_main(core_cfg, thread_barrier, thread_abort);
                 }) {
                 Ok(thread) => threads.push(thread),
                 Err(e) => {
@@ -493,7 +498,10 @@ impl Runtime {
         }
 
         let handle = RuntimeHandle { core_count };
-        let join_handle = RuntimeJoinHandle { threads };
+        let join_handle = RuntimeJoinHandle {
+            threads,
+            runtime_id,
+        };
         Ok((handle, join_handle))
     }
 }
@@ -507,6 +515,7 @@ pub struct RuntimeHandle {
 /// Waits for all runtime core threads to exit.
 pub struct RuntimeJoinHandle {
     pub(crate) threads: Vec<thread::JoinHandle<()>>,
+    pub(crate) runtime_id: u8,
 }
 
 impl RuntimeJoinHandle {
@@ -518,6 +527,7 @@ impl RuntimeJoinHandle {
             t.join()
                 .map_err(|_| io::Error::other("monterey core thread panicked"))?;
         }
+        monterey_executor::deregister_runtime(self.runtime_id);
         blocking::shutdown_pool();
         Ok(())
     }

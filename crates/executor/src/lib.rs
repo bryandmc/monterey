@@ -12,6 +12,7 @@ pub mod join;
 pub mod queue;
 pub(crate) mod raw_task;
 pub mod scheduler;
+pub mod shared;
 pub mod spawn;
 pub mod spawn_on;
 pub mod task;
@@ -29,9 +30,13 @@ pub use scheduler::{FifoScheduler, QueueScheduler, Scheduler};
 pub use spawn::{spawn, spawn_on_queue, yield_if_needed, yield_now, JoinHandle};
 pub use spawn_on::{spawn_on, RemoteJoinHandle};
 pub use task::{TaskId, TaskState};
+pub use shared::{
+    current_runtime_id, current_shared, deregister_runtime, get_runtime, register_runtime,
+    RuntimeShared, CURRENT_RUNTIME,
+};
 pub use waker::{
-    create_waker, drain_external_wakes, init_external_wake_arrays, publish_return_inbox,
-    return_inbox_for, CURRENT_TASK_ID, EXTERNAL_WAKES, RETURN_INBOXES, WAKE_EVENTFDS,
+    create_waker, drain_cross_core_wakes, drain_external_spawns, drain_external_wakes,
+    external_spawn, external_wake, CURRENT_TASK_ID,
 };
 
 thread_local! {

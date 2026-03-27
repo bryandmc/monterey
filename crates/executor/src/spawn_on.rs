@@ -105,7 +105,11 @@ where
 
                 // Wake the spawning core's task via eventfd.
                 if let Some((home_core, task_id)) = wake_info {
-                    crate::waker::external_wake(home_core, crate::task::TaskId(task_id));
+                    let shared_ptr = crate::shared::current_shared();
+                    if !shared_ptr.is_null() {
+                        let shared = unsafe { &*shared_ptr };
+                        crate::waker::external_wake(shared, home_core, crate::task::TaskId(task_id));
+                    }
                 }
             }) as Pin<Box<dyn Future<Output = ()> + 'static>>
         }),
@@ -113,7 +117,10 @@ where
     }));
 
     // Send via eventfd instead of MSG_RING for lower latency.
-    crate::waker::external_spawn(core_id, crate::waker::SendPtr(payload as *mut u8));
+    let shared_ptr = crate::shared::current_shared();
+    assert!(!shared_ptr.is_null(), "spawn_on: not on a monterey core thread");
+    let shared = unsafe { &*shared_ptr };
+    crate::waker::external_spawn(shared, core_id, crate::waker::SendPtr(payload as *mut u8));
 
     RemoteJoinHandle { slot }
 }
