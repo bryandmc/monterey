@@ -12,9 +12,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use monterey::{
-    current_core_id, nvme_read, sleep, spawn, NvmeDevice, NvmeError,
-};
+use monterey::{current_core_id, nvme_read, sleep, spawn, NvmeDevice, NvmeError};
 
 fn main() -> std::io::Result<()> {
     let dev_path = PathBuf::from(

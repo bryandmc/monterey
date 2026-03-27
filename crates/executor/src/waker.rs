@@ -17,7 +17,6 @@ use std::task::{RawWaker, RawWakerVTable, Waker};
 use crate::task::TaskId;
 use crate::CORE_ID;
 
-
 // ── External wake support ────────────────────────────────────────────────────
 //
 // Allows non-monterey OS threads (e.g. spawn_blocking threads) to wake
@@ -35,7 +34,9 @@ pub static WAKE_EVENTFDS: OnceLock<Vec<std::sync::atomic::AtomicI32>> = OnceLock
 /// Per-core return inboxes for leased buffers. Each core creates its ReturnInbox
 /// during init and publishes a pointer here. Remote cores push buffer indices
 /// to return them; the owning core drains in the event loop.
-pub static RETURN_INBOXES: OnceLock<Vec<std::sync::atomic::AtomicPtr<monterey_buffers::ReturnInbox>>> = OnceLock::new();
+pub static RETURN_INBOXES: OnceLock<
+    Vec<std::sync::atomic::AtomicPtr<monterey_buffers::ReturnInbox>>,
+> = OnceLock::new();
 
 /// Per-core queue of task IDs pushed by external threads.
 pub static EXTERNAL_WAKES: OnceLock<Vec<Mutex<Vec<TaskId>>>> = OnceLock::new();
@@ -72,8 +73,7 @@ pub static CROSS_CORE_WAKES: OnceLock<Vec<Mutex<Vec<TaskId>>>> = OnceLock::new()
 
 /// Initialize cross-core wake arrays (called alongside init_external_wake_arrays).
 pub fn init_cross_core_wake_arrays() {
-    CROSS_CORE_WAKES
-        .get_or_init(|| (0..MAX_CORES).map(|_| Mutex::new(Vec::new())).collect());
+    CROSS_CORE_WAKES.get_or_init(|| (0..MAX_CORES).map(|_| Mutex::new(Vec::new())).collect());
 }
 
 /// Wake a task on a different monterey core.

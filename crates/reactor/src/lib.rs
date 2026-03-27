@@ -18,13 +18,13 @@ pub use chain::{submit_linked_chain, ChainError, ChainFuture, LinkedChain};
 pub use cqe::{
     decode_user_data, encode_user_data, CompletionSlab, OpType, RawCqe, SlotId, TimespecIdx,
 };
+pub use io::write_fixed;
 pub use io_uring::types::Timespec;
 pub use registered::{FixedFd, FixedFileTable};
 pub use ring::{
     instant_to_timespec, IoPollConfig, IoStrategy, NapiConfig, Reactor, RingConfig, RingFdTable,
     SqPollConfig,
 };
-pub use io::write_fixed;
 pub use submit::{check_io_result, submit_sqe, MultiCompletion, YieldOnCompletion};
 
 use std::cell::{Cell, UnsafeCell};
@@ -209,7 +209,10 @@ pub fn current_provided_ring() -> Rc<ProvidedBufRing> {
 pub fn waiting_pool(id: monterey_buffers::PoolId) -> SharedWaitingPool {
     CORE_CTX.with(|c| {
         let ptr = c.get();
-        assert!(!ptr.is_null(), "waiting_pool: not on a monterey core thread");
+        assert!(
+            !ptr.is_null(),
+            "waiting_pool: not on a monterey core thread"
+        );
         // SAFETY: single-threaded, ptr is valid.
         unsafe { (&(*ptr).waiting_pools)[id.0 as usize].clone() }
     })

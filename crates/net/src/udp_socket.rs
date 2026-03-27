@@ -236,7 +236,13 @@ impl UdpSocket {
 
     /// Enable or disable `SO_BROADCAST`.
     pub async fn set_broadcast(&self, on: bool) -> io::Result<()> {
-        set_int_sockopt(self.fd, libc::SOL_SOCKET, libc::SO_BROADCAST, on as libc::c_int).await
+        set_int_sockopt(
+            self.fd,
+            libc::SOL_SOCKET,
+            libc::SO_BROADCAST,
+            on as libc::c_int,
+        )
+        .await
     }
 
     /// Get the `SO_BROADCAST` setting.
@@ -375,11 +381,7 @@ impl UdpSocket {
     /// Join an IPv6 multicast group.
     ///
     /// `interface` is the interface index (0 for default).
-    pub async fn join_multicast_v6(
-        &self,
-        multiaddr: Ipv6Addr,
-        interface: u32,
-    ) -> io::Result<()> {
+    pub async fn join_multicast_v6(&self, multiaddr: Ipv6Addr, interface: u32) -> io::Result<()> {
         let mreq = libc::ipv6_mreq {
             ipv6mr_multiaddr: libc::in6_addr {
                 s6_addr: multiaddr.octets(),
@@ -397,11 +399,7 @@ impl UdpSocket {
     }
 
     /// Leave an IPv6 multicast group.
-    pub async fn leave_multicast_v6(
-        &self,
-        multiaddr: Ipv6Addr,
-        interface: u32,
-    ) -> io::Result<()> {
+    pub async fn leave_multicast_v6(&self, multiaddr: Ipv6Addr, interface: u32) -> io::Result<()> {
         let mreq = libc::ipv6_mreq {
             ipv6mr_multiaddr: libc::in6_addr {
                 s6_addr: multiaddr.octets(),
@@ -450,7 +448,13 @@ impl UdpSocket {
 
     /// Set the kernel receive buffer size (`SO_RCVBUF`).
     pub async fn set_rcvbuf(&self, size: usize) -> io::Result<()> {
-        set_int_sockopt(self.fd, libc::SOL_SOCKET, libc::SO_RCVBUF, size as libc::c_int).await
+        set_int_sockopt(
+            self.fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            size as libc::c_int,
+        )
+        .await
     }
 
     /// Get the kernel receive buffer size.
@@ -462,7 +466,13 @@ impl UdpSocket {
 
     /// Set the kernel send buffer size (`SO_SNDBUF`).
     pub async fn set_sndbuf(&self, size: usize) -> io::Result<()> {
-        set_int_sockopt(self.fd, libc::SOL_SOCKET, libc::SO_SNDBUF, size as libc::c_int).await
+        set_int_sockopt(
+            self.fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            size as libc::c_int,
+        )
+        .await
     }
 
     /// Get the kernel send buffer size.
@@ -589,11 +599,7 @@ async fn set_int_sockopt(
 }
 
 /// Get an integer socket option via io_uring (SOL_SOCKET level only).
-async fn get_int_sockopt(
-    fd: FixedFd,
-    level: i32,
-    optname: i32,
-) -> io::Result<libc::c_int> {
+async fn get_int_sockopt(fd: FixedFd, level: i32, optname: i32) -> io::Result<libc::c_int> {
     let mut value: libc::c_int = 0;
     crate::getsockopt(
         fd,

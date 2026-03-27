@@ -69,9 +69,8 @@ pub use shutdown::{close, shutdown, Shutdown};
 pub use stream::TcpStream;
 pub use tcp::{getsockopt, setsockopt, tcp_connect, tcp_listen, tcp_listen_reuseport};
 pub use udp::{
-    recv_from, recv_msg_multi, send_to, send_to_zc, peek_from,
-    udp_bind, udp_bind_reuseaddr, udp_bind_reuseport, udp_connect,
-    Datagram, RecvMsgStream,
+    peek_from, recv_from, recv_msg_multi, send_to, send_to_zc, udp_bind, udp_bind_reuseaddr,
+    udp_bind_reuseport, udp_connect, Datagram, RecvMsgStream,
 };
 pub use udp_socket::UdpSocket;
 pub use unix::{unix_connect, unix_listen, UnixListener, UnixStream};

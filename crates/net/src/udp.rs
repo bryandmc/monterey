@@ -336,8 +336,7 @@ impl std::ops::Deref for Datagram {
 ///
 /// Cancelled automatically on drop.
 pub fn recv_msg_multi(fd: FixedFd, buf_group: u16) -> RecvMsgStream {
-    let (msg_idx, msg_ptr) =
-        MSG_POOL.with(|p| p.borrow_mut().alloc_recvmsg_template());
+    let (msg_idx, msg_ptr) = MSG_POOL.with(|p| p.borrow_mut().alloc_recvmsg_template());
 
     let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
@@ -387,7 +386,9 @@ impl RecvMsgStream {
                         let buf_more = raw.flags & IORING_CQE_F_BUF_MORE != 0;
                         let ring = monterey_reactor::current_provided_ring();
                         // Construct and immediately drop to return buffer to ring.
-                        drop(monterey_buffers::ProvidedBufRef::from_cqe_inc(ring, 0, buf_id, buf_more));
+                        drop(monterey_buffers::ProvidedBufRef::from_cqe_inc(
+                            ring, 0, buf_id, buf_more,
+                        ));
                     }
                     return Poll::Ready(Some(Err(io::Error::from_raw_os_error(-raw.result))));
                 }
@@ -415,20 +416,16 @@ impl RecvMsgStream {
                         // Parse the source address directly from name_data.
                         let addr = parse_name_data(name_data);
                         match addr {
-                            Ok(peer) => {
-                                Poll::Ready(Some(Ok(Datagram {
-                                    buf: buf_ref,
-                                    payload_offset: RECVMSG_PAYLOAD_OFFSET as u16,
-                                    payload_len: payload_len as u16,
-                                    addr: peer,
-                                })))
-                            }
+                            Ok(peer) => Poll::Ready(Some(Ok(Datagram {
+                                buf: buf_ref,
+                                payload_offset: RECVMSG_PAYLOAD_OFFSET as u16,
+                                payload_len: payload_len as u16,
+                                addr: peer,
+                            }))),
                             Err(e) => Poll::Ready(Some(Err(e))),
                         }
                     }
-                    Err(()) => Poll::Ready(Some(Err(io::Error::from(
-                        io::ErrorKind::InvalidData,
-                    )))),
+                    Err(()) => Poll::Ready(Some(Err(io::Error::from(io::ErrorKind::InvalidData)))),
                 }
             }
             Poll::Ready(None) => Poll::Ready(None),

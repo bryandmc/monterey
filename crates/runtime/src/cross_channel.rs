@@ -94,7 +94,6 @@ unsafe fn drop_data<T>(data: *mut u8) {
     let _ = Box::from_raw(data as *mut T);
 }
 
-
 unsafe fn close_inbox<T: Send + 'static>(inbox: *const ()) {
     let inbox = &*(inbox as *const Inbox<T>);
     inbox.close();
@@ -112,7 +111,9 @@ unsafe fn drop_rc_inbox<T: Send + 'static>(rc_ptr: *const ()) {
 /// The sender can be moved to any other core via `spawn_on` or similar.
 ///
 /// `receiver_core` is the core ID where the receiver will live.
-pub fn cross_channel<T: Send + 'static>(receiver_core: usize) -> (CrossSender<T>, CrossReceiver<T>) {
+pub fn cross_channel<T: Send + 'static>(
+    receiver_core: usize,
+) -> (CrossSender<T>, CrossReceiver<T>) {
     let inbox = Rc::new(Inbox::<T>::new());
 
     // Clone Rc for the sender — sender holds it as a raw pointer to prevent
@@ -164,7 +165,9 @@ impl<T: Send + 'static> CrossSender<T> {
         with_reactor_mut(|reactor| {
             RING_FD_TABLE.with(|t| {
                 let table_guard = t.borrow();
-                let table = table_guard.as_ref().expect("cross_channel: ring fd table not set");
+                let table = table_guard
+                    .as_ref()
+                    .expect("cross_channel: ring fd table not set");
                 let target_fd = table.get(self.target_core);
                 reactor.send_msg(target_fd, MsgType::ChannelMessage as u32, envelope as u64);
             });
@@ -239,9 +242,7 @@ impl<T: Send + 'static> Drop for CrossReceiver<T> {
     fn drop(&mut self) {
         self.inbox.alive.set(false);
         // Drain any remaining values.
-        unsafe {
-            while self.inbox.pop().is_some() {}
-        }
+        unsafe { while self.inbox.pop().is_some() {} }
     }
 }
 
@@ -378,11 +379,7 @@ impl<T: Send + 'static> Drop for CrossMpscSender<T> {
                     let table_guard = t.borrow();
                     if let Some(table) = table_guard.as_ref() {
                         let target_fd = table.get(self.target_core);
-                        reactor.send_msg(
-                            target_fd,
-                            MsgType::ChannelClose as u32,
-                            close as u64,
-                        );
+                        reactor.send_msg(target_fd, MsgType::ChannelClose as u32, close as u64);
                     } else {
                         unsafe {
                             let _ = Rc::from_raw(self.sender_rc as *const Inbox<T>);

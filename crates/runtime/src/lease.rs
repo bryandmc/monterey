@@ -129,46 +129,41 @@ impl BufferLease {
     /// still works for read access but `fixed_index()` returns the origin
     /// index (which may not be valid for local WRITE_FIXED).
     pub fn into_local(self) -> LocalLease {
-        let (local_index, cloned) =
-            if let Some(slot) = monterey_reactor::alloc_remote_slot() {
-                let clone_result = monterey_reactor::with_reactor(|reactor| {
-                    monterey_reactor::RING_FD_TABLE.with(|t| {
-                        let table_guard = t.borrow();
-                        let table = table_guard
-                            .as_ref()
-                            .expect("lease: ring fd table not installed");
-                        let src_ring_fd = table.get(self.origin_core as usize);
-                        reactor.clone_buffer_slot(
-                            src_ring_fd,
-                            self.origin_index as u32,
-                            slot as u32,
-                        )
-                    })
-                });
-                if clone_result.is_ok() {
-                    tracing::trace!(
-                        origin_core = self.origin_core,
-                        origin_index = self.origin_index,
-                        local_index = slot,
-                        "buffer cloned to local ring"
-                    );
-                    (slot, true)
-                } else {
-                    monterey_reactor::free_remote_slot(slot);
-                    tracing::warn!(
-                        origin_core = self.origin_core,
-                        origin_index = self.origin_index,
-                        "CLONE_BUFFERS failed, falling back to origin index"
-                    );
-                    (self.origin_index, false)
-                }
+        let (local_index, cloned) = if let Some(slot) = monterey_reactor::alloc_remote_slot() {
+            let clone_result = monterey_reactor::with_reactor(|reactor| {
+                monterey_reactor::RING_FD_TABLE.with(|t| {
+                    let table_guard = t.borrow();
+                    let table = table_guard
+                        .as_ref()
+                        .expect("lease: ring fd table not installed");
+                    let src_ring_fd = table.get(self.origin_core as usize);
+                    reactor.clone_buffer_slot(src_ring_fd, self.origin_index as u32, slot as u32)
+                })
+            });
+            if clone_result.is_ok() {
+                tracing::trace!(
+                    origin_core = self.origin_core,
+                    origin_index = self.origin_index,
+                    local_index = slot,
+                    "buffer cloned to local ring"
+                );
+                (slot, true)
             } else {
+                monterey_reactor::free_remote_slot(slot);
                 tracing::warn!(
                     origin_core = self.origin_core,
-                    "no free remote slots for CLONE_BUFFERS"
+                    origin_index = self.origin_index,
+                    "CLONE_BUFFERS failed, falling back to origin index"
                 );
                 (self.origin_index, false)
-            };
+            }
+        } else {
+            tracing::warn!(
+                origin_core = self.origin_core,
+                "no free remote slots for CLONE_BUFFERS"
+            );
+            (self.origin_index, false)
+        };
 
         let local = LocalLease {
             ptr: self.ptr,

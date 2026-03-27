@@ -217,7 +217,11 @@ pub fn core_main(
     let return_inbox_ptr = Box::into_raw(return_inbox);
     crate::waker::publish_return_inbox(config.core_id, return_inbox_ptr);
     let mut return_drain_buf: Vec<u16> = Vec::with_capacity(64);
-    tracing::info!(core_id = config.core_id, capacity = total_bufs, "return inbox initialized");
+    tracing::info!(
+        core_id = config.core_id,
+        capacity = total_bufs,
+        "return inbox initialized"
+    );
 
     // Cache SQPOLL mode flag — constant for this core's lifetime.
     let is_sqpoll = {
@@ -236,7 +240,9 @@ pub fn core_main(
         let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
         reactor.submit_eventfd_wake_read(eventfd_fixed, &mut eventfd_wake_buf);
         // Flush immediately so the eventfd read is in-flight before the loop starts.
-        reactor.submit().expect("initial eventfd read submit failed");
+        reactor
+            .submit()
+            .expect("initial eventfd read submit failed");
     }
 
     // Persistent idle timer for cluster mode: a single in-flight TIMEOUT SQE
@@ -438,7 +444,8 @@ pub fn core_main(
         }
         // Clear the global pointer before freeing.
         if let Some(inboxes) = crate::waker::RETURN_INBOXES.get() {
-            inboxes[config.core_id].store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+            inboxes[config.core_id]
+                .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
         }
         // SAFETY: we created this via Box::into_raw above and no one else holds it.
         drop(unsafe { Box::from_raw(return_inbox_ptr) });
@@ -635,7 +642,12 @@ impl IdleTimer {
         let ts = monterey_reactor::instant_to_timespec(deadline);
         let waker = std::task::Waker::noop();
         let (user_data, slot_id, ts_idx) = reactor.submit_timeout(ts, &waker);
-        Self { user_data, slot_id, ts_idx, interval }
+        Self {
+            user_data,
+            slot_id,
+            ts_idx,
+            interval,
+        }
     }
 
     /// Check if the timer fired. If so, rearm it and return true.

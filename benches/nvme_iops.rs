@@ -50,7 +50,10 @@ fn main() {
     let config = RuntimeConfig {
         core_count: 1,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 256, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 256,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             ..BufferConfig::default()
         },

@@ -107,8 +107,10 @@ where
     let ptr = RawTask::allocate(wrapper, queue.0, Waker::noop().clone());
 
     SPAWN_QUEUE.with(|q| {
-        q.borrow_mut()
-            .push(crate::SpawnEntry { ptr, queue_id: queue.0 });
+        q.borrow_mut().push(crate::SpawnEntry {
+            ptr,
+            queue_id: queue.0,
+        });
     });
 
     handle

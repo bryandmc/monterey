@@ -433,8 +433,7 @@ pub async fn read_buf_n(
 /// To write the full buffer capacity, use [`write_buf_n`] with
 /// `buf.capacity() as u32`.
 pub async fn write_buf(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Result<usize> {
-    monterey_reactor::write_fixed(fd, buf.as_ptr(), buf.len() as u32, buf.index(), offset)
-        .await
+    monterey_reactor::write_fixed(fd, buf.as_ptr(), buf.len() as u32, buf.index(), offset).await
 }
 
 /// Buffered read with automatic buffer acquisition (main ring).

@@ -251,13 +251,16 @@ macro_rules! __select_codegen {
 
         ::core::future::poll_fn(|_cx| {
             let mut _pending = 0u32;
-            { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
+            {
+                $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+            }
             if _pending == 0 {
                 #[allow(unreachable_code)]
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -279,9 +282,13 @@ macro_rules! __select_codegen {
             let mut _pending = 0u32;
             for _i in 0..2u32 {
                 match _start.wrapping_add(_i) % 2 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -289,7 +296,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -315,10 +323,16 @@ macro_rules! __select_codegen {
             let mut _pending = 0u32;
             for _i in 0..3u32 {
                 match _start.wrapping_add(_i) % 3 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    2 => { $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -326,7 +340,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -356,11 +371,19 @@ macro_rules! __select_codegen {
             let mut _pending = 0u32;
             for _i in 0..4u32 {
                 match _start.wrapping_add(_i) % 4 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    2 => { $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2); }
-                    3 => { $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -368,7 +391,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -402,12 +426,22 @@ macro_rules! __select_codegen {
             let mut _pending = 0u32;
             for _i in 0..5u32 {
                 match _start.wrapping_add(_i) % 5 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    2 => { $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2); }
-                    3 => { $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3); }
-                    4 => { $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    4 => {
+                        $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -415,7 +449,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -453,13 +488,25 @@ macro_rules! __select_codegen {
             let mut _pending = 0u32;
             for _i in 0..6u32 {
                 match _start.wrapping_add(_i) % 6 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    2 => { $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2); }
-                    3 => { $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3); }
-                    4 => { $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4); }
-                    5 => { $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    4 => {
+                        $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4);
+                    }
+                    5 => {
+                        $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -467,7 +514,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -509,14 +557,28 @@ macro_rules! __select_codegen {
             let mut _pending = 0u32;
             for _i in 0..7u32 {
                 match _start.wrapping_add(_i) % 7 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    2 => { $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2); }
-                    3 => { $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3); }
-                    4 => { $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4); }
-                    5 => { $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5); }
-                    6 => { $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    4 => {
+                        $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4);
+                    }
+                    5 => {
+                        $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5);
+                    }
+                    6 => {
+                        $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -524,7 +586,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -570,15 +633,31 @@ macro_rules! __select_codegen {
             let mut _pending = 0u32;
             for _i in 0..8u32 {
                 match _start.wrapping_add(_i) % 8 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    2 => { $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2); }
-                    3 => { $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3); }
-                    4 => { $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4); }
-                    5 => { $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5); }
-                    6 => { $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6); }
-                    7 => { $crate::__select_arm!(_cx, _sd7, _pending, _sf7, $c7, $p7, $b7); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    4 => {
+                        $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4);
+                    }
+                    5 => {
+                        $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5);
+                    }
+                    6 => {
+                        $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6);
+                    }
+                    7 => {
+                        $crate::__select_arm!(_cx, _sd7, _pending, _sf7, $c7, $p7, $b7);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -586,7 +665,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -603,9 +683,15 @@ macro_rules! __select_codegen {
         { $p7:pat, $f7:expr, $c7:expr, $b7:expr }
         { $p8:pat, $f8:expr, $c8:expr, $b8:expr }
     ) => {{
-        let mut _sf0 = $f0; let mut _sf1 = $f1; let mut _sf2 = $f2;
-        let mut _sf3 = $f3; let mut _sf4 = $f4; let mut _sf5 = $f5;
-        let mut _sf6 = $f6; let mut _sf7 = $f7; let mut _sf8 = $f8;
+        let mut _sf0 = $f0;
+        let mut _sf1 = $f1;
+        let mut _sf2 = $f2;
+        let mut _sf3 = $f3;
+        let mut _sf4 = $f4;
+        let mut _sf5 = $f5;
+        let mut _sf6 = $f6;
+        let mut _sf7 = $f7;
+        let mut _sf8 = $f8;
         let mut _sf0 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf0) };
         let mut _sf1 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf1) };
         let mut _sf2 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf2) };
@@ -615,25 +701,49 @@ macro_rules! __select_codegen {
         let mut _sf6 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf6) };
         let mut _sf7 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf7) };
         let mut _sf8 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf8) };
-        let mut _sd0 = false; let mut _sd1 = false; let mut _sd2 = false;
-        let mut _sd3 = false; let mut _sd4 = false; let mut _sd5 = false;
-        let mut _sd6 = false; let mut _sd7 = false; let mut _sd8 = false;
+        let mut _sd0 = false;
+        let mut _sd1 = false;
+        let mut _sd2 = false;
+        let mut _sd3 = false;
+        let mut _sd4 = false;
+        let mut _sd5 = false;
+        let mut _sd6 = false;
+        let mut _sd7 = false;
+        let mut _sd8 = false;
 
         ::core::future::poll_fn(|_cx| {
             let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..9u32 {
                 match _start.wrapping_add(_i) % 9 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    2 => { $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2); }
-                    3 => { $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3); }
-                    4 => { $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4); }
-                    5 => { $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5); }
-                    6 => { $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6); }
-                    7 => { $crate::__select_arm!(_cx, _sd7, _pending, _sf7, $c7, $p7, $b7); }
-                    8 => { $crate::__select_arm!(_cx, _sd8, _pending, _sf8, $c8, $p8, $b8); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    4 => {
+                        $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4);
+                    }
+                    5 => {
+                        $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5);
+                    }
+                    6 => {
+                        $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6);
+                    }
+                    7 => {
+                        $crate::__select_arm!(_cx, _sd7, _pending, _sf7, $c7, $p7, $b7);
+                    }
+                    8 => {
+                        $crate::__select_arm!(_cx, _sd8, _pending, _sf8, $c8, $p8, $b8);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -641,7 +751,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -659,9 +770,15 @@ macro_rules! __select_codegen {
         { $p8:pat, $f8:expr, $c8:expr, $b8:expr }
         { $p9:pat, $f9:expr, $c9:expr, $b9:expr }
     ) => {{
-        let mut _sf0 = $f0; let mut _sf1 = $f1; let mut _sf2 = $f2;
-        let mut _sf3 = $f3; let mut _sf4 = $f4; let mut _sf5 = $f5;
-        let mut _sf6 = $f6; let mut _sf7 = $f7; let mut _sf8 = $f8;
+        let mut _sf0 = $f0;
+        let mut _sf1 = $f1;
+        let mut _sf2 = $f2;
+        let mut _sf3 = $f3;
+        let mut _sf4 = $f4;
+        let mut _sf5 = $f5;
+        let mut _sf6 = $f6;
+        let mut _sf7 = $f7;
+        let mut _sf8 = $f8;
         let mut _sf9 = $f9;
         let mut _sf0 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf0) };
         let mut _sf1 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf1) };
@@ -673,9 +790,15 @@ macro_rules! __select_codegen {
         let mut _sf7 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf7) };
         let mut _sf8 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf8) };
         let mut _sf9 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf9) };
-        let mut _sd0 = false; let mut _sd1 = false; let mut _sd2 = false;
-        let mut _sd3 = false; let mut _sd4 = false; let mut _sd5 = false;
-        let mut _sd6 = false; let mut _sd7 = false; let mut _sd8 = false;
+        let mut _sd0 = false;
+        let mut _sd1 = false;
+        let mut _sd2 = false;
+        let mut _sd3 = false;
+        let mut _sd4 = false;
+        let mut _sd5 = false;
+        let mut _sd6 = false;
+        let mut _sd7 = false;
+        let mut _sd8 = false;
         let mut _sd9 = false;
 
         ::core::future::poll_fn(|_cx| {
@@ -683,17 +806,37 @@ macro_rules! __select_codegen {
             let mut _pending = 0u32;
             for _i in 0..10u32 {
                 match _start.wrapping_add(_i) % 10 {
-                    0 => { $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0); }
-                    1 => { $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1); }
-                    2 => { $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2); }
-                    3 => { $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3); }
-                    4 => { $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4); }
-                    5 => { $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5); }
-                    6 => { $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6); }
-                    7 => { $crate::__select_arm!(_cx, _sd7, _pending, _sf7, $c7, $p7, $b7); }
-                    8 => { $crate::__select_arm!(_cx, _sd8, _pending, _sf8, $c8, $p8, $b8); }
-                    9 => { $crate::__select_arm!(_cx, _sd9, _pending, _sf9, $c9, $p9, $b9); }
-                    _ => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    4 => {
+                        $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4);
+                    }
+                    5 => {
+                        $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5);
+                    }
+                    6 => {
+                        $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6);
+                    }
+                    7 => {
+                        $crate::__select_arm!(_cx, _sd7, _pending, _sf7, $c7, $p7, $b7);
+                    }
+                    8 => {
+                        $crate::__select_arm!(_cx, _sd8, _pending, _sf8, $c8, $p8, $b8);
+                    }
+                    9 => {
+                        $crate::__select_arm!(_cx, _sd9, _pending, _sf9, $c9, $p9, $b9);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -701,7 +844,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -720,10 +864,17 @@ macro_rules! __select_codegen {
         { $p9:pat, $f9:expr, $c9:expr, $b9:expr }
         { $p10:pat, $f10:expr, $c10:expr, $b10:expr }
     ) => {{
-        let mut _sf0 = $f0; let mut _sf1 = $f1; let mut _sf2 = $f2;
-        let mut _sf3 = $f3; let mut _sf4 = $f4; let mut _sf5 = $f5;
-        let mut _sf6 = $f6; let mut _sf7 = $f7; let mut _sf8 = $f8;
-        let mut _sf9 = $f9; let mut _sf10 = $f10;
+        let mut _sf0 = $f0;
+        let mut _sf1 = $f1;
+        let mut _sf2 = $f2;
+        let mut _sf3 = $f3;
+        let mut _sf4 = $f4;
+        let mut _sf5 = $f5;
+        let mut _sf6 = $f6;
+        let mut _sf7 = $f7;
+        let mut _sf8 = $f8;
+        let mut _sf9 = $f9;
+        let mut _sf10 = $f10;
         let mut _sf0 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf0) };
         let mut _sf1 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf1) };
         let mut _sf2 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf2) };
@@ -735,28 +886,57 @@ macro_rules! __select_codegen {
         let mut _sf8 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf8) };
         let mut _sf9 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf9) };
         let mut _sf10 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf10) };
-        let mut _sd0 = false; let mut _sd1 = false; let mut _sd2 = false;
-        let mut _sd3 = false; let mut _sd4 = false; let mut _sd5 = false;
-        let mut _sd6 = false; let mut _sd7 = false; let mut _sd8 = false;
-        let mut _sd9 = false; let mut _sd10 = false;
+        let mut _sd0 = false;
+        let mut _sd1 = false;
+        let mut _sd2 = false;
+        let mut _sd3 = false;
+        let mut _sd4 = false;
+        let mut _sd5 = false;
+        let mut _sd6 = false;
+        let mut _sd7 = false;
+        let mut _sd8 = false;
+        let mut _sd9 = false;
+        let mut _sd10 = false;
 
         ::core::future::poll_fn(|_cx| {
             let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..11u32 {
                 match _start.wrapping_add(_i) % 11 {
-                    0  => { $crate::__select_arm!(_cx, _sd0,  _pending, _sf0,  $c0,  $p0,  $b0);  }
-                    1  => { $crate::__select_arm!(_cx, _sd1,  _pending, _sf1,  $c1,  $p1,  $b1);  }
-                    2  => { $crate::__select_arm!(_cx, _sd2,  _pending, _sf2,  $c2,  $p2,  $b2);  }
-                    3  => { $crate::__select_arm!(_cx, _sd3,  _pending, _sf3,  $c3,  $p3,  $b3);  }
-                    4  => { $crate::__select_arm!(_cx, _sd4,  _pending, _sf4,  $c4,  $p4,  $b4);  }
-                    5  => { $crate::__select_arm!(_cx, _sd5,  _pending, _sf5,  $c5,  $p5,  $b5);  }
-                    6  => { $crate::__select_arm!(_cx, _sd6,  _pending, _sf6,  $c6,  $p6,  $b6);  }
-                    7  => { $crate::__select_arm!(_cx, _sd7,  _pending, _sf7,  $c7,  $p7,  $b7);  }
-                    8  => { $crate::__select_arm!(_cx, _sd8,  _pending, _sf8,  $c8,  $p8,  $b8);  }
-                    9  => { $crate::__select_arm!(_cx, _sd9,  _pending, _sf9,  $c9,  $p9,  $b9);  }
-                    10 => { $crate::__select_arm!(_cx, _sd10, _pending, _sf10, $c10, $p10, $b10); }
-                    _  => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    4 => {
+                        $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4);
+                    }
+                    5 => {
+                        $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5);
+                    }
+                    6 => {
+                        $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6);
+                    }
+                    7 => {
+                        $crate::__select_arm!(_cx, _sd7, _pending, _sf7, $c7, $p7, $b7);
+                    }
+                    8 => {
+                        $crate::__select_arm!(_cx, _sd8, _pending, _sf8, $c8, $p8, $b8);
+                    }
+                    9 => {
+                        $crate::__select_arm!(_cx, _sd9, _pending, _sf9, $c9, $p9, $b9);
+                    }
+                    10 => {
+                        $crate::__select_arm!(_cx, _sd10, _pending, _sf10, $c10, $p10, $b10);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -764,7 +944,8 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 
     // ════════════════════════════════════════════════════════════════════
@@ -784,10 +965,18 @@ macro_rules! __select_codegen {
         { $p10:pat, $f10:expr, $c10:expr, $b10:expr }
         { $p11:pat, $f11:expr, $c11:expr, $b11:expr }
     ) => {{
-        let mut _sf0 = $f0; let mut _sf1 = $f1; let mut _sf2 = $f2;
-        let mut _sf3 = $f3; let mut _sf4 = $f4; let mut _sf5 = $f5;
-        let mut _sf6 = $f6; let mut _sf7 = $f7; let mut _sf8 = $f8;
-        let mut _sf9 = $f9; let mut _sf10 = $f10; let mut _sf11 = $f11;
+        let mut _sf0 = $f0;
+        let mut _sf1 = $f1;
+        let mut _sf2 = $f2;
+        let mut _sf3 = $f3;
+        let mut _sf4 = $f4;
+        let mut _sf5 = $f5;
+        let mut _sf6 = $f6;
+        let mut _sf7 = $f7;
+        let mut _sf8 = $f8;
+        let mut _sf9 = $f9;
+        let mut _sf10 = $f10;
+        let mut _sf11 = $f11;
         let mut _sf0 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf0) };
         let mut _sf1 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf1) };
         let mut _sf2 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf2) };
@@ -800,29 +989,61 @@ macro_rules! __select_codegen {
         let mut _sf9 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf9) };
         let mut _sf10 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf10) };
         let mut _sf11 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf11) };
-        let mut _sd0 = false; let mut _sd1 = false; let mut _sd2 = false;
-        let mut _sd3 = false; let mut _sd4 = false; let mut _sd5 = false;
-        let mut _sd6 = false; let mut _sd7 = false; let mut _sd8 = false;
-        let mut _sd9 = false; let mut _sd10 = false; let mut _sd11 = false;
+        let mut _sd0 = false;
+        let mut _sd1 = false;
+        let mut _sd2 = false;
+        let mut _sd3 = false;
+        let mut _sd4 = false;
+        let mut _sd5 = false;
+        let mut _sd6 = false;
+        let mut _sd7 = false;
+        let mut _sd8 = false;
+        let mut _sd9 = false;
+        let mut _sd10 = false;
+        let mut _sd11 = false;
 
         ::core::future::poll_fn(|_cx| {
             let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..12u32 {
                 match _start.wrapping_add(_i) % 12 {
-                    0  => { $crate::__select_arm!(_cx, _sd0,  _pending, _sf0,  $c0,  $p0,  $b0);  }
-                    1  => { $crate::__select_arm!(_cx, _sd1,  _pending, _sf1,  $c1,  $p1,  $b1);  }
-                    2  => { $crate::__select_arm!(_cx, _sd2,  _pending, _sf2,  $c2,  $p2,  $b2);  }
-                    3  => { $crate::__select_arm!(_cx, _sd3,  _pending, _sf3,  $c3,  $p3,  $b3);  }
-                    4  => { $crate::__select_arm!(_cx, _sd4,  _pending, _sf4,  $c4,  $p4,  $b4);  }
-                    5  => { $crate::__select_arm!(_cx, _sd5,  _pending, _sf5,  $c5,  $p5,  $b5);  }
-                    6  => { $crate::__select_arm!(_cx, _sd6,  _pending, _sf6,  $c6,  $p6,  $b6);  }
-                    7  => { $crate::__select_arm!(_cx, _sd7,  _pending, _sf7,  $c7,  $p7,  $b7);  }
-                    8  => { $crate::__select_arm!(_cx, _sd8,  _pending, _sf8,  $c8,  $p8,  $b8);  }
-                    9  => { $crate::__select_arm!(_cx, _sd9,  _pending, _sf9,  $c9,  $p9,  $b9);  }
-                    10 => { $crate::__select_arm!(_cx, _sd10, _pending, _sf10, $c10, $p10, $b10); }
-                    11 => { $crate::__select_arm!(_cx, _sd11, _pending, _sf11, $c11, $p11, $b11); }
-                    _  => unsafe { ::core::hint::unreachable_unchecked() }
+                    0 => {
+                        $crate::__select_arm!(_cx, _sd0, _pending, _sf0, $c0, $p0, $b0);
+                    }
+                    1 => {
+                        $crate::__select_arm!(_cx, _sd1, _pending, _sf1, $c1, $p1, $b1);
+                    }
+                    2 => {
+                        $crate::__select_arm!(_cx, _sd2, _pending, _sf2, $c2, $p2, $b2);
+                    }
+                    3 => {
+                        $crate::__select_arm!(_cx, _sd3, _pending, _sf3, $c3, $p3, $b3);
+                    }
+                    4 => {
+                        $crate::__select_arm!(_cx, _sd4, _pending, _sf4, $c4, $p4, $b4);
+                    }
+                    5 => {
+                        $crate::__select_arm!(_cx, _sd5, _pending, _sf5, $c5, $p5, $b5);
+                    }
+                    6 => {
+                        $crate::__select_arm!(_cx, _sd6, _pending, _sf6, $c6, $p6, $b6);
+                    }
+                    7 => {
+                        $crate::__select_arm!(_cx, _sd7, _pending, _sf7, $c7, $p7, $b7);
+                    }
+                    8 => {
+                        $crate::__select_arm!(_cx, _sd8, _pending, _sf8, $c8, $p8, $b8);
+                    }
+                    9 => {
+                        $crate::__select_arm!(_cx, _sd9, _pending, _sf9, $c9, $p9, $b9);
+                    }
+                    10 => {
+                        $crate::__select_arm!(_cx, _sd10, _pending, _sf10, $c10, $p10, $b10);
+                    }
+                    11 => {
+                        $crate::__select_arm!(_cx, _sd11, _pending, _sf11, $c11, $p11, $b11);
+                    }
+                    _ => unsafe { ::core::hint::unreachable_unchecked() },
                 }
             }
             if _pending == 0 {
@@ -830,6 +1051,7 @@ macro_rules! __select_codegen {
                 return ::core::task::Poll::Ready($else_body);
             }
             ::core::task::Poll::Pending
-        }).await
+        })
+        .await
     }};
 }

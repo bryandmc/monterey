@@ -25,7 +25,10 @@ use crate::tcp::close_fixed_fd_background;
 enum ReadState {
     Idle,
     /// Leftover data from a previous recv that didn't fit in the caller's buffer.
-    Buffered { data: ProvidedBufRef, offset: usize },
+    Buffered {
+        data: ProvidedBufRef,
+        offset: usize,
+    },
     /// In-flight recv_once future.
     Reading(Pin<Box<dyn Future<Output = io::Result<ProvidedBufRef>>>>),
 }
@@ -75,11 +78,7 @@ impl StreamInner {
 
     // ── AsyncRead impl ───────────────────────────────────────────────────
 
-    pub fn poll_read(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<usize>> {
+    pub fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
         loop {
             match &mut self.read_state {
                 ReadState::Buffered { data, offset } => {
@@ -138,11 +137,7 @@ impl StreamInner {
 
     // ── AsyncWrite impl ──────────────────────────────────────────────────
 
-    pub fn poll_write(
-        &mut self,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
+    pub fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         if matches!(self.write_state, WriteState::Idle) {
             let fd = self.fd;
             let data = buf.to_vec();

@@ -276,8 +276,7 @@ impl ClusterBuilder {
     /// (`.role()`) modes are used, or if neither mode is configured.
     pub fn build(self) -> Cluster {
         let has_roles = !self.roles.is_empty();
-        let has_homogeneous =
-            self.homogeneous_cores.is_some() || self.homogeneous_init.is_some();
+        let has_homogeneous = self.homogeneous_cores.is_some() || self.homogeneous_init.is_some();
 
         assert!(
             !(has_roles && has_homogeneous),
@@ -420,8 +419,14 @@ impl Cluster {
         let mut per_core_buffers: Vec<BufferConfig> = Vec::with_capacity(total_cores);
         let mut per_core_ring: Vec<RingConfig> = Vec::with_capacity(total_cores);
         for role in &self.config.roles {
-            let buf = role.buffers.clone().unwrap_or_else(|| self.config.buffers.clone());
-            let ring = role.ring.clone().unwrap_or_else(|| self.config.ring.clone());
+            let buf = role
+                .buffers
+                .clone()
+                .unwrap_or_else(|| self.config.buffers.clone());
+            let ring = role
+                .ring
+                .clone()
+                .unwrap_or_else(|| self.config.ring.clone());
             for _ in 0..role.core_count {
                 per_core_buffers.push(buf.clone());
                 per_core_ring.push(ring.clone());
@@ -466,9 +471,17 @@ impl Cluster {
             };
 
             match std::thread::Builder::new()
-                .name(format!("monterey-{}-{}", core_roles[core_id].ctx.role, core_roles[core_id].ctx.role_index))
+                .name(format!(
+                    "monterey-{}-{}",
+                    core_roles[core_id].ctx.role, core_roles[core_id].ctx.role_index
+                ))
                 .spawn(move || {
-                    monterey_executor::core_main(core_cfg, thread_rfd, thread_barrier, thread_abort);
+                    monterey_executor::core_main(
+                        core_cfg,
+                        thread_rfd,
+                        thread_barrier,
+                        thread_abort,
+                    );
                 }) {
                 Ok(thread) => threads.push(thread),
                 Err(e) => {

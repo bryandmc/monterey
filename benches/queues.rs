@@ -75,12 +75,7 @@ async fn bench_multi_queue_throughput() -> BenchResult {
     let q2 = TaskQueue::build("q2").shares(100).create();
     let q3 = TaskQueue::build("q3").shares(100).create();
 
-    let queues = [
-        monterey::DEFAULT_QUEUE,
-        q1.id(),
-        q2.id(),
-        q3.id(),
-    ];
+    let queues = [monterey::DEFAULT_QUEUE, q1.id(), q2.id(), q3.id()];
 
     // Warmup
     for i in 0..WARMUP {
@@ -207,18 +202,8 @@ async fn bench_weighted_fairness() -> (BenchResult, BenchResult) {
     }
     let light_elapsed = t0.elapsed(); // total from t0
 
-    let r1 = bench_result(
-        "fair_heavy_200",
-        "fairness",
-        fairness_tasks,
-        heavy_elapsed,
-    );
-    let r2 = bench_result(
-        "fair_light_100",
-        "fairness",
-        fairness_tasks,
-        light_elapsed,
-    );
+    let r1 = bench_result("fair_heavy_200", "fairness", fairness_tasks, heavy_elapsed);
+    let r2 = bench_result("fair_light_100", "fairness", fairness_tasks, light_elapsed);
 
     // Print ratio for clarity
     let ratio = light_elapsed.as_nanos() as f64 / heavy_elapsed.as_nanos().max(1) as f64;
@@ -273,11 +258,16 @@ async fn bench_budget_enforcement() -> (BenchResult, BenchResult) {
     let unlimited_elapsed = t0.elapsed();
 
     let r1 = bench_result("budget_32", "budget", budget_tasks, tight_elapsed);
-    let r2 = bench_result("budget_unlimited", "budget", budget_tasks, unlimited_elapsed);
+    let r2 = bench_result(
+        "budget_unlimited",
+        "budget",
+        budget_tasks,
+        unlimited_elapsed,
+    );
 
-    let overhead =
-        (tight_elapsed.as_nanos() as f64 / unlimited_elapsed.as_nanos().max(1) as f64 - 1.0)
-            * 100.0;
+    let overhead = (tight_elapsed.as_nanos() as f64 / unlimited_elapsed.as_nanos().max(1) as f64
+        - 1.0)
+        * 100.0;
     println!(
         "  budget overhead: {:.1}% (tight_32 vs unlimited)",
         overhead

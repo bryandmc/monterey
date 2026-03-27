@@ -299,7 +299,10 @@ fn run_phase(
     let mut cfg = config;
     cfg.core_count = 1;
     cfg.buffers = BufferConfig {
-        pools: vec![monterey::FixedPoolTier { count: 256, buf_size: 4096 }],
+        pools: vec![monterey::FixedPoolTier {
+            count: 256,
+            buf_size: 4096,
+        }],
         alignment: 4096,
         ..BufferConfig::default()
     };

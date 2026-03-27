@@ -16,9 +16,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use monterey::{
-    spawn, yield_now, XdpConfig, XdpPollMode, XdpRxStream, XdpSocket,
-};
+use monterey::{spawn, yield_now, XdpConfig, XdpPollMode, XdpRxStream, XdpSocket};
 
 fn main() -> std::io::Result<()> {
     let interface = std::env::args()

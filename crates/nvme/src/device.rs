@@ -39,12 +39,12 @@ impl NvmeDevice {
     /// Must be called from a monterey core thread (uses `waiting_pool()`).
     pub async fn open(path: &Path) -> Result<Self, NvmeError> {
         // Open the character device via io_uring IORING_OP_OPENAT.
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| NvmeError::KernelError(std::io::Error::new(
+        let path_str = path.to_str().ok_or_else(|| {
+            NvmeError::KernelError(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "NVMe device path is not valid UTF-8",
-            )))?;
+            ))
+        })?;
         let path_cstr = std::ffi::CString::new(path_str)
             .map_err(|e| NvmeError::KernelError(std::io::Error::other(e)))?;
 

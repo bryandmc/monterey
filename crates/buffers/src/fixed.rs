@@ -88,9 +88,7 @@ impl FixedBufferPool {
             }
         };
 
-        let free_stack = (index_offset..index_offset + count as u16)
-            .rev()
-            .collect();
+        let free_stack = (index_offset..index_offset + count as u16).rev().collect();
         Rc::new(RefCell::new(Self {
             storage,
             free_stack,
@@ -161,7 +159,8 @@ mod tests {
     use crate::WaitingBufferPool;
 
     fn make_pool(count: usize, buf_size: usize, offset: u16) -> SharedWaitingPool {
-        let inner = FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Never, offset);
+        let inner =
+            FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Never, offset);
         WaitingBufferPool::new(inner)
     }
 
@@ -254,7 +253,8 @@ mod tests {
     fn pool_auto_uses_mmap_storage() {
         let count = 64;
         let buf_size = 4096;
-        let inner = FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Auto, 0);
+        let inner =
+            FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Auto, 0);
         let pool = WaitingBufferPool::new(inner.clone());
 
         assert_eq!(pool.borrow().capacity(), count);

@@ -15,10 +15,10 @@ use monterey::{
     recv_bundle_once, recv_from, recv_msg_multi, recv_once, rename, rmdir, send, send_fixed,
     send_to, send_to_zc, send_typed, send_zc_report, setsockopt, shutdown, sleep, spawn_on_queue,
     splice, statx, tcp_connect, tcp_listen, timeout, try_acquire_buf, udp_bind, udp_bind_reuseaddr,
-    udp_bind_reuseport, udp_connect, unlink, waiting_pool, write_direct, write_provided,
-    writev, writev_direct, yield_now, BufferConfig, IoChain, IoPriority, NapiConfig, OpenFlags,
+    udp_bind_reuseport, udp_connect, unlink, waiting_pool, write_direct, write_provided, writev,
+    writev_direct, yield_now, BufferConfig, BufferPool, IoChain, IoPriority, NapiConfig, OpenFlags,
     RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags, SqPollConfig, StatxMask, TaskQueue,
-    UdpSocket, BufferPool, DEFAULT_POOL,
+    UdpSocket, DEFAULT_POOL,
 };
 
 /// Helper: start a 1-core runtime, run the given sync closure on core 0, then shut down.
@@ -1370,7 +1370,10 @@ fn buffer_pool_exhaustion_waits() {
 
     let config = RuntimeConfig {
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 4,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             ..BufferConfig::default()
         },
@@ -1453,9 +1456,18 @@ fn multi_pool_three_tiers() {
     let config = RuntimeConfig {
         buffers: BufferConfig {
             pools: vec![
-                monterey::FixedPoolTier { count: 4, buf_size: 128 * 1024 }, // PoolId(0) — large
-                monterey::FixedPoolTier { count: 8, buf_size: 4096 },       // PoolId(1) — small
-                monterey::FixedPoolTier { count: 2, buf_size: 4096 },       // PoolId(2) — extra
+                monterey::FixedPoolTier {
+                    count: 4,
+                    buf_size: 128 * 1024,
+                }, // PoolId(0) — large
+                monterey::FixedPoolTier {
+                    count: 8,
+                    buf_size: 4096,
+                }, // PoolId(1) — small
+                monterey::FixedPoolTier {
+                    count: 2,
+                    buf_size: 4096,
+                }, // PoolId(2) — extra
             ],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
@@ -1498,8 +1510,14 @@ fn multi_pool_independent_exhaustion() {
     let config = RuntimeConfig {
         buffers: BufferConfig {
             pools: vec![
-                monterey::FixedPoolTier { count: 4, buf_size: 8192 },
-                monterey::FixedPoolTier { count: 2, buf_size: 4096 },
+                monterey::FixedPoolTier {
+                    count: 4,
+                    buf_size: 8192,
+                },
+                monterey::FixedPoolTier {
+                    count: 2,
+                    buf_size: 4096,
+                },
             ],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
@@ -1512,7 +1530,10 @@ fn multi_pool_independent_exhaustion() {
         // Exhaust pool 1 (2 buffers).
         let _b1a = try_acquire_buf(&pool1).unwrap();
         let _b1b = try_acquire_buf(&pool1).unwrap();
-        assert!(try_acquire_buf(&pool1).is_none(), "pool 1 should be exhausted");
+        assert!(
+            try_acquire_buf(&pool1).is_none(),
+            "pool 1 should be exhausted"
+        );
 
         // Pool 0 is still fully available.
         let pool0 = waiting_pool(DEFAULT_POOL);
@@ -1528,8 +1549,14 @@ fn multi_pool_async_acquire_from() {
     let config = RuntimeConfig {
         buffers: BufferConfig {
             pools: vec![
-                monterey::FixedPoolTier { count: 4, buf_size: 8192 },
-                monterey::FixedPoolTier { count: 1, buf_size: 4096 },
+                monterey::FixedPoolTier {
+                    count: 4,
+                    buf_size: 8192,
+                },
+                monterey::FixedPoolTier {
+                    count: 1,
+                    buf_size: 4096,
+                },
             ],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
@@ -1564,7 +1591,10 @@ fn multi_pool_async_acquire_from() {
             _ = done_rx.recv() => true,
             _ = sleep(std::time::Duration::from_secs(2)) => false,
         };
-        assert!(result, "acquire_from(PoolId(1)) should have completed after release");
+        assert!(
+            result,
+            "acquire_from(PoolId(1)) should have completed after release"
+        );
     });
 }
 
@@ -1573,9 +1603,10 @@ fn multi_pool_async_acquire_from() {
 fn single_pool_config() {
     let config = RuntimeConfig {
         buffers: BufferConfig {
-            pools: vec![
-                monterey::FixedPoolTier { count: 8, buf_size: 16384 },
-            ],
+            pools: vec![monterey::FixedPoolTier {
+                count: 8,
+                buf_size: 16384,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()
@@ -1652,14 +1683,8 @@ fn task_queue_weighted_fairness() {
     use std::rc::Rc;
 
     run_async_test(|| async {
-        let heavy = TaskQueue::build("heavy")
-            .shares(200)
-            .budget(0)
-            .create();
-        let light = TaskQueue::build("light")
-            .shares(100)
-            .budget(0)
-            .create();
+        let heavy = TaskQueue::build("heavy").shares(200).budget(0).create();
+        let light = TaskQueue::build("light").shares(100).budget(0).create();
 
         let heavy_done = Rc::new(Cell::new(0u64));
         let light_done = Rc::new(Cell::new(0u64));
@@ -1933,8 +1958,13 @@ fn recv_bundle_once_basic() {
         // Give the sender time to deliver.
         sleep(Duration::from_millis(30)).await;
 
-        let bufs = recv_bundle_once(conn, 0).await.expect("recv_bundle_once failed");
-        assert!(!bufs.is_empty(), "expected at least one buffer from bundle recv");
+        let bufs = recv_bundle_once(conn, 0)
+            .await
+            .expect("recv_bundle_once failed");
+        assert!(
+            !bufs.is_empty(),
+            "expected at least one buffer from bundle recv"
+        );
 
         // Reconstruct the received data from all bundle buffers.
         let mut received = Vec::new();
@@ -2441,7 +2471,9 @@ fn udp_send_recv() {
             let client = udp_bind("127.0.0.1:0".parse().unwrap())
                 .await
                 .expect("client bind failed");
-            send_to(client, b"hello udp", addr).await.expect("send_to failed");
+            send_to(client, b"hello udp", addr)
+                .await
+                .expect("send_to failed");
             close(client).await.ok();
         });
 
@@ -2483,7 +2515,9 @@ fn udp_connected_send_recv() {
         assert_eq!(&buf[..n], b"connected msg");
 
         // Reply to client.
-        send_to(server, b"reply", peer).await.expect("send_to reply failed");
+        send_to(server, b"reply", peer)
+            .await
+            .expect("send_to reply failed");
 
         let reply = rx.recv().await.expect("channel recv failed");
         assert_eq!(&reply, b"reply");
@@ -2498,8 +2532,12 @@ fn udp_bind_reuseport_works() {
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
     run_async_test(move || async move {
-        let sock1 = udp_bind_reuseport(addr).await.expect("bind_reuseport 1 failed");
-        let sock2 = udp_bind_reuseport(addr).await.expect("bind_reuseport 2 failed");
+        let sock1 = udp_bind_reuseport(addr)
+            .await
+            .expect("bind_reuseport 1 failed");
+        let sock2 = udp_bind_reuseport(addr)
+            .await
+            .expect("bind_reuseport 2 failed");
 
         // Both bound successfully to the same address.
         close(sock1).await.ok();
@@ -2513,7 +2551,9 @@ fn udp_bind_reuseaddr_works() {
     let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
     run_async_test(move || async move {
-        let sock = udp_bind_reuseaddr(addr).await.expect("bind_reuseaddr failed");
+        let sock = udp_bind_reuseaddr(addr)
+            .await
+            .expect("bind_reuseaddr failed");
         close(sock).await.ok();
     });
 }
@@ -2557,7 +2597,9 @@ fn udp_peek_from() {
             let client = udp_bind("127.0.0.1:0".parse().unwrap())
                 .await
                 .expect("client bind failed");
-            send_to(client, b"peek me", addr).await.expect("send_to failed");
+            send_to(client, b"peek me", addr)
+                .await
+                .expect("send_to failed");
             close(client).await.ok();
         });
 
@@ -3007,7 +3049,10 @@ fn udp_multicast_send_recv_v4() {
         let (tx, mut rx) = bounded::<Vec<u8>>(1);
         monterey::spawn(async move {
             let mut buf = [0u8; 1500];
-            let (n, _peer) = receiver.recv_from(&mut buf).await.expect("recv_from failed");
+            let (n, _peer) = receiver
+                .recv_from(&mut buf)
+                .await
+                .expect("recv_from failed");
             tx.send(buf[..n].to_vec()).await.ok();
         });
 
@@ -3653,7 +3698,10 @@ fn buffer_channel_send_recv() {
     let config = RuntimeConfig {
         core_count: 2,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 16, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 16,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()
@@ -3728,7 +3776,10 @@ fn buffer_channel_return_to_pool() {
     let config = RuntimeConfig {
         core_count: 2,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 4,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()
@@ -3955,8 +4006,14 @@ fn incremental_buffer_concurrent_streams() {
         // Verify no cross-contamination.
         assert_eq!(data1.len(), 2048);
         assert_eq!(data2.len(), 2048);
-        assert!(data1.iter().all(|&b| b == 0xAA), "stream1 has corrupted data");
-        assert!(data2.iter().all(|&b| b == 0xBB), "stream2 has corrupted data");
+        assert!(
+            data1.iter().all(|&b| b == 0xAA),
+            "stream1 has corrupted data"
+        );
+        assert!(
+            data2.iter().all(|&b| b == 0xBB),
+            "stream2 has corrupted data"
+        );
 
         close(listener1).await.ok();
         close(listener2).await.ok();
@@ -4128,7 +4185,9 @@ fn incremental_buffer_exact_fill() {
             send(client, &fill).await.expect("send fill failed");
             sleep(Duration::from_millis(20)).await;
             // Second: a follow-up message that must land in a new buffer.
-            send(client, b"after-fill").await.expect("send after failed");
+            send(client, b"after-fill")
+                .await
+                .expect("send after failed");
             shutdown(client, Shutdown::Write).await.ok();
             sleep(Duration::from_millis(50)).await;
             close(client).await.ok();
@@ -4586,7 +4645,10 @@ fn concurrent_multishot_recv_two_streams() {
         // got which client by looking at the fill byte of the first message.
         let tag0 = data0[4]; // first non-sequence byte
         let tag1 = data1[4];
-        assert_ne!(tag0, tag1, "both streams have the same tag — test setup error");
+        assert_ne!(
+            tag0, tag1,
+            "both streams have the same tag — test setup error"
+        );
         assert!(
             (tag0 == 0xAA || tag0 == 0xBB) && (tag1 == 0xAA || tag1 == 0xBB),
             "unexpected tags: 0x{tag0:02X}, 0x{tag1:02X}"
@@ -4598,7 +4660,8 @@ fn concurrent_multishot_recv_two_streams() {
                 let chunk = &data[i * msg_size..(i + 1) * msg_size];
                 for (j, &b) in chunk[4..].iter().enumerate() {
                     assert_eq!(
-                        b, expected_tag,
+                        b,
+                        expected_tag,
                         "{label} msg {i} byte {}: 0x{b:02X} != 0x{expected_tag:02X} — \
                          cross-stream contamination!",
                         j + 4
@@ -4703,10 +4766,14 @@ fn concurrent_multishot_recv_stress_4_clients() {
 
             for seq in 0..(num_msgs as usize) {
                 let chunk = &data[seq * msg_size..(seq + 1) * msg_size];
-                assert_eq!(chunk[0], cid, "client {cid} msg {seq}: wrong client_id byte");
+                assert_eq!(
+                    chunk[0], cid,
+                    "client {cid} msg {seq}: wrong client_id byte"
+                );
                 for (j, &b) in chunk[5..].iter().enumerate() {
                     assert_eq!(
-                        b, expected_fill,
+                        b,
+                        expected_fill,
                         "client {cid} msg {seq} byte {}: 0x{b:02X} != 0x{expected_fill:02X} — \
                          cross-stream contamination!",
                         j + 5
@@ -4752,7 +4819,9 @@ fn concurrent_multishot_recv_non_incremental() {
                 let mut msg = vec![0xAAu8; msg_size];
                 msg[0..4].copy_from_slice(&seq.to_le_bytes());
                 send(c, &msg).await.expect("send A failed");
-                if seq % 3 == 0 { yield_now().await; }
+                if seq % 3 == 0 {
+                    yield_now().await;
+                }
             }
             shutdown(c, Shutdown::Write).await.ok();
             sleep(Duration::from_millis(100)).await;
@@ -4765,7 +4834,9 @@ fn concurrent_multishot_recv_non_incremental() {
                 let mut msg = vec![0xBBu8; msg_size];
                 msg[0..4].copy_from_slice(&seq.to_le_bytes());
                 send(c, &msg).await.expect("send B failed");
-                if seq % 3 == 0 { yield_now().await; }
+                if seq % 3 == 0 {
+                    yield_now().await;
+                }
             }
             shutdown(c, Shutdown::Write).await.ok();
             sleep(Duration::from_millis(100)).await;
@@ -4832,7 +4903,10 @@ fn concurrent_multishot_recv_non_incremental() {
 
         for (label, data, tag) in [("stream A", &data_a, tag_a), ("stream B", &data_b, tag_b)] {
             for i in 0..(num_msgs as usize) {
-                for (j, &b) in data[i * msg_size + 4..(i + 1) * msg_size].iter().enumerate() {
+                for (j, &b) in data[i * msg_size + 4..(i + 1) * msg_size]
+                    .iter()
+                    .enumerate()
+                {
                     assert_eq!(
                         b, tag,
                         "{label} msg {i} byte {}: 0x{b:02X} != 0x{tag:02X} — contamination (non-inc)!",
@@ -4867,7 +4941,10 @@ fn lease_channel_send_recv() {
     let config = RuntimeConfig {
         core_count: 2,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 16, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 16,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()
@@ -4943,7 +5020,10 @@ fn lease_channel_auto_return_to_pool() {
     let config = RuntimeConfig {
         core_count: 2,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 4,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()
@@ -5021,7 +5101,10 @@ fn lease_channel_multiple_buffers() {
     let config = RuntimeConfig {
         core_count: 2,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 16, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 16,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()
@@ -5102,7 +5185,10 @@ fn lease_drop_without_into_local() {
     let config = RuntimeConfig {
         core_count: 2,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 4,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()
@@ -5172,7 +5258,10 @@ fn lease_channel_sender_drop_closes_receiver() {
     let config = RuntimeConfig {
         core_count: 2,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 4,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()
@@ -5245,7 +5334,10 @@ fn lease_channel_n_to_1_fan_in() {
     let config = RuntimeConfig {
         core_count: 4,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 32, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 32,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             huge_pages: monterey::HugePages::Never,
             ..BufferConfig::default()

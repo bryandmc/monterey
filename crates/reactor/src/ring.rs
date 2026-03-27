@@ -1066,11 +1066,7 @@ impl Reactor {
     /// drains the wake queue and calls this again to re-arm.
     ///
     /// The SQE uses `OpType::EventFdWake` so `dispatch_cqe` recognizes it.
-    pub fn submit_eventfd_wake_read(
-        &mut self,
-        eventfd_fd: crate::FixedFd,
-        buf: &mut [u8; 8],
-    ) {
+    pub fn submit_eventfd_wake_read(&mut self, eventfd_fd: crate::FixedFd, buf: &mut [u8; 8]) {
         let ud = crate::cqe::encode_user_data(
             crate::cqe::OpType::EventFdWake,
             crate::cqe::SlotId {

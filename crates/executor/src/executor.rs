@@ -63,10 +63,9 @@ impl Executor {
     /// Place a task in the LIFO slot (cache-hot scheduling) or enqueue to
     /// the scheduler.
     fn enqueue_or_lifo(&mut self, task_id: TaskId, queue_id: QueueId) {
-        if let Some((displaced_id, displaced_queue)) =
-            self.lifo_slot.replace((task_id, queue_id))
-        {
-            self.scheduler.enqueue_to_queue(displaced_id, displaced_queue);
+        if let Some((displaced_id, displaced_queue)) = self.lifo_slot.replace((task_id, queue_id)) {
+            self.scheduler
+                .enqueue_to_queue(displaced_id, displaced_queue);
         }
     }
 
@@ -175,17 +174,15 @@ impl Executor {
                 // The envelope carries monomorphized function pointers that
                 // handle dispatch directly (no registry, no handler).
                 // SAFETY: the sender Box::into_raw'd this envelope.
-                let envelope = unsafe {
-                    Box::from_raw(payload as *mut crate::cross_core::ChannelEnvelope)
-                };
+                let envelope =
+                    unsafe { Box::from_raw(payload as *mut crate::cross_core::ChannelEnvelope) };
                 unsafe { (envelope.push_fn)(envelope.inbox, envelope.data) };
             }
             7 => {
                 // ChannelClose — payload is a pointer to a CloseEnvelope.
                 // SAFETY: the sender Box::into_raw'd this envelope.
-                let envelope = unsafe {
-                    Box::from_raw(payload as *mut crate::cross_core::CloseEnvelope)
-                };
+                let envelope =
+                    unsafe { Box::from_raw(payload as *mut crate::cross_core::CloseEnvelope) };
                 unsafe {
                     (envelope.close_fn)(envelope.inbox);
                     (envelope.rc_drop_fn)(envelope.rc_ptr);
@@ -204,10 +201,7 @@ impl Executor {
                 let pool_id = monterey_buffers::PoolId((payload >> 16) as u8);
                 let index = payload as u16;
                 let pool = monterey_reactor::waiting_pool(pool_id);
-                monterey_buffers::BufferPool::release(
-                    &mut *pool.borrow_mut(),
-                    index,
-                );
+                monterey_buffers::BufferPool::release(&mut *pool.borrow_mut(), index);
             }
             10 => {
                 // BufferChannelClose — envelope carries close_fn + rc_drop_fn.
@@ -236,7 +230,6 @@ impl Executor {
     pub fn set_typed_message_handler(&mut self, handler: Box<dyn Fn(TypedEnvelope)>) {
         self.typed_message_handler = Some(handler);
     }
-
 
     pub fn deliver_app_message(&self, payload: u64) {
         if let Some(ref handler) = self.app_message_handler {

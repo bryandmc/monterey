@@ -113,10 +113,7 @@ where
     }));
 
     // Send via eventfd instead of MSG_RING for lower latency.
-    crate::waker::external_spawn(
-        core_id,
-        crate::waker::SendPtr(payload as *mut u8),
-    );
+    crate::waker::external_spawn(core_id, crate::waker::SendPtr(payload as *mut u8));
 
     RemoteJoinHandle { slot }
 }

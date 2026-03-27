@@ -57,9 +57,11 @@ struct Payload {
 async fn run_all_benchmarks() {
     println!("Cross-core channel benchmark (async producer + async consumer, 2 cores)");
     println!("{}", "=".repeat(72));
-    println!("{:<30} {:>12} {:>12} {:>12}", "Benchmark", "ns/msg", "M msg/sec", "messages");
+    println!(
+        "{:<30} {:>12} {:>12} {:>12}",
+        "Benchmark", "ns/msg", "M msg/sec", "messages"
+    );
     println!("{}", "-".repeat(72));
-
 
     // ── SPSC u64 ─────────────────────────────────────────────────────────
     {
@@ -68,13 +70,21 @@ async fn run_all_benchmarks() {
             spawn(async move {
                 let mut tx = tx;
                 for i in 0..MESSAGES {
-                    while tx.try_send(i).is_err() { monterey::yield_now().await; }
+                    while tx.try_send(i).is_err() {
+                        monterey::yield_now().await;
+                    }
                 }
             });
         });
         let t0 = Instant::now();
         let mut n = 0u64;
-        while n < MESSAGES { if rx.recv().await.is_some() { n += 1; } else { break; } }
+        while n < MESSAGES {
+            if rx.recv().await.is_some() {
+                n += 1;
+            } else {
+                break;
+            }
+        }
         print_result("monterey spsc u64", n, t0.elapsed());
     }
 
@@ -86,9 +96,14 @@ async fn run_all_benchmarks() {
                 let mut tx = tx;
                 for i in 0..MESSAGES {
                     loop {
-                        match tx.try_send(Payload { _id: i, _data: [0xAB; 64] }) {
+                        match tx.try_send(Payload {
+                            _id: i,
+                            _data: [0xAB; 64],
+                        }) {
                             Ok(()) => break,
-                            Err(monterey::spsc::TrySendError::Full(_)) => monterey::yield_now().await,
+                            Err(monterey::spsc::TrySendError::Full(_)) => {
+                                monterey::yield_now().await
+                            }
                             Err(_) => break,
                         }
                     }
@@ -97,7 +112,13 @@ async fn run_all_benchmarks() {
         });
         let t0 = Instant::now();
         let mut n = 0u64;
-        while n < MESSAGES { if rx.recv().await.is_some() { n += 1; } else { break; } }
+        while n < MESSAGES {
+            if rx.recv().await.is_some() {
+                n += 1;
+            } else {
+                break;
+            }
+        }
         print_result("monterey spsc struct", n, t0.elapsed());
     }
 
@@ -106,12 +127,20 @@ async fn run_all_benchmarks() {
         let (tx, rx) = flume::bounded::<u64>(8192);
         monterey::spawn_on(1, async move {
             spawn(async move {
-                for i in 0..MESSAGES { let _ = tx.send_async(i).await; }
+                for i in 0..MESSAGES {
+                    let _ = tx.send_async(i).await;
+                }
             });
         });
         let t0 = Instant::now();
         let mut n = 0u64;
-        while n < MESSAGES { if rx.recv_async().await.is_ok() { n += 1; } else { break; } }
+        while n < MESSAGES {
+            if rx.recv_async().await.is_ok() {
+                n += 1;
+            } else {
+                break;
+            }
+        }
         print_result("flume bounded u64", n, t0.elapsed());
     }
 
@@ -121,16 +150,26 @@ async fn run_all_benchmarks() {
         monterey::spawn_on(1, async move {
             spawn(async move {
                 for i in 0..MESSAGES {
-                    let _ = tx.send_async(Payload { _id: i, _data: [0xAB; 64] }).await;
+                    let _ = tx
+                        .send_async(Payload {
+                            _id: i,
+                            _data: [0xAB; 64],
+                        })
+                        .await;
                 }
             });
         });
         let t0 = Instant::now();
         let mut n = 0u64;
-        while n < MESSAGES { if rx.recv_async().await.is_ok() { n += 1; } else { break; } }
+        while n < MESSAGES {
+            if rx.recv_async().await.is_ok() {
+                n += 1;
+            } else {
+                break;
+            }
+        }
         print_result("flume bounded struct", n, t0.elapsed());
     }
-
 
     println!("{}", "-".repeat(72));
     println!("  Buffer transfer ({BUF_MESSAGES} msgs: acquire + fill + send + recv + return)");
@@ -155,7 +194,10 @@ async fn run_all_benchmarks() {
         let t0 = Instant::now();
         let mut n = 0u64;
         while n < BUF_MESSAGES {
-            match rx.recv().await { Some(_) => n += 1, None => break }
+            match rx.recv().await {
+                Some(_) => n += 1,
+                None => break,
+            }
         }
         print_result("monterey buffer_channel", n, t0.elapsed());
     }

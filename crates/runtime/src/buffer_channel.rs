@@ -22,7 +22,10 @@ use crate::spsc::{self, SpscReceiver, SpscSender};
 
 // ── SlotBitmap ───────────────────────────────────────────────────────────────
 
-#[deprecated(since = "0.2.0", note = "use `lease_channel` instead — slot management is automatic")]
+#[deprecated(
+    since = "0.2.0",
+    note = "use `lease_channel` instead — slot management is automatic"
+)]
 /// Const-generic bitmap tracking free/used remote buffer slots.
 ///
 /// `N` u64s = `N * 64` slots. Default: `SlotBitmap<16>` = 1024 slots.
@@ -197,15 +200,9 @@ pub fn buffer_channel() -> (BufferSender, BufferReceiver) {
 
     let return_tx = Rc::new(RefCell::new(ret_tx));
 
-    let sender = BufferSender {
-        fwd_tx,
-        ret_rx,
-    };
+    let sender = BufferSender { fwd_tx, ret_rx };
 
-    let receiver = BufferReceiver {
-        fwd_rx,
-        return_tx,
-    };
+    let receiver = BufferReceiver { fwd_rx, return_tx };
 
     (sender, receiver)
 }
@@ -296,11 +293,7 @@ impl BufferReceiver {
                     let table_guard = t.borrow();
                     let table = table_guard.as_ref().expect("buffer_channel: ring fd table");
                     let src_ring_fd = table.get(meta.origin_core);
-                    reactor.clone_buffer_slot(
-                        src_ring_fd,
-                        meta.origin_index as u32,
-                        slot as u32,
-                    )
+                    reactor.clone_buffer_slot(src_ring_fd, meta.origin_index as u32, slot as u32)
                 })
             });
             if clone_result.is_ok() {

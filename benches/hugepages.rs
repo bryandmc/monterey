@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monterey::{
-    accept_once, try_acquire_buf, close, waiting_pool, DEFAULT_POOL, oneshot, open, recv_once, send, shutdown,
-    spawn, submit_sqe, tcp_connect, tcp_listen, BufferConfig, FixedFd, HugePages, OpenFlags,
-    OwnedBuf, RingConfig, Runtime, RuntimeConfig, Shutdown,
+    accept_once, close, oneshot, open, recv_once, send, shutdown, spawn, submit_sqe, tcp_connect,
+    tcp_listen, try_acquire_buf, waiting_pool, BufferConfig, FixedFd, HugePages, OpenFlags,
+    OwnedBuf, RingConfig, Runtime, RuntimeConfig, Shutdown, DEFAULT_POOL,
 };
 
 include!("bench_util.rs");
@@ -73,7 +73,10 @@ fn run_phase(huge_pages: HugePages, prefix: &'static str) -> Option<Vec<BenchRes
     let config = RuntimeConfig {
         core_count: 1,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 64, buf_size: BUF_SIZE }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 64,
+                buf_size: BUF_SIZE,
+            }],
             alignment: 4096,
             huge_pages,
             ..BufferConfig::default()

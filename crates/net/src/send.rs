@@ -139,13 +139,10 @@ pub async fn send_bundle(fd: FixedFd, buf_group: u16, len: u32) -> io::Result<us
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::SendBundle::new(
-            io_uring::types::Fixed(fd.index()),
-            buf_group,
-        )
-        .len(len)
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::SendBundle::new(io_uring::types::Fixed(fd.index()), buf_group)
+            .len(len)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id

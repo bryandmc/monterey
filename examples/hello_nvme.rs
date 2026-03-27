@@ -10,9 +10,7 @@
 
 use std::path::Path;
 
-use monterey::{
-    nvme_flush, nvme_read, nvme_write, spawn, NvmeDevice, NvmeError, OwnedBuf,
-};
+use monterey::{nvme_flush, nvme_read, nvme_write, spawn, NvmeDevice, NvmeError, OwnedBuf};
 
 fn main() -> std::io::Result<()> {
     let dev_path = std::env::args()

@@ -41,10 +41,7 @@ where
         })
         .collect();
     let remaining = futures.len();
-    JoinAll {
-        futures,
-        remaining,
-    }
+    JoinAll { futures, remaining }
 }
 
 struct JoinSlot<F, T> {

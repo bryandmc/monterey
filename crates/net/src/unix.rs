@@ -23,10 +23,7 @@ use crate::tcp::{close_fixed_fd_background, create_socket_direct, submit_bind, s
 ///
 /// Truncates the path to 107 bytes + NUL (the `sun_path` limit).
 /// Returns the address length for bind/connect.
-fn write_sockaddr_un(
-    storage: &mut libc::sockaddr_storage,
-    path: &Path,
-) -> libc::socklen_t {
+fn write_sockaddr_un(storage: &mut libc::sockaddr_storage, path: &Path) -> libc::socklen_t {
     let sun = storage as *mut _ as *mut libc::sockaddr_un;
     // SAFETY: sockaddr_un is a plain-data struct; zeroed is valid.
     unsafe {

@@ -25,7 +25,8 @@ impl Notify {
         NotifiedFuture {
             notify: self,
             registered: false,
-        }.await
+        }
+        .await
     }
 
     /// Wake one waiting task (FIFO order).

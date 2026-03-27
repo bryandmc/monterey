@@ -26,10 +26,10 @@ include!("bench_util.rs");
 
 /// (message_size, total_bytes_to_transfer)
 const THROUGHPUT_CASES: &[(usize, usize)] = &[
-    (64, 10_000_000),     // 64 B msgs  — ~10 MB
-    (512, 50_000_000),    // 512 B msgs — ~50 MB
-    (1024, 100_000_000),  // 1 KiB msgs — ~100 MB
-    (4096, 100_000_000),  // 4 KiB msgs — ~100 MB
+    (64, 10_000_000),    // 64 B msgs  — ~10 MB
+    (512, 50_000_000),   // 512 B msgs — ~50 MB
+    (1024, 100_000_000), // 1 KiB msgs — ~100 MB
+    (4096, 100_000_000), // 4 KiB msgs — ~100 MB
 ];
 
 const WARMUP_BYTES: usize = 1_000_000; // 1 MB warmup per case
@@ -63,7 +63,11 @@ fn make_config(incremental: bool) -> RuntimeConfig {
 }
 
 fn mode_label(incremental: bool) -> &'static str {
-    if incremental { "inc" } else { "std" }
+    if incremental {
+        "inc"
+    } else {
+        "std"
+    }
 }
 
 async fn loopback_pair() -> (FixedFd, FixedFd, FixedFd) {
@@ -144,7 +148,11 @@ async fn bench_multishot_throughput(
     let _ = close(listener).await;
 
     let iters = (total_bytes / msg_size) as u64;
-    let label = format!("multi_{}_{}", format_size(msg_size), mode_label(incremental));
+    let label = format!(
+        "multi_{}_{}",
+        format_size(msg_size),
+        mode_label(incremental)
+    );
     bench_result_with_throughput(&label, "multishot_recv", iters, elapsed, msg_size)
 }
 
@@ -258,7 +266,9 @@ fn parse_json_lines(input: &str) -> Vec<BenchResult> {
             line.find(&pat).and_then(|i| {
                 let start = i + pat.len();
                 let rest = &line[start..];
-                let end = rest.find(|c: char| c == ',' || c == '}').unwrap_or(rest.len());
+                let end = rest
+                    .find(|c: char| c == ',' || c == '}')
+                    .unwrap_or(rest.len());
                 rest[..end].parse().ok()
             })
         };

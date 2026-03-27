@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    try_acquire_buf, close, waiting_pool, DEFAULT_POOL, fdatasync, fsync, open, pipe, read_buf, read_direct,
-    spawn, splice, statx, submit_sqe, unlink, write_direct, BufferConfig, OpenFlags, OwnedBuf,
-    RingConfig, Runtime, RuntimeConfig, SpliceFlags, StatxMask,
+    close, fdatasync, fsync, open, pipe, read_buf, read_direct, spawn, splice, statx, submit_sqe,
+    try_acquire_buf, unlink, waiting_pool, write_direct, BufferConfig, OpenFlags, OwnedBuf,
+    RingConfig, Runtime, RuntimeConfig, SpliceFlags, StatxMask, DEFAULT_POOL,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -37,7 +37,10 @@ fn main() {
     let config = RuntimeConfig {
         core_count: 1,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 256, buf_size: 4096 }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 256,
+                buf_size: 4096,
+            }],
             alignment: 4096,
             ..BufferConfig::default()
         },
@@ -189,7 +192,9 @@ async fn run_fs_bench() {
     )
     .await
     .expect("open fsync file");
-    do_buffered_write(fsync_fd, &write_data).await.expect("pre-fill fsync");
+    do_buffered_write(fsync_fd, &write_data)
+        .await
+        .expect("pre-fill fsync");
 
     let fdatasync_path = bench_dir.join("fdatasync_test");
     let fdatasync_fd = open(
@@ -204,7 +209,9 @@ async fn run_fs_bench() {
     )
     .await
     .expect("open fdatasync file");
-    do_buffered_write(fdatasync_fd, &write_data).await.expect("pre-fill fdatasync");
+    do_buffered_write(fdatasync_fd, &write_data)
+        .await
+        .expect("pre-fill fdatasync");
 
     results.push(bench_fsync(fsync_fd, &write_data).await);
     results.push(bench_fdatasync(fdatasync_fd, &write_data).await);

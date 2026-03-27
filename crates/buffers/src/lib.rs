@@ -108,8 +108,14 @@ impl Default for BufferConfig {
     fn default() -> Self {
         Self {
             pools: vec![
-                FixedPoolTier { count: 256, buf_size: 128 * 1024 }, // PoolId(0) — large
-                FixedPoolTier { count: 256, buf_size: 4096 },       // PoolId(1) — small
+                FixedPoolTier {
+                    count: 256,
+                    buf_size: 128 * 1024,
+                }, // PoolId(0) — large
+                FixedPoolTier {
+                    count: 256,
+                    buf_size: 4096,
+                }, // PoolId(1) — small
             ],
             alignment: 4096,
             ring_count: 256,

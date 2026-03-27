@@ -332,7 +332,10 @@ impl TimespecPool {
             self.grow();
         }
         let idx = self.free_stack.pop().unwrap();
-        let (chunk_idx, slot_idx) = (idx as usize / self.chunk_size, idx as usize % self.chunk_size);
+        let (chunk_idx, slot_idx) = (
+            idx as usize / self.chunk_size,
+            idx as usize % self.chunk_size,
+        );
         self.chunks[chunk_idx][slot_idx] = ts;
         let ptr = &self.chunks[chunk_idx][slot_idx] as *const _;
         (TimespecIdx(idx), ptr)
@@ -346,7 +349,10 @@ impl TimespecPool {
         idx: TimespecIdx,
         ts: io_uring::types::Timespec,
     ) -> *const io_uring::types::Timespec {
-        let (chunk_idx, slot_idx) = (idx.0 as usize / self.chunk_size, idx.0 as usize % self.chunk_size);
+        let (chunk_idx, slot_idx) = (
+            idx.0 as usize / self.chunk_size,
+            idx.0 as usize % self.chunk_size,
+        );
         self.chunks[chunk_idx][slot_idx] = ts;
         &self.chunks[chunk_idx][slot_idx] as *const _
     }

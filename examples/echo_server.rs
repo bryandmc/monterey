@@ -14,9 +14,7 @@
 use std::net::SocketAddr;
 use std::pin::Pin;
 
-use monterey::{
-    accept_once, close, recv, send, spawn, tcp_listen, FixedFd, LazySocketAddr,
-};
+use monterey::{accept_once, close, recv, send, spawn, tcp_listen, FixedFd, LazySocketAddr};
 
 fn main() -> std::io::Result<()> {
     let addr: SocketAddr = std::env::args()

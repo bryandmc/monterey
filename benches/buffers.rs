@@ -20,9 +20,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    accept_once, try_acquire_buf, close, waiting_pool, DEFAULT_POOL, oneshot, open, recv_once, send, shutdown,
-    spawn, submit_sqe, tcp_connect, tcp_listen, BufferConfig, FixedFd, OpenFlags, OwnedBuf,
-    RingConfig, Runtime, RuntimeConfig, Shutdown,
+    accept_once, close, oneshot, open, recv_once, send, shutdown, spawn, submit_sqe, tcp_connect,
+    tcp_listen, try_acquire_buf, waiting_pool, BufferConfig, FixedFd, OpenFlags, OwnedBuf,
+    RingConfig, Runtime, RuntimeConfig, Shutdown, DEFAULT_POOL,
 };
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -42,7 +42,10 @@ fn main() {
     let config = RuntimeConfig {
         core_count: 1,
         buffers: BufferConfig {
-            pools: vec![monterey::FixedPoolTier { count: 256, buf_size: BUF_SIZE }],
+            pools: vec![monterey::FixedPoolTier {
+                count: 256,
+                buf_size: BUF_SIZE,
+            }],
             alignment: 4096,
             ring_buf_size: BUF_SIZE,
             ..BufferConfig::default()

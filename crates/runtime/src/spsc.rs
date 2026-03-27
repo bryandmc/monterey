@@ -12,6 +12,7 @@
 //! let val = rx.recv().await; // Some(42)
 //! ```
 
+use std::cell::UnsafeCell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -19,7 +20,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::cell::UnsafeCell;
 
 // ── Cache-line padding ───────────────────────────────────────────────────────
 

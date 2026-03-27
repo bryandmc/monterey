@@ -15,8 +15,7 @@
 use std::net::SocketAddr;
 
 use monterey::{
-    accept_once, close, pipe, spawn, splice, tcp_connect, tcp_listen, FixedFd,
-    SpliceFlags,
+    accept_once, close, pipe, spawn, splice, tcp_connect, tcp_listen, FixedFd, SpliceFlags,
 };
 
 fn main() -> std::io::Result<()> {

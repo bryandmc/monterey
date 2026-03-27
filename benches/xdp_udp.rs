@@ -666,7 +666,9 @@ async fn bench_kernel_throughput(size: usize) -> BenchResult {
     let start = Instant::now();
     let measure_end = start + Duration::from_secs(MEASURE_SECS);
     while Instant::now() < measure_end {
-        if let Ok(Ok(_)) = monterey::timeout(Duration::from_millis(100), recv_from(fd, &mut buf)).await {
+        if let Ok(Ok(_)) =
+            monterey::timeout(Duration::from_millis(100), recv_from(fd, &mut buf)).await
+        {
             count += 1;
         }
     }

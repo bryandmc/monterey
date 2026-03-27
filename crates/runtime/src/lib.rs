@@ -62,11 +62,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
+use monterey_executor::{core_main, CoreConfig, QueueScheduler, CURRENT_EXECUTOR};
 use monterey_reactor::with_reactor_mut;
 use monterey_reactor::RING_FD_TABLE;
-use monterey_executor::{
-    core_main, CoreConfig, CURRENT_EXECUTOR, QueueScheduler,
-};
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
@@ -82,11 +80,11 @@ pub use monterey_buffers::{
 pub use monterey_reactor::{acquire_buf, acquire_from, current_provided_ring, waiting_pool};
 
 // Cross-core channels (always available — core infrastructure).
+#[allow(deprecated)]
+pub use buffer_channel::{buffer_channel, BufferReceiver, BufferSender, RemoteBuf};
 pub use cross_channel::{
     cross_channel, cross_channel_mpsc, CrossMpscSender, CrossReceiver, CrossSender,
 };
-#[allow(deprecated)]
-pub use buffer_channel::{buffer_channel, BufferReceiver, BufferSender, RemoteBuf};
 pub use lease::{
     lease_channel, lease_channel_default, BufferLease, LeaseReceiver, LeaseSender, LocalLease,
 };
@@ -99,11 +97,11 @@ pub use monterey_reactor::{
 };
 
 // Executor — spawn API and task system (always available).
+pub use monterey_executor::request_shutdown;
 pub use monterey_executor::{
     join_all, spawn, spawn_on, spawn_on_queue, yield_if_needed, yield_now, JoinHandle,
     RemoteJoinHandle,
 };
-pub use monterey_executor::request_shutdown;
 
 // Task queues (always available).
 pub use monterey_executor::{

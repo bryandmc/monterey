@@ -35,7 +35,10 @@ impl WaitingBufferPool<FixedBufferPool> {
     /// Acquire a buffer, suspending if the pool is exhausted.
     /// The calling task is woken when another task releases a buffer.
     pub fn acquire_async(pool: SharedWaitingPool) -> AcquireFuture {
-        AcquireFuture { pool, logged_block: false }
+        AcquireFuture {
+            pool,
+            logged_block: false,
+        }
     }
 
     /// Check whether a buffer index belongs to this pool's range.

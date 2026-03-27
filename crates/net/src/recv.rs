@@ -133,12 +133,10 @@ pub fn recv_bundle(fd: FixedFd, buf_group: u16) -> RecvBundleStream {
     let (user_data, slot_id) = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_multi_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::RecvMultiBundle::new(
-            io_uring::types::Fixed(fd.index()),
-            buf_group,
-        )
-        .build()
-        .user_data(ud);
+        let sqe =
+            io_uring::opcode::RecvMultiBundle::new(io_uring::types::Fixed(fd.index()), buf_group)
+                .build()
+                .user_data(ud);
 
         reactor.push_sqe(sqe);
         (ud, slot_id)
@@ -208,19 +206,13 @@ impl RecvBundleStream {
 ///
 /// Submits `RecvBundle` and returns a `Vec<ProvidedBufRef>` with one or more
 /// consecutive provided buffers.
-pub async fn recv_bundle_once(
-    fd: FixedFd,
-    buf_group: u16,
-) -> io::Result<Vec<ProvidedBufRef>> {
+pub async fn recv_bundle_once(fd: FixedFd, buf_group: u16) -> io::Result<Vec<ProvidedBufRef>> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
 
-        let sqe = io_uring::opcode::RecvBundle::new(
-            io_uring::types::Fixed(fd.index()),
-            buf_group,
-        )
-        .build()
-        .user_data(ud);
+        let sqe = io_uring::opcode::RecvBundle::new(io_uring::types::Fixed(fd.index()), buf_group)
+            .build()
+            .user_data(ud);
 
         reactor.push_sqe(sqe);
         slot_id

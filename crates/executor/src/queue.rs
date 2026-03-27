@@ -273,9 +273,7 @@ impl TaskQueueBuilder {
             n.set(id + 1);
             id
         });
-        TaskQueue {
-            id: QueueId(id),
-        }
+        TaskQueue { id: QueueId(id) }
     }
 }
 
