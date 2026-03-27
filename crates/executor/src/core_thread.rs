@@ -435,20 +435,26 @@ pub fn core_main(
     // 1. Drop executor — all in-flight futures release their buffer handles.
     drop(executor);
 
-    // 2. Final drain of return inbox + free it.
+    // 2. Final drain of return inbox.
+    //    We intentionally LEAK the ReturnInbox rather than freeing it.
+    //    Other cores may still hold LocalLease/BufferLease with a cached
+    //    pointer to this inbox. Their Drop impls re-read the global
+    //    RETURN_INBOXES pointer (which we null below), but there's a
+    //    TOCTOU window where they could dereference the old pointer
+    //    between the null-check and the push. Leaking a few KB per core
+    //    eliminates this use-after-free at shutdown.
     {
         let inbox = unsafe { &*return_inbox_ptr };
         inbox.drain_batch(&mut return_drain_buf);
         for index in return_drain_buf.drain(..) {
             monterey_reactor::release_to_pool_by_index(index);
         }
-        // Clear the global pointer before freeing.
+        // Null the global pointer so future lease Drops see the core is gone.
+        // The inbox memory is intentionally leaked (not Box::from_raw'd).
         if let Some(inboxes) = crate::waker::RETURN_INBOXES.get() {
             inboxes[config.core_id]
                 .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
         }
-        // SAFETY: we created this via Box::into_raw above and no one else holds it.
-        drop(unsafe { Box::from_raw(return_inbox_ptr) });
     }
 
     // 2. Take the CoreContext back from TLS for controlled teardown.

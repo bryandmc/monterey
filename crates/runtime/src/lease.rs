@@ -22,7 +22,7 @@
 //! drop(local); // auto-returns to origin pool
 //! ```
 
-use monterey_buffers::{FixedBuf, ReturnInbox};
+use monterey_buffers::FixedBuf;
 use monterey_executor::CORE_ID;
 
 use crate::spsc::{self, SpscReceiver, SpscSender};
@@ -40,7 +40,6 @@ pub struct BufferLease {
     capacity: usize,
     origin_index: u16,
     origin_core: u16,
-    return_inbox: *const ReturnInbox,
 }
 
 // SAFETY: BufferLease contains a raw pointer to kernel-pinned memory
@@ -60,9 +59,8 @@ impl BufferLease {
     /// Panics if called outside a monterey core thread.
     pub fn new(buf: FixedBuf) -> Self {
         let core_id = CORE_ID.with(|id| id.get());
-        let return_inbox = monterey_executor::return_inbox_for(core_id);
-        assert!(
-            !return_inbox.is_null(),
+        debug_assert!(
+            !monterey_executor::return_inbox_for(core_id).is_null(),
             "BufferLease::new: return inbox not initialized for core {core_id}"
         );
 
@@ -80,7 +78,6 @@ impl BufferLease {
             capacity: detached.capacity,
             origin_index: detached.index,
             origin_core: core_id as u16,
-            return_inbox,
         }
     }
 
@@ -172,7 +169,7 @@ impl BufferLease {
             local_index,
             cloned,
             origin_index: self.origin_index,
-            return_inbox: self.return_inbox,
+            origin_core: self.origin_core,
         };
 
         // Skip our Drop — LocalLease now owns the return responsibility.
@@ -183,15 +180,25 @@ impl BufferLease {
 
 impl Drop for BufferLease {
     fn drop(&mut self) {
-        // Return the buffer to the origin core's pool.
-        // SAFETY: return_inbox pointer is valid for the runtime's lifetime.
-        let inbox = unsafe { &*self.return_inbox };
-        inbox.push(self.origin_index);
-        tracing::trace!(
-            origin_core = self.origin_core,
-            index = self.origin_index,
-            "buffer lease dropped (returned to origin)"
-        );
+        // Re-read the inbox pointer from the global array to handle the case
+        // where the origin core has shut down and freed its inbox.
+        let inbox_ptr = monterey_executor::return_inbox_for(self.origin_core as usize);
+        if !inbox_ptr.is_null() {
+            // SAFETY: pointer is valid — origin core hasn't torn down yet.
+            unsafe { &*inbox_ptr }.push(self.origin_index);
+            tracing::trace!(
+                origin_core = self.origin_core,
+                index = self.origin_index,
+                "buffer lease dropped (returned to origin)"
+            );
+        } else {
+            // Origin core has shut down — buffer memory is already freed.
+            tracing::warn!(
+                origin_core = self.origin_core,
+                index = self.origin_index,
+                "origin core shut down, leased buffer orphaned"
+            );
+        }
     }
 }
 
@@ -211,7 +218,7 @@ pub struct LocalLease {
     local_index: u16,
     cloned: bool,
     origin_index: u16,
-    return_inbox: *const ReturnInbox,
+    origin_core: u16,
 }
 
 // LocalLease is intentionally !Send — it has a local clone slot that's only
@@ -264,14 +271,24 @@ impl Drop for LocalLease {
             monterey_reactor::free_remote_slot(self.local_index);
         }
 
-        // Return the buffer to the origin core's pool.
-        let inbox = unsafe { &*self.return_inbox };
-        inbox.push(self.origin_index);
-        tracing::trace!(
-            index = self.origin_index,
-            cloned = self.cloned,
-            "local lease dropped (returned to origin)"
-        );
+        // Re-read the inbox pointer from the global array — the origin core
+        // may have already shut down and freed its inbox.
+        let inbox_ptr =
+            monterey_executor::return_inbox_for(self.origin_core as usize);
+        if !inbox_ptr.is_null() {
+            unsafe { &*inbox_ptr }.push(self.origin_index);
+            tracing::trace!(
+                index = self.origin_index,
+                cloned = self.cloned,
+                "local lease dropped (returned to origin)"
+            );
+        } else {
+            tracing::warn!(
+                origin_core = self.origin_core,
+                index = self.origin_index,
+                "origin core shut down, leased buffer orphaned"
+            );
+        }
     }
 }
 
