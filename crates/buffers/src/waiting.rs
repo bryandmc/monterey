@@ -95,7 +95,9 @@ impl Future for AcquireFuture {
             if !this.logged_block {
                 this.logged_block = true;
                 let pool = this.pool.borrow();
+                let buf_size = pool.buf_size();
                 tracing::warn!(
+                    buf_size,
                     capacity = pool.capacity(),
                     waiters = pool.waiters.len() + 1,
                     "buffer pool exhausted, task suspended"
