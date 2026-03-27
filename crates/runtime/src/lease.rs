@@ -200,7 +200,7 @@ impl Drop for BufferLease {
             );
         } else {
             // Origin core has shut down — buffer memory is already freed.
-            tracing::warn!(
+            tracing::debug!(
                 origin_core = self.origin_core,
                 index = self.origin_index,
                 "origin core shut down, leased buffer orphaned"
@@ -294,7 +294,7 @@ impl Drop for LocalLease {
                 "local lease dropped (returned to origin)"
             );
         } else {
-            tracing::warn!(
+            tracing::debug!(
                 origin_core = self.origin_core,
                 index = self.origin_index,
                 "origin core shut down, leased buffer orphaned"

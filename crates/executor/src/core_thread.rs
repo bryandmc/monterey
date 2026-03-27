@@ -332,7 +332,16 @@ pub fn core_main(
 
         // c. Run all ready tasks. Reactor is NOT held here,
         //    so tasks can freely access the reactor via with_reactor_mut.
+        let run_start = std::time::Instant::now();
         executor.run_ready();
+        let run_elapsed = run_start.elapsed();
+        if run_elapsed > SLOW_POLL_THRESHOLD {
+            tracing::warn!(
+                core_id = config.core_id,
+                elapsed_ms = run_elapsed.as_millis() as u64,
+                "event loop stalled — tasks took {run_elapsed:?} to poll"
+            );
+        }
 
         // d. Drain again (picks up tasks spawned during run_ready).
         executor.drain_spawn_queue();
@@ -610,6 +619,12 @@ fn prefault_pool(pool: &std::rc::Rc<std::cell::RefCell<FixedBufferPool>>) {
         }
     }
 }
+
+// ── Slow poll detection ──────────────────────────────────────────────────────
+
+/// If `run_ready()` takes longer than this, emit a warning.
+/// Indicates a task is doing synchronous/blocking work on the event loop.
+const SLOW_POLL_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(100);
 
 // ── Persistent idle timer ─────────────────────────────────────────────────────
 
