@@ -32,18 +32,18 @@ Non-O_DIRECT files use direct fd installation — the kernel installs the fd dir
 monterey provides several read variants:
 
 ```rust
-use monterey::{read, read_buf, read_buf_n, read_into, read_direct, acquire_buf_async};
+use monterey::{read, read_buf, read_buf_n, read_into, read_direct, acquire_buf};
 
 // Auto-acquire a registered buffer, read into it
 let buf_ref = read(fd, 0).await?;
 let data: &[u8] = buf_ref.as_slice();
 
 // Read into a caller-provided registered buffer
-let owned = acquire_buf_async().await;
+let owned = acquire_buf().await;
 let buf_ref = read_buf(fd, 0, owned).await?;
 
 // Read a specific number of bytes (useful for read-modify-write)
-let mut owned = acquire_buf_async().await;
+let mut owned = acquire_buf().await;
 let n = read_buf_n(fd, 0, &mut owned, 4096).await?;
 
 // Read into a plain &mut [u8] (no registered buffer)
@@ -51,7 +51,7 @@ let mut buf = vec![0u8; 4096];
 let n = read_into(fd, 0, &mut buf).await?;
 
 // O_DIRECT read (routes to IOPOLL ring)
-let owned = acquire_buf_async().await;
+let owned = acquire_buf().await;
 let buf_ref = read_direct(fd, 0, owned).await?;
 ```
 
@@ -310,7 +310,7 @@ This is critical for databases: it ensures the WAL is durable before the header 
 
 | Type | Size | Source | Use Case |
 |------|------|--------|----------|
-| `OwnedBuf` | 128 KiB | Fixed pool (`acquire_buf_async()`) | File/NVMe reads and writes |
+| `OwnedBuf` | 128 KiB | Fixed pool (`acquire_buf()`) | File/NVMe reads and writes |
 | `BufferRef` | varies | Returned from `read()` / `read_buf()` | Immutable view of read data |
 | `ProvidedBufRef` | 4 KiB | Provided ring (kernel-selected) | Network recv completions |
 | `DetachedBuf` | 4 KiB | `ProvidedBufRef::detach()` | Zero-copy recv→write |
@@ -318,10 +318,10 @@ This is critical for databases: it ensures the WAL is durable before the header 
 ### OwnedBuf Lifecycle
 
 ```rust
-use monterey::acquire_buf_async;
+use monterey::acquire_buf;
 
 // Acquire a registered buffer (suspends if pool is exhausted)
-let buf = acquire_buf_async().await;
+let buf = acquire_buf().await;
 
 // Write data into it
 buf.as_mut_slice()[..4].copy_from_slice(&[1, 2, 3, 4]);

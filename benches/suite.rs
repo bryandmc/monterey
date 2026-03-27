@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use monterey::{
-    acquire_buf, bounded, current_buf_pool, oneshot, open, read_buf, sleep, spawn, submit_sqe,
+    try_acquire_buf, bounded, waiting_pool, DEFAULT_POOL, oneshot, open, read_buf, sleep, spawn, submit_sqe,
     unbounded, unlink, write_buf, OpenFlags, Runtime, RuntimeConfig,
 };
 
@@ -253,14 +253,14 @@ async fn bench_file_roundtrip() -> BenchResult {
     let fd = open(path, flags).await.expect("open tmpfile");
 
     // 4 KiB write buffer from the registered pool.
-    let mut wbuf = acquire_buf(&current_buf_pool()).expect("acquire write buf");
+    let mut wbuf = try_acquire_buf(&waiting_pool(DEFAULT_POOL)).expect("acquire write buf");
     wbuf.as_mut_slice()[..4096].fill(0xAB);
     wbuf.set_len(4096);
 
     // Warmup.
     for _ in 0..100 {
         write_buf(fd, 0, &wbuf).await.expect("warmup write");
-        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let buf = try_acquire_buf(&waiting_pool(DEFAULT_POOL)).expect("buf");
         let _ = read_buf(fd, 0, buf).await.expect("warmup read");
     }
 
@@ -268,7 +268,7 @@ async fn bench_file_roundtrip() -> BenchResult {
     for _ in 0..ITERS {
         let t0 = Instant::now();
         write_buf(fd, 0, &wbuf).await.expect("write");
-        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let buf = try_acquire_buf(&waiting_pool(DEFAULT_POOL)).expect("buf");
         let _ = read_buf(fd, 0, buf).await.expect("read");
         rec.record(t0.elapsed().as_nanos() as u64);
     }

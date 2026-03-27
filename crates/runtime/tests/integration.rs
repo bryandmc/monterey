@@ -4845,3 +4845,485 @@ fn concurrent_multishot_recv_non_incremental() {
         close(listener).await.ok();
     });
 }
+
+// ── Lease channel tests ─────────────────────────────────────────────────────
+
+#[test]
+fn lease_channel_send_recv() {
+    let received_data = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let received_len = Arc::new(std::sync::Mutex::new(0usize));
+    let received_cap = Arc::new(std::sync::Mutex::new(0usize));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let rd = received_data.clone();
+    let rl = received_len.clone();
+    let rc = received_cap.clone();
+    let done2 = done.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::LeaseSender>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        buffers: BufferConfig {
+            pools: vec![monterey::FixedPoolTier { count: 16, buf_size: 4096 }],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 1 {
+                let (tx, mut rx) = monterey::lease_channel(64);
+                *tx_slot2.lock().unwrap() = Some(tx);
+                let rd = rd.clone();
+                let rl = rl.clone();
+                let rc = rc.clone();
+                let done = done2.clone();
+
+                monterey::spawn(async move {
+                    match rx.recv().await {
+                        Some(local) => {
+                            *rd.lock().unwrap() = local.as_slice().to_vec();
+                            *rl.lock().unwrap() = local.len();
+                            *rc.lock().unwrap() = local.capacity();
+                        }
+                        None => panic!("expected a buffer"),
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+
+            if core_id == 0 {
+                let tx_slot = tx_slot.clone();
+                monterey::spawn(async move {
+                    sleep(Duration::from_millis(50)).await;
+                    let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
+
+                    let pool = waiting_pool(DEFAULT_POOL);
+                    let mut buf = try_acquire_buf(&pool).expect("acquire buf");
+                    let data = b"lease channel test!";
+                    buf.as_mut_slice()[..data.len()].copy_from_slice(data);
+                    buf.set_len(data.len());
+                    tx.send(buf).ok();
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("lease_channel_send_recv timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+
+    assert_eq!(&*received_data.lock().unwrap(), b"lease channel test!");
+    assert_eq!(*received_len.lock().unwrap(), 19);
+    assert_eq!(*received_cap.lock().unwrap(), 4096);
+}
+
+#[test]
+fn lease_channel_auto_return_to_pool() {
+    let pool_avail_after = Arc::new(std::sync::Mutex::new(0usize));
+    let done = Arc::new(AtomicBool::new(false));
+    let avail2 = pool_avail_after.clone();
+    let done2 = done.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::LeaseSender>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        buffers: BufferConfig {
+            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 1 {
+                let (tx, mut rx) = monterey::lease_channel(64);
+                *tx_slot2.lock().unwrap() = Some(tx);
+
+                monterey::spawn(async move {
+                    let local = rx.recv().await.expect("expected buffer");
+                    assert_eq!(local.capacity(), 4096);
+                    drop(local); // triggers return via ReturnInbox
+                });
+            }
+
+            if core_id == 0 {
+                let avail = avail2.clone();
+                let done = done2.clone();
+                let tx_slot = tx_slot.clone();
+
+                monterey::spawn(async move {
+                    sleep(Duration::from_millis(50)).await;
+                    let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
+
+                    let pool = waiting_pool(DEFAULT_POOL);
+                    assert_eq!(pool.borrow().available(), 4);
+
+                    let buf = try_acquire_buf(&pool).expect("acquire buf");
+                    assert_eq!(pool.borrow().available(), 3);
+                    tx.send(buf).ok();
+
+                    // Wait for the receiver to drop the LocalLease.
+                    // The ReturnInbox is drained automatically by the event loop.
+                    sleep(Duration::from_millis(500)).await;
+
+                    *avail.lock().unwrap() = pool.borrow().available();
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("lease_channel_auto_return_to_pool timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(*pool_avail_after.lock().unwrap(), 4);
+}
+
+#[test]
+fn lease_channel_multiple_buffers() {
+    let count = 8usize;
+    let received_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool_recovered = Arc::new(std::sync::Mutex::new(0usize));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let rc = received_count.clone();
+    let pr = pool_recovered.clone();
+    let done2 = done.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::LeaseSender>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        buffers: BufferConfig {
+            pools: vec![monterey::FixedPoolTier { count: 16, buf_size: 4096 }],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 1 {
+                let (tx, mut rx) = monterey::lease_channel(64);
+                *tx_slot2.lock().unwrap() = Some(tx);
+                let rc = rc.clone();
+
+                monterey::spawn(async move {
+                    for _ in 0..count {
+                        let local = rx.recv().await.expect("expected buffer");
+                        let n = local.as_slice()[0] as usize;
+                        assert!(n < count);
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        drop(local);
+                    }
+                });
+            }
+
+            if core_id == 0 {
+                let pr = pr.clone();
+                let done = done2.clone();
+                let tx_slot = tx_slot.clone();
+
+                monterey::spawn(async move {
+                    sleep(Duration::from_millis(50)).await;
+                    let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
+
+                    let pool = waiting_pool(DEFAULT_POOL);
+                    for i in 0..count {
+                        let mut buf = try_acquire_buf(&pool).expect("acquire buf");
+                        buf.as_mut_slice()[0] = i as u8;
+                        buf.set_len(1);
+                        tx.send(buf).ok();
+                        sleep(Duration::from_millis(20)).await;
+                    }
+
+                    // Wait for all returns.
+                    sleep(Duration::from_millis(500)).await;
+                    *pr.lock().unwrap() = pool.borrow().available();
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("lease_channel_multiple_buffers timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(received_count.load(Ordering::SeqCst), count);
+    assert_eq!(*pool_recovered.lock().unwrap(), 16);
+}
+
+#[test]
+fn lease_drop_without_into_local() {
+    // BufferLease dropped without into_local() should still return to pool.
+    let pool_recovered = Arc::new(std::sync::Mutex::new(0usize));
+    let done = Arc::new(AtomicBool::new(false));
+    let pr = pool_recovered.clone();
+    let done2 = done.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::LeaseSender>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        buffers: BufferConfig {
+            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 1 {
+                let (tx, mut rx) = monterey::lease_channel(64);
+                *tx_slot2.lock().unwrap() = Some(tx);
+
+                monterey::spawn(async move {
+                    let raw = rx.recv_raw().await.expect("expected buffer");
+                    assert_eq!(raw.as_slice(), b"hello");
+                    drop(raw); // BufferLease::drop → pushes to ReturnInbox
+                });
+            }
+
+            if core_id == 0 {
+                let pr = pr.clone();
+                let done = done2.clone();
+                let tx_slot = tx_slot.clone();
+
+                monterey::spawn(async move {
+                    sleep(Duration::from_millis(50)).await;
+                    let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
+
+                    let pool = waiting_pool(DEFAULT_POOL);
+                    let mut buf = try_acquire_buf(&pool).expect("acquire buf");
+                    buf.as_mut_slice()[..5].copy_from_slice(b"hello");
+                    buf.set_len(5);
+                    tx.send(buf).ok();
+
+                    sleep(Duration::from_millis(500)).await;
+                    *pr.lock().unwrap() = pool.borrow().available();
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("lease_drop_without_into_local timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(*pool_recovered.lock().unwrap(), 4);
+}
+
+#[test]
+fn lease_channel_sender_drop_closes_receiver() {
+    let got_none = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let gn = got_none.clone();
+    let done2 = done.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::LeaseSender>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        buffers: BufferConfig {
+            pools: vec![monterey::FixedPoolTier { count: 4, buf_size: 4096 }],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 1 {
+                let (tx, mut rx) = monterey::lease_channel(64);
+                *tx_slot2.lock().unwrap() = Some(tx);
+                let gn = gn.clone();
+                let done = done2.clone();
+
+                monterey::spawn(async move {
+                    let _local = rx.recv().await.expect("expected first buffer");
+                    let result = rx.recv().await;
+                    gn.store(result.is_none(), Ordering::SeqCst);
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+
+            if core_id == 0 {
+                let tx_slot = tx_slot.clone();
+
+                monterey::spawn(async move {
+                    sleep(Duration::from_millis(50)).await;
+                    let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
+
+                    let pool = waiting_pool(DEFAULT_POOL);
+                    let mut buf = try_acquire_buf(&pool).expect("acquire buf");
+                    buf.set_len(1);
+                    buf.as_mut_slice()[0] = 42;
+                    tx.send(buf).ok();
+
+                    sleep(Duration::from_millis(100)).await;
+                    drop(tx);
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("lease_channel_sender_drop timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert!(got_none.load(Ordering::SeqCst));
+}
+
+#[test]
+fn lease_channel_n_to_1_fan_in() {
+    let total_received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let tr = total_received.clone();
+    let done2 = done.clone();
+
+    let num_senders = 3usize;
+    let msgs_per_sender = 4usize;
+
+    let tx_slots: Arc<std::sync::Mutex<Vec<Option<monterey::LeaseSender>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tx_slots2 = tx_slots.clone();
+
+    let config = RuntimeConfig {
+        core_count: 4,
+        buffers: BufferConfig {
+            pools: vec![monterey::FixedPoolTier { count: 32, buf_size: 4096 }],
+            alignment: 4096,
+            huge_pages: monterey::HugePages::Never,
+            ..BufferConfig::default()
+        },
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 3 {
+                let mut receivers = Vec::new();
+                {
+                    let mut slots = tx_slots2.lock().unwrap();
+                    for _i in 0..num_senders {
+                        let (tx, rx) = monterey::lease_channel(32);
+                        slots.push(Some(tx));
+                        receivers.push(rx);
+                    }
+                }
+
+                let tr = tr.clone();
+                let done = done2.clone();
+                let expected = num_senders * msgs_per_sender;
+
+                monterey::spawn(async move {
+                    let mut count = 0;
+                    while count < expected {
+                        for rx in receivers.iter_mut() {
+                            if let Ok(local) = rx.try_recv() {
+                                assert!(!local.is_empty());
+                                count += 1;
+                                tr.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        monterey::yield_now().await;
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+
+            if core_id < num_senders {
+                let tx_slots = tx_slots.clone();
+                let sender_id = core_id;
+
+                monterey::spawn(async move {
+                    sleep(Duration::from_millis(100)).await;
+                    let mut tx = tx_slots.lock().unwrap()[sender_id]
+                        .take()
+                        .expect("sender not set");
+
+                    for i in 0..msgs_per_sender {
+                        let pool = waiting_pool(DEFAULT_POOL);
+                        let mut buf = try_acquire_buf(&pool).expect("acquire buf");
+                        buf.as_mut_slice()[0] = (sender_id * 10 + i) as u8;
+                        buf.set_len(1);
+                        tx.send(buf).ok();
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(15) {
+            panic!(
+                "lease_channel_n_to_1 timed out (received {}/{})",
+                total_received.load(Ordering::SeqCst),
+                num_senders * msgs_per_sender,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(
+        total_received.load(Ordering::SeqCst),
+        num_senders * msgs_per_sender
+    );
+}

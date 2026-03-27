@@ -6,6 +6,7 @@
 //! any I/O or reactor code.
 
 pub mod core_thread;
+pub mod cross_core;
 pub mod executor;
 pub mod join;
 pub mod queue;
@@ -29,8 +30,8 @@ pub use spawn::{spawn, spawn_on_queue, yield_if_needed, yield_now, JoinHandle};
 pub use spawn_on::{spawn_on, RemoteJoinHandle};
 pub use task::{TaskId, TaskState};
 pub use waker::{
-    create_waker, drain_external_wakes, init_external_wake_arrays, CURRENT_TASK_ID, EXTERNAL_WAKES,
-    WAKE_EVENTFDS,
+    create_waker, drain_external_wakes, init_external_wake_arrays, publish_return_inbox,
+    return_inbox_for, CURRENT_TASK_ID, EXTERNAL_WAKES, RETURN_INBOXES, WAKE_EVENTFDS,
 };
 
 thread_local! {

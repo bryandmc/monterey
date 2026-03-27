@@ -33,9 +33,7 @@ use std::rc::Rc;
 /// Callback for XDP busy-poll mode. Returns `true` if work was done.
 pub type XdpPollFn = Box<dyn FnMut() -> bool>;
 
-use monterey_buffers::{
-    fixed::FixedBufferPool, ProvidedBufRing, SharedBufferPool, SharedWaitingPool, WaitingBufferPool,
-};
+use monterey_buffers::{BufferPool, ProvidedBufRing, SharedWaitingPool, WaitingBufferPool};
 
 // ── CoreContext ──────────────────────────────────────────────────────────────
 
@@ -54,7 +52,8 @@ use monterey_buffers::{
 pub struct CoreContext {
     pub reactor: UnsafeCell<Reactor>,
     pub provided_ring: Rc<ProvidedBufRing>,
-    pub waiting_pool: SharedWaitingPool,
+    /// Fixed buffer pools, indexed by `PoolId`. Pool 0 is the default (large).
+    pub waiting_pools: Vec<SharedWaitingPool>,
     /// XDP busy-poll callbacks — drained every event loop turn.
     pub xdp_poll_fns: UnsafeCell<Vec<XdpPollFn>>,
     /// Cooperative preemption flag. Set by the executor when the wall-clock
@@ -62,6 +61,15 @@ pub struct CoreContext {
     /// Lives here (not in its own TLS) so it's accessed through the same
     /// `CORE_CTX` pointer as everything else.
     pub need_preempt: Cell<bool>,
+    /// Deferred cleanup callbacks — double-buffered for safe timing.
+    ///
+    /// Callbacks pushed to `deferred_pending` during event loop iteration N
+    /// are moved to `deferred_ready` at the start of iteration N+1, then
+    /// drained after CQE processing. This guarantees at least one full
+    /// submit+wait cycle has passed (so any cancel SQE has been flushed
+    /// and the corresponding -ECANCELED CQE has been processed by the kernel).
+    deferred_ready: UnsafeCell<Vec<Box<dyn FnOnce()>>>,
+    deferred_pending: UnsafeCell<Vec<Box<dyn FnOnce()>>>,
 }
 
 impl CoreContext {
@@ -69,14 +77,16 @@ impl CoreContext {
     pub fn new(
         reactor: Reactor,
         provided_ring: Rc<ProvidedBufRing>,
-        waiting_pool: SharedWaitingPool,
+        waiting_pools: Vec<SharedWaitingPool>,
     ) -> Self {
         Self {
             reactor: UnsafeCell::new(reactor),
             provided_ring,
-            waiting_pool,
+            waiting_pools,
             xdp_poll_fns: UnsafeCell::new(Vec::new()),
             need_preempt: Cell::new(false),
+            deferred_ready: UnsafeCell::new(Vec::new()),
+            deferred_pending: UnsafeCell::new(Vec::new()),
         }
     }
 }
@@ -191,42 +201,30 @@ pub fn current_provided_ring() -> Rc<ProvidedBufRing> {
     })
 }
 
-/// Get the current core's waiting buffer pool.
+/// Get a waiting pool by `PoolId`.
 ///
 /// # Panics
-/// Panics if called outside a monterey core thread.
+/// Panics if called outside a monterey core thread or if the pool ID is out of range.
 #[inline]
-pub fn current_waiting_pool() -> SharedWaitingPool {
+pub fn waiting_pool(id: monterey_buffers::PoolId) -> SharedWaitingPool {
     CORE_CTX.with(|c| {
         let ptr = c.get();
-        assert!(
-            !ptr.is_null(),
-            "current_waiting_pool: not on a monterey core thread"
-        );
+        assert!(!ptr.is_null(), "waiting_pool: not on a monterey core thread");
         // SAFETY: single-threaded, ptr is valid.
-        unsafe { (*ptr).waiting_pool.clone() }
+        unsafe { (&(*ptr).waiting_pools)[id.0 as usize].clone() }
     })
 }
 
-/// Acquire a buffer from the current core's waiting pool, suspending if
-/// the pool is exhausted until another task releases a buffer.
+/// Acquire a buffer from the default pool (`DEFAULT_POOL`), suspending if exhausted.
 #[inline]
-pub fn acquire_buf_async() -> monterey_buffers::AcquireFuture<FixedBufferPool> {
-    let pool = current_waiting_pool();
-    WaitingBufferPool::acquire_async(pool)
+pub fn acquire_buf() -> monterey_buffers::AcquireFuture {
+    acquire_from(monterey_buffers::DEFAULT_POOL)
 }
 
-/// Get the current core's buffer pool as a type-erased `SharedBufferPool`.
-///
-/// This coerces `current_waiting_pool()` to `Rc<RefCell<dyn BufferPool>>`,
-/// sharing the same refcount so that `OwnedBuf::drop` dispatches through
-/// `WaitingBufferPool::release` and wakes waiters.
-///
-/// # Panics
-/// Panics if called outside a monterey core thread.
+/// Acquire a buffer from the given pool, suspending if exhausted.
 #[inline]
-pub fn current_buf_pool() -> SharedBufferPool {
-    current_waiting_pool() as SharedBufferPool
+pub fn acquire_from(id: monterey_buffers::PoolId) -> monterey_buffers::AcquireFuture {
+    WaitingBufferPool::acquire_async(waiting_pool(id))
 }
 
 /// Access the reactor mutably via a raw pointer (for the event loop hot path).
@@ -285,6 +283,44 @@ pub fn has_xdp_pollers() -> bool {
 #[inline]
 pub unsafe fn xdp_poll_fns_from_ptr(ptr: *mut CoreContext) -> &'static mut Vec<XdpPollFn> {
     &mut *(*ptr).xdp_poll_fns.get()
+}
+
+/// Queue a cleanup callback to run after the next CQE dispatch cycle.
+///
+/// Used to defer resource release (e.g., MsgPool entries) until the kernel
+/// has finished with the memory. The callback runs after at least one full
+/// event loop iteration (submit → wait → CQE dispatch) has elapsed.
+///
+/// No-op if called outside a monterey core thread (e.g., during shutdown).
+pub fn defer_cleanup(f: impl FnOnce() + 'static) {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: single-threaded, no concurrent access.
+        unsafe { (*(*ptr).deferred_pending.get()).push(Box::new(f)) };
+    })
+}
+
+/// Rotate and drain deferred cleanup callbacks.
+///
+/// Called once per event loop iteration, after CQE processing.
+/// Drains callbacks that were pending from the previous iteration
+/// (guaranteed safe: their cancel SQEs have been flushed and -ECANCELED
+/// CQEs processed), then rotates so current pending becomes next ready.
+///
+/// # Safety
+/// `ptr` must be a valid `*mut CoreContext`.
+pub unsafe fn drain_deferred_cleanup(ptr: *mut CoreContext) {
+    // Drain the ready buffer (callbacks from the previous iteration).
+    let ready = &mut *(*ptr).deferred_ready.get();
+    for f in ready.drain(..) {
+        f();
+    }
+    // Rotate: pending → ready for the next iteration.
+    let pending = &mut *(*ptr).deferred_pending.get();
+    std::mem::swap(ready, pending);
 }
 
 // ── I/O priority ──────────────────────────────────────────────────────────
@@ -359,4 +395,98 @@ pub fn need_preempt() -> bool {
 #[inline]
 pub unsafe fn set_need_preempt_ptr(ptr: *mut CoreContext, val: bool) {
     (*ptr).need_preempt.set(val);
+}
+
+// ── Remote buffer slot management ──────────────────────────────────────────
+
+/// Per-core bitmap tracking free/used slots for cross-core buffer transfers.
+/// 16 x u64 = 1024 slots.
+struct RemoteSlotBitmap {
+    bits: [u64; 16],
+    base_index: u16,
+}
+
+impl RemoteSlotBitmap {
+    fn new(base_index: u16) -> Self {
+        Self {
+            bits: [u64::MAX; 16],
+            base_index,
+        }
+    }
+
+    fn alloc(&mut self) -> Option<u16> {
+        for (word_idx, word) in self.bits.iter_mut().enumerate() {
+            if *word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                *word &= !(1u64 << bit);
+                return Some(self.base_index + (word_idx * 64 + bit) as u16);
+            }
+        }
+        None
+    }
+
+    fn free(&mut self, index: u16) {
+        let local = (index - self.base_index) as usize;
+        let word_idx = local / 64;
+        let bit = local % 64;
+        self.bits[word_idx] |= 1u64 << bit;
+    }
+}
+
+thread_local! {
+    static REMOTE_SLOTS: std::cell::RefCell<Option<RemoteSlotBitmap>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Initialize the remote buffer slot bitmap for this core.
+/// Called during core init with the base index of the reserved remote slots.
+pub fn install_remote_slots(base_index: u16) {
+    REMOTE_SLOTS.with(|s| {
+        *s.borrow_mut() = Some(RemoteSlotBitmap::new(base_index));
+    });
+}
+
+/// Allocate a remote buffer slot from this core's bitmap.
+/// Returns `None` if all 1024 slots are occupied.
+pub fn alloc_remote_slot() -> Option<u16> {
+    REMOTE_SLOTS.with(|s| s.borrow_mut().as_mut().and_then(|bm| bm.alloc()))
+}
+
+/// Release a buffer back to its owning pool based on the registered buffer index.
+///
+/// Iterates the waiting pools to find which one owns the given index and
+/// releases back to it. Called by the event loop when draining the return inbox.
+///
+/// # Panics
+/// Panics if called outside a monterey core thread or if the index doesn't
+/// belong to any pool.
+pub fn release_to_pool_by_index(index: u16) {
+    CORE_CTX.with(|c| {
+        let ptr = c.get();
+        assert!(
+            !ptr.is_null(),
+            "release_to_pool_by_index: not on a monterey core thread"
+        );
+        // SAFETY: single-threaded, ptr is valid.
+        let pools = unsafe { &(*ptr).waiting_pools };
+        for pool in pools {
+            let p = pool.borrow();
+            // The inner FixedBufferPool knows its own index range.
+            if p.owns_index(index) {
+                drop(p);
+                pool.borrow_mut().release(index);
+                return;
+            }
+        }
+        tracing::warn!(index, "returned buffer index does not belong to any pool");
+    })
+}
+
+/// Free a remote buffer slot back to this core's bitmap.
+pub fn free_remote_slot(index: u16) {
+    REMOTE_SLOTS.with(|s| {
+        if let Some(ref mut bm) = *s.borrow_mut() {
+            bm.free(index);
+        }
+    });
 }

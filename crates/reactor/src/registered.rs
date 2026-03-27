@@ -155,7 +155,7 @@ impl FixedFileTable {
             "mark_occupied: slot {index} out of range (capacity {})",
             self.fds.len()
         );
-        debug_assert!(
+        assert!(
             self.fds[index as usize].is_none(),
             "mark_occupied: slot {index} already occupied"
         );

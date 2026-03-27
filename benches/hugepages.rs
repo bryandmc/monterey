@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use monterey::{
-    accept_once, acquire_buf, close, current_buf_pool, oneshot, open, recv_once, send, shutdown,
+    accept_once, try_acquire_buf, close, waiting_pool, DEFAULT_POOL, oneshot, open, recv_once, send, shutdown,
     spawn, submit_sqe, tcp_connect, tcp_listen, BufferConfig, FixedFd, HugePages, OpenFlags,
     OwnedBuf, RingConfig, Runtime, RuntimeConfig, Shutdown,
 };
@@ -73,8 +73,7 @@ fn run_phase(huge_pages: HugePages, prefix: &'static str) -> Option<Vec<BenchRes
     let config = RuntimeConfig {
         core_count: 1,
         buffers: BufferConfig {
-            fixed_count: 64,
-            fixed_buf_size: BUF_SIZE,
+            pools: vec![monterey::FixedPoolTier { count: 64, buf_size: BUF_SIZE }],
             alignment: 4096,
             huge_pages,
             ..BufferConfig::default()
@@ -152,13 +151,13 @@ async fn run_benchmarks(prefix: &str) -> Vec<BenchResult> {
 // ── memcpy_128k: pure buffer TLB-pressure test ──────────────────────────────
 
 async fn bench_memcpy_128k(prefix: &str) -> BenchResult {
-    let pool = current_buf_pool();
+    let pool = waiting_pool(DEFAULT_POOL);
     let src = vec![0xABu8; BUF_SIZE];
 
     // Warmup.
     let warmup = MEMCPY_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        let mut buf = acquire_buf(&pool).expect("acquire buf for memcpy warmup");
+        let mut buf = try_acquire_buf(&pool).expect("acquire buf for memcpy warmup");
         buf.as_mut_slice()[..BUF_SIZE].copy_from_slice(&src);
         drop(buf);
     }
@@ -166,7 +165,7 @@ async fn bench_memcpy_128k(prefix: &str) -> BenchResult {
     // Measured.
     let t0 = Instant::now();
     for _ in 0..MEMCPY_ITERS {
-        let mut buf = acquire_buf(&pool).expect("acquire buf for memcpy");
+        let mut buf = try_acquire_buf(&pool).expect("acquire buf for memcpy");
         buf.as_mut_slice()[..BUF_SIZE].copy_from_slice(&src);
         drop(buf);
     }
@@ -205,8 +204,8 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
     };
 
     // Pre-fill with aligned 4K write via main ring.
-    let pool = current_buf_pool();
-    let mut buf = acquire_buf(&pool).expect("acquire buf for pre-fill");
+    let pool = waiting_pool(DEFAULT_POOL);
+    let mut buf = try_acquire_buf(&pool).expect("acquire buf for pre-fill");
     buf.as_mut_slice()[..4096].fill(0xAB);
 
     let sqe = io_uring::opcode::WriteFixed::new(
@@ -243,8 +242,8 @@ async fn do_read_fixed_4k(fd: FixedFd, buf: &mut OwnedBuf) -> std::io::Result<us
 }
 
 async fn bench_direct_read_4k(fd: FixedFd, prefix: &str) -> BenchResult {
-    let pool = current_buf_pool();
-    let mut buf = acquire_buf(&pool).expect("acquire buf for direct read");
+    let pool = waiting_pool(DEFAULT_POOL);
+    let mut buf = try_acquire_buf(&pool).expect("acquire buf for direct read");
 
     let warmup = DIRECT_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
@@ -277,8 +276,8 @@ async fn do_write_fixed_4k(fd: FixedFd, buf: &OwnedBuf) -> std::io::Result<()> {
 }
 
 async fn bench_direct_write_4k(fd: FixedFd, prefix: &str) -> BenchResult {
-    let pool = current_buf_pool();
-    let mut buf = acquire_buf(&pool).expect("acquire buf for direct write");
+    let pool = waiting_pool(DEFAULT_POOL);
+    let mut buf = try_acquire_buf(&pool).expect("acquire buf for direct write");
     buf.as_mut_slice()[..4096].fill(0xAB);
 
     let warmup = DIRECT_ITERS / WARMUP_FRACTION;

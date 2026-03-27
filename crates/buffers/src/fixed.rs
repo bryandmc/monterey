@@ -9,8 +9,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::aligned::{AlignedBuffer, MmapRegion};
-use crate::pool::{acquire_buf, BufferPool, FixedBuf, SharedBufferPool};
-use crate::{BufferConfig, HugePages};
+use crate::pool::{try_acquire_buf, BufferPool, FixedBuf};
+use crate::waiting::SharedWaitingPool;
+use crate::HugePages;
 
 /// Backing storage for the fixed buffer pool — either individual heap
 /// allocations or a single contiguous mmap region (for huge pages).
@@ -59,49 +60,53 @@ pub struct FixedBufferPool {
 }
 
 impl FixedBufferPool {
-    /// Allocate a new pool and wrap it in a shared reference.
-    ///
-    /// `index_offset` is the starting global buffer index. In the tiered
-    /// registration scheme this equals `ring_count` (the number of provided
-    /// ring buffers that occupy indexes `0..ring_count`).
-    pub fn new_shared(config: &BufferConfig, index_offset: u16) -> Rc<RefCell<Self>> {
-        let storage = if config.huge_pages == HugePages::Never {
-            let buffers: Vec<_> = (0..config.fixed_count)
-                .map(|_| AlignedBuffer::alloc(config.fixed_buf_size, config.alignment))
+    /// Allocate a pool with explicit size parameters.
+    pub fn new_shared_with_size(
+        count: usize,
+        buf_size: usize,
+        alignment: usize,
+        huge_pages: HugePages,
+        index_offset: u16,
+    ) -> Rc<RefCell<Self>> {
+        let storage = if huge_pages == HugePages::Never {
+            let buffers: Vec<_> = (0..count)
+                .map(|_| AlignedBuffer::alloc(buf_size, alignment))
                 .collect();
             FixedStorage::Heap(buffers)
         } else {
             assert!(
-                config.fixed_buf_size.is_multiple_of(config.alignment),
-                "fixed_buf_size ({}) must be a multiple of alignment ({}) for contiguous mmap",
-                config.fixed_buf_size,
-                config.alignment,
+                buf_size.is_multiple_of(alignment),
+                "buf_size ({buf_size}) must be a multiple of alignment ({alignment}) for contiguous mmap",
             );
-            let total = config.fixed_count * config.fixed_buf_size;
-            let region = MmapRegion::alloc(total, config.huge_pages)
+            let total = count * buf_size;
+            let region = MmapRegion::alloc(total, huge_pages)
                 .expect("fixed buffer pool mmap allocation failed");
             FixedStorage::Mmap {
                 region,
-                count: config.fixed_count,
-                buf_size: config.fixed_buf_size,
+                count,
+                buf_size,
             }
         };
 
-        let free_stack = (index_offset..index_offset + config.fixed_count as u16)
+        let free_stack = (index_offset..index_offset + count as u16)
             .rev()
             .collect();
         Rc::new(RefCell::new(Self {
             storage,
             free_stack,
-            buf_size: config.fixed_buf_size,
+            buf_size,
             index_offset,
         }))
     }
 
-    /// Convenience: acquire a `FixedBuf` from a shared `FixedBufferPool`.
-    pub fn acquire(pool: &Rc<RefCell<Self>>) -> Option<FixedBuf> {
-        let shared: SharedBufferPool = pool.clone();
-        acquire_buf(&shared)
+    /// Convenience: acquire a `FixedBuf` from a shared waiting pool.
+    pub fn acquire(pool: &SharedWaitingPool) -> Option<FixedBuf> {
+        try_acquire_buf(pool)
+    }
+
+    /// Check whether a buffer index belongs to this pool's range.
+    pub fn owns_index(&self, index: u16) -> bool {
+        index >= self.index_offset && (index - self.index_offset) < self.storage.count() as u16
     }
 }
 
@@ -115,7 +120,7 @@ impl BufferPool for FixedBufferPool {
 
     fn release(&mut self, index: u16) {
         let count = self.storage.count();
-        debug_assert!(
+        assert!(
             index >= self.index_offset && (index - self.index_offset) < count as u16,
             "release index {index} out of range [{}, {})",
             self.index_offset,
@@ -153,32 +158,26 @@ impl BufferPool for FixedBufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WaitingBufferPool;
 
-    fn test_config(count: usize, buf_size: usize) -> BufferConfig {
-        BufferConfig {
-            fixed_count: count,
-            fixed_buf_size: buf_size,
-            alignment: 4096,
-            ..BufferConfig::default()
-        }
+    fn make_pool(count: usize, buf_size: usize, offset: u16) -> SharedWaitingPool {
+        let inner = FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Never, offset);
+        WaitingBufferPool::new(inner)
     }
 
     #[test]
     fn pool_acquire_release() {
-        let config = test_config(4, 4096);
-        let pool = FixedBufferPool::new_shared(&config, 0);
+        let pool = make_pool(4, 4096, 0);
         let buf = FixedBufferPool::acquire(&pool).unwrap();
         let idx = buf.index();
         drop(buf);
-        // After release, we can acquire again and should get a slot back.
         let buf2 = FixedBufferPool::acquire(&pool).unwrap();
         assert_eq!(buf2.index(), idx);
     }
 
     #[test]
     fn pool_exhaust() {
-        let config = test_config(2, 4096);
-        let pool = FixedBufferPool::new_shared(&config, 0);
+        let pool = make_pool(2, 4096, 0);
         let _b1 = FixedBufferPool::acquire(&pool).unwrap();
         let _b2 = FixedBufferPool::acquire(&pool).unwrap();
         assert!(FixedBufferPool::acquire(&pool).is_none());
@@ -186,22 +185,19 @@ mod tests {
 
     #[test]
     fn pool_capacity_matches_config() {
-        let config = test_config(16, 4096);
-        let pool = FixedBufferPool::new_shared(&config, 0);
+        let pool = make_pool(16, 4096, 0);
         assert_eq!(pool.borrow().capacity(), 16);
     }
 
     #[test]
     fn pool_buf_size_matches_config() {
-        let config = test_config(4, 8192);
-        let pool = FixedBufferPool::new_shared(&config, 0);
+        let pool = make_pool(4, 8192, 0);
         assert_eq!(pool.borrow().buf_size(), 8192);
     }
 
     #[test]
     fn pool_available_tracks_correctly() {
-        let config = test_config(4, 4096);
-        let pool = FixedBufferPool::new_shared(&config, 0);
+        let pool = make_pool(4, 4096, 0);
         assert_eq!(pool.borrow().available(), 4);
         let _b = FixedBufferPool::acquire(&pool).unwrap();
         assert_eq!(pool.borrow().available(), 3);
@@ -209,18 +205,15 @@ mod tests {
 
     #[test]
     fn pool_index_offset() {
-        let config = test_config(4, 4096);
         let offset = 256u16;
-        let pool = FixedBufferPool::new_shared(&config, offset);
+        let pool = make_pool(4, 4096, offset);
 
-        // All acquired indexes should be in [offset..offset+count).
         let b1 = FixedBufferPool::acquire(&pool).unwrap();
         let b2 = FixedBufferPool::acquire(&pool).unwrap();
         assert!(b1.index() >= offset && b1.index() < offset + 4);
         assert!(b2.index() >= offset && b2.index() < offset + 4);
         assert_ne!(b1.index(), b2.index());
 
-        // Release and re-acquire should return the same index.
         let idx = b2.index();
         drop(b2);
         let b3 = FixedBufferPool::acquire(&pool).unwrap();
@@ -229,18 +222,11 @@ mod tests {
 
     #[test]
     fn pool_mmap_auto_acquire_release() {
-        let config = BufferConfig {
-            fixed_count: 4,
-            fixed_buf_size: 4096,
-            alignment: 4096,
-            huge_pages: HugePages::Auto,
-            ..BufferConfig::default()
-        };
-        let pool = FixedBufferPool::new_shared(&config, 0);
+        let inner = FixedBufferPool::new_shared_with_size(4, 4096, 4096, HugePages::Auto, 0);
+        let pool = WaitingBufferPool::new(inner);
         assert_eq!(pool.borrow().capacity(), 4);
 
         let mut buf = FixedBufferPool::acquire(&pool).unwrap();
-        // Write to the mmap-backed buffer.
         unsafe { buf.as_mut_ptr().write(0xAB) };
         let idx = buf.index();
         drop(buf);
@@ -251,18 +237,10 @@ mod tests {
 
     #[test]
     fn pool_mmap_iovecs_contiguous() {
-        let config = BufferConfig {
-            fixed_count: 4,
-            fixed_buf_size: 8192,
-            alignment: 4096,
-            huge_pages: HugePages::Auto,
-            ..BufferConfig::default()
-        };
-        let pool = FixedBufferPool::new_shared(&config, 0);
-        let iovecs = pool.borrow().as_iovecs();
+        let inner = FixedBufferPool::new_shared_with_size(4, 8192, 4096, HugePages::Auto, 0);
+        let iovecs = inner.borrow().as_iovecs();
         assert_eq!(iovecs.len(), 4);
 
-        // Buffers should be contiguous in memory.
         for i in 1..4 {
             let prev_end = iovecs[i - 1].iov_base as usize + iovecs[i - 1].iov_len;
             assert_eq!(iovecs[i].iov_base as usize, prev_end);
@@ -274,22 +252,14 @@ mod tests {
 
     #[test]
     fn pool_auto_uses_mmap_storage() {
-        // Enough buffers for >2MB total, proving the Mmap storage path.
         let count = 64;
         let buf_size = 4096;
-        let config = BufferConfig {
-            fixed_count: count,
-            fixed_buf_size: buf_size,
-            alignment: 4096,
-            huge_pages: HugePages::Auto,
-            ..BufferConfig::default()
-        };
-        let pool = FixedBufferPool::new_shared(&config, 0);
+        let inner = FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Auto, 0);
+        let pool = WaitingBufferPool::new(inner.clone());
 
         assert_eq!(pool.borrow().capacity(), count);
         assert_eq!(pool.borrow().available(), count);
 
-        // Acquire and release a buffer.
         let mut buf = FixedBufferPool::acquire(&pool).unwrap();
         unsafe {
             buf.as_mut_ptr().write(0xCD);
@@ -301,8 +271,7 @@ mod tests {
         assert_eq!(buf2.index(), idx);
         drop(buf2);
 
-        // Verify contiguous iovecs (proves Mmap storage, not Heap).
-        let iovecs = pool.borrow().as_iovecs();
+        let iovecs = inner.borrow().as_iovecs();
         assert_eq!(iovecs.len(), count);
         for i in 1..count {
             let prev_end = iovecs[i - 1].iov_base as usize + iovecs[i - 1].iov_len;

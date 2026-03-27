@@ -3,13 +3,11 @@
 //! The `BufferPool` trait abstracts over different allocation strategies.
 //! `FixedBuf` is the unified buffer handle with mutable ownership and a
 //! tracked valid-data length. It auto-releases on drop.
+//!
+//! No `dyn BufferPool` — `FixedBuf` stores the concrete `SharedWaitingPool`
+//! type directly, eliminating vtable dispatch on every acquire/release.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-/// Type-erased, ref-counted pool handle.
-/// Used throughout the runtime to share a pool between the reactor and I/O handles.
-pub type SharedBufferPool = Rc<RefCell<dyn BufferPool>>;
+use crate::waiting::SharedWaitingPool;
 
 /// Allocator for kernel-registered I/O buffers.
 ///
@@ -38,13 +36,14 @@ pub trait BufferPool {
     fn as_iovecs(&self) -> Vec<libc::iovec>;
 }
 
-/// Try to acquire a `FixedBuf` from a shared pool.
+/// Try to acquire a `FixedBuf` from a shared waiting pool (non-blocking).
 ///
-/// The returned `FixedBuf` holds a clone of `pool` and releases back to it on drop.
-pub fn acquire_buf(pool: &SharedBufferPool) -> Option<FixedBuf> {
+/// Returns `None` if the pool is exhausted. The returned `FixedBuf` holds a
+/// reference to `pool` and releases back to it on drop.
+pub fn try_acquire_buf(pool: &SharedWaitingPool) -> Option<FixedBuf> {
     let (index, ptr, capacity) = pool.borrow_mut().try_acquire_raw()?;
     Some(FixedBuf {
-        pool: pool.clone(),
+        pool: Some(pool.clone()),
         index,
         ptr,
         capacity,
@@ -58,23 +57,25 @@ pub fn acquire_buf(pool: &SharedBufferPool) -> Option<FixedBuf> {
 /// post-I/O) into a single type. Use `set_len()` after a read to mark the
 /// number of valid bytes, then `as_slice()` to access them.
 ///
-/// Returns the buffer to the pool on drop.
+/// Returns the buffer to the pool on drop. Uses the concrete
+/// `SharedWaitingPool` type — no `dyn` dispatch.
 pub struct FixedBuf {
-    pub(crate) pool: SharedBufferPool,
+    /// The pool this buffer belongs to. `None` only for `from_slice()` test buffers.
+    pub(crate) pool: Option<SharedWaitingPool>,
     pub(crate) index: u16,
     pub(crate) ptr: *mut u8,
     pub(crate) capacity: usize,
     pub(crate) len: usize,
 }
 
-// SAFETY: FixedBuf is !Send by virtue of SharedBufferPool (Rc<>) being !Send.
+// SAFETY: FixedBuf is !Send by virtue of SharedWaitingPool (Rc<>) being !Send.
 // This is correct — FixedBufs must stay on their originating core thread.
 
 impl FixedBuf {
     /// Construct from raw components and a shared pool reference.
-    pub fn new(pool: SharedBufferPool, index: u16, ptr: *mut u8, capacity: usize) -> Self {
+    pub fn new(pool: SharedWaitingPool, index: u16, ptr: *mut u8, capacity: usize) -> Self {
         Self {
-            pool,
+            pool: Some(pool),
             index,
             ptr,
             capacity,
@@ -85,14 +86,11 @@ impl FixedBuf {
     /// Create a temporary FixedBuf from a slice (does not register with any pool).
     /// Used in tests and simple examples.
     pub fn from_slice(data: &[u8]) -> Self {
-        // Leaks a boxed copy of data. Only for tests/examples.
         let boxed = data.to_vec().into_boxed_slice();
         let len = boxed.len();
         let ptr = Box::into_raw(boxed) as *mut u8;
-        // Use a no-op pool.
-        let pool: SharedBufferPool = Rc::new(RefCell::new(NopPool { ptr, len }));
         FixedBuf {
-            pool,
+            pool: None,
             index: 0,
             ptr,
             capacity: len,
@@ -168,11 +166,53 @@ impl FixedBuf {
         self.set_len(len);
         self
     }
+
+    /// Detach this buffer from its pool for cross-core transfer.
+    ///
+    /// The buffer will NOT be released back to its pool on drop.
+    /// Returns the raw components. The caller is responsible for eventually
+    /// returning the buffer to its origin pool (e.g., via MSG_RING).
+    pub fn detach(self) -> DetachedFixedBuf {
+        let d = DetachedFixedBuf {
+            ptr: self.ptr,
+            capacity: self.capacity,
+            len: self.len,
+            index: self.index,
+        };
+        // Skip Drop — don't release to pool, don't free memory.
+        std::mem::forget(self);
+        d
+    }
 }
+
+/// Raw components of a detached buffer, suitable for cross-core transfer.
+///
+/// Created by [`FixedBuf::detach()`]. The buffer memory remains registered
+/// on the origin core's io_uring ring. The caller must arrange for the buffer
+/// to be returned to its origin pool when done.
+pub struct DetachedFixedBuf {
+    pub ptr: *mut u8,
+    pub capacity: usize,
+    pub len: usize,
+    pub index: u16,
+}
+
+// SAFETY: DetachedFixedBuf is just raw components (pointer + metadata).
+// The caller ensures the memory is valid and coordinates return to the
+// origin pool. The pointer refers to kernel-pinned memory (registered
+// via IORING_REGISTER_BUFFERS on the origin core).
+unsafe impl Send for DetachedFixedBuf {}
 
 impl Drop for FixedBuf {
     fn drop(&mut self) {
-        self.pool.borrow_mut().release(self.index);
+        if let Some(ref pool) = self.pool {
+            pool.borrow_mut().release(self.index);
+        } else {
+            // from_slice test path: free the heap allocation.
+            unsafe {
+                let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.capacity));
+            }
+        }
     }
 }
 
@@ -238,37 +278,6 @@ impl FixedBufSlice {
 
     pub fn index(&self) -> u16 {
         self.index
-    }
-}
-
-// ── No-op pool for FixedBuf::from_slice ──────────────────────────────────────
-
-struct NopPool {
-    ptr: *mut u8,
-    len: usize,
-}
-
-impl BufferPool for NopPool {
-    fn try_acquire_raw(&mut self) -> Option<(u16, *mut u8, usize)> {
-        Some((0, self.ptr, self.len))
-    }
-    fn release(&mut self, _index: u16) {
-        // Free the boxed allocation on release.
-        unsafe {
-            let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.ptr, self.len));
-        }
-    }
-    fn buf_size(&self) -> usize {
-        self.len
-    }
-    fn available(&self) -> usize {
-        0
-    }
-    fn capacity(&self) -> usize {
-        1
-    }
-    fn as_iovecs(&self) -> Vec<libc::iovec> {
-        vec![]
     }
 }
 

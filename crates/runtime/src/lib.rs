@@ -48,9 +48,12 @@
 //! ```
 
 mod blocking;
+#[allow(deprecated)]
 pub mod buffer_channel;
+
 pub mod cluster;
 pub mod cross_channel;
+pub mod lease;
 mod select;
 pub mod spsc;
 
@@ -82,7 +85,11 @@ pub use monterey_reactor::{acquire_buf, acquire_from, current_provided_ring, wai
 pub use cross_channel::{
     cross_channel, cross_channel_mpsc, CrossMpscSender, CrossReceiver, CrossSender,
 };
+#[allow(deprecated)]
 pub use buffer_channel::{buffer_channel, BufferReceiver, BufferSender, RemoteBuf};
+pub use lease::{
+    lease_channel, lease_channel_default, BufferLease, LeaseReceiver, LeaseSender, LocalLease,
+};
 pub use spsc::{spsc_channel, SpscReceiver, SpscSender};
 
 // Reactor — configuration and low-level submission (always available).

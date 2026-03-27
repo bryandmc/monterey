@@ -137,7 +137,7 @@ monterey never uses synchronous libc calls for I/O operations that have io_uring
 Buffer management is explicit. The runtime pre-allocates two tiers of buffers at startup:
 
 - **Provided ring buffers** (4 KiB): used by multishot recv. The kernel picks a buffer from the ring on each completion.
-- **Fixed pool buffers** (128 KiB): used for file and NVMe I/O. Acquired via `acquire_buf_async()` or the pool directly.
+- **Fixed pool buffers** (128 KiB): used for file and NVMe I/O. Acquired via `acquire_buf()` or the pool directly.
 
 Both tiers are registered with the kernel once via `IORING_REGISTER_BUFFERS`, eliminating per-I/O `copy_from_user`/`copy_to_user` overhead.
 

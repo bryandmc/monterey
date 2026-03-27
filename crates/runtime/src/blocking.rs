@@ -14,8 +14,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
-use monterey_executor::{TaskId, EVENTFD_FIXED, EVENTFD_RAW, EXTERNAL_WAKES};
-use monterey_reactor::FixedFd;
+use monterey_executor::{TaskId, EVENTFD_RAW, EXTERNAL_WAKES};
 
 // ── Blocking thread pool ────────────────────────────────────────────────────
 
@@ -103,38 +102,13 @@ pub(crate) fn shutdown_pool() {
     }
 }
 
-// ── Eventfd wake reader ─────────────────────────────────────────────────────
-
-/// Spawn the eventfd reader task on this core.
-///
-/// Called during core init (from `Runtime::start`'s init_fn wrapper).
-/// The task loops forever, reading from the eventfd and draining the
-/// external wake queue into thread-local PENDING_WAKES.
-pub(crate) fn spawn_eventfd_reader(core_id: usize) {
-    let eventfd_fd = EVENTFD_FIXED
-        .with(|f| f.get())
-        .expect("eventfd not initialized before reader spawn");
-
-    monterey_executor::spawn(async move {
-        eventfd_wake_reader(eventfd_fd, core_id).await;
-    });
-}
-
-/// Async loop that reads from the core's eventfd and drains external wakes.
-///
-/// When idle, the READ SQE is in-flight on the ring. When an external thread
-/// writes to the eventfd, the READ completes → CQE → core unblocks → this
-/// task runs → drains the external wake queue → pushes real task wakes.
-async fn eventfd_wake_reader(eventfd_fd: FixedFd, core_id: usize) {
-    let mut buf = [0u8; 8];
-    loop {
-        // Async read via io_uring — blocks until external thread writes to eventfd.
-        // eventfd ignores offset; we pass 0.
-        let _ = monterey_fs::read_into(eventfd_fd, 0, &mut buf).await;
-        // Drain the external wake queue → push_wake for each task.
-        monterey_executor::drain_external_wakes(core_id);
-    }
-}
+// ── Eventfd wake ──────────────────────────────────────────────────────────
+//
+// The eventfd read is now handled directly by the event loop in core_thread.rs.
+// No async reader task needed — the event loop submits an io_uring read on the
+// eventfd, and when the CQE arrives (OpType::EventFdWake), it drains the shared
+// wake queue and re-arms the read. This eliminates the async task overhead and
+// the timing gaps that caused missed wakes.
 
 // ── spawn_blocking ──────────────────────────────────────────────────────────
 

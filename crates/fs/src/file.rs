@@ -6,7 +6,7 @@ use std::path::Path;
 
 use monterey_buffers::{BufferRef, DetachedBuf, OwnedBuf};
 use monterey_reactor::submit::{check_io_result, YieldOnCompletion};
-use monterey_reactor::{acquire_buf_async, with_reactor_mut, FixedFd};
+use monterey_reactor::{acquire_buf, with_reactor_mut, FixedFd};
 
 /// Stack-allocated NUL-terminated path buffer.
 ///
@@ -456,7 +456,7 @@ pub async fn write_buf(fd: FixedFd, offset: u64, buf: &OwnedBuf) -> io::Result<u
 /// # }
 /// ```
 pub async fn read(fd: FixedFd, offset: u64) -> io::Result<BufferRef> {
-    let buf = acquire_buf_async().await;
+    let buf = acquire_buf().await;
     read_buf(fd, offset, buf).await
 }
 
@@ -659,6 +659,11 @@ pub async fn fdatasync(fd: FixedFd) -> io::Result<()> {
 }
 
 /// Close a fixed fd and deregister it from the reactor.
+///
+/// The slot is deregistered from our local tracking immediately (before
+/// the close SQE is processed by the kernel) to prevent races with
+/// multishot accept, which auto-allocates fd slots and may reuse a slot
+/// while the close is still in flight.
 pub async fn close(fd: FixedFd) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
@@ -668,15 +673,18 @@ pub async fn close(fd: FixedFd) -> io::Result<()> {
             .user_data(ud);
 
         reactor.push_sqe(sqe);
+
+        // Deregister immediately — the kernel will free the slot when it
+        // processes the close SQE. If multishot accept reuses the slot
+        // before the CQE arrives, mark_occupied() won't conflict with
+        // stale tracking. Matches close_fixed_fd_background() semantics.
+        reactor.deregister_fixed_fd(fd);
+
         slot_id
     });
 
     let (result, _flags) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
-
-    with_reactor_mut(|reactor| {
-        reactor.deregister_fixed_fd(fd);
-    });
 
     Ok(())
 }

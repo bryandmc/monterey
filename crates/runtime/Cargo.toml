@@ -31,6 +31,7 @@ nix.workspace = true
 slab.workspace = true
 futures.workspace = true
 io-uring.workspace = true
+tracing.workspace = true
 
 # Core (always required)
 monterey-reactor.workspace = true

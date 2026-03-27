@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use monterey_buffers::SharedBufferPool;
+use monterey_buffers::SharedWaitingPool;
 use monterey_reactor::submit::{check_io_result, YieldOnCompletion};
-use monterey_reactor::{current_buf_pool, with_reactor_mut, FixedFd};
+use monterey_reactor::{waiting_pool, with_reactor_mut, FixedFd};
 
 use crate::command::{NvmeCommand, NVME_IOCTL_ADMIN_CMD};
 use crate::error::NvmeError;
@@ -27,7 +27,7 @@ pub struct NvmeDevice {
     params: NvmeDeviceParams,
 
     /// Reference to this core's buffer pool.
-    buf_pool: SharedBufferPool,
+    buf_pool: SharedWaitingPool,
 }
 
 impl NvmeDevice {
@@ -36,7 +36,7 @@ impl NvmeDevice {
     /// Issues an Identify Namespace admin command to populate device parameters
     /// (LBA size, namespace size, optimal I/O boundary, etc.).
     ///
-    /// Must be called from a monterey core thread (uses `current_buf_pool()`).
+    /// Must be called from a monterey core thread (uses `waiting_pool()`).
     pub async fn open(path: &Path) -> Result<Self, NvmeError> {
         // Open the character device via io_uring IORING_OP_OPENAT.
         let path_str = path
@@ -117,7 +117,7 @@ impl NvmeDevice {
         // Close the raw fd — the fixed file table entry keeps the kernel file alive.
         unsafe { libc::close(raw_fd) };
 
-        let buf_pool = current_buf_pool();
+        let buf_pool = waiting_pool(monterey_buffers::DEFAULT_POOL);
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -144,7 +144,7 @@ impl NvmeDevice {
         &self.path
     }
 
-    pub fn buf_pool(&self) -> &SharedBufferPool {
+    pub fn buf_pool(&self) -> &SharedWaitingPool {
         &self.buf_pool
     }
 }

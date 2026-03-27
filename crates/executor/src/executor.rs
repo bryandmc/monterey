@@ -170,6 +170,55 @@ impl Executor {
                     }
                 }
             }
+            6 => {
+                // ChannelMessage — payload is a pointer to a ChannelEnvelope.
+                // The envelope carries monomorphized function pointers that
+                // handle dispatch directly (no registry, no handler).
+                // SAFETY: the sender Box::into_raw'd this envelope.
+                let envelope = unsafe {
+                    Box::from_raw(payload as *mut crate::cross_core::ChannelEnvelope)
+                };
+                unsafe { (envelope.push_fn)(envelope.inbox, envelope.data) };
+            }
+            7 => {
+                // ChannelClose — payload is a pointer to a CloseEnvelope.
+                // SAFETY: the sender Box::into_raw'd this envelope.
+                let envelope = unsafe {
+                    Box::from_raw(payload as *mut crate::cross_core::CloseEnvelope)
+                };
+                unsafe {
+                    (envelope.close_fn)(envelope.inbox);
+                    (envelope.rc_drop_fn)(envelope.rc_ptr);
+                };
+            }
+            8 => {
+                // BufferTransfer — envelope carries push_fn for direct dispatch.
+                let envelope = unsafe {
+                    *Box::from_raw(payload as *mut crate::cross_core::BufferTransferEnvelope)
+                };
+                unsafe { (envelope.push_fn)(envelope.inbox, envelope) };
+            }
+            9 => {
+                // BufferReturn — payload encodes (pool_id, index).
+                // Release buffer back to its origin pool on this core.
+                let pool_id = monterey_buffers::PoolId((payload >> 16) as u8);
+                let index = payload as u16;
+                let pool = monterey_reactor::waiting_pool(pool_id);
+                monterey_buffers::BufferPool::release(
+                    &mut *pool.borrow_mut(),
+                    index,
+                );
+            }
+            10 => {
+                // BufferChannelClose — envelope carries close_fn + rc_drop_fn.
+                let envelope = unsafe {
+                    Box::from_raw(payload as *mut crate::cross_core::BufferCloseEnvelope)
+                };
+                unsafe {
+                    (envelope.close_fn)(envelope.inbox);
+                    (envelope.rc_drop_fn)(envelope.rc_ptr);
+                };
+            }
             _ => {
                 // Unknown message type — ignore.
             }
@@ -187,6 +236,7 @@ impl Executor {
     pub fn set_typed_message_handler(&mut self, handler: Box<dyn Fn(TypedEnvelope)>) {
         self.typed_message_handler = Some(handler);
     }
+
 
     pub fn deliver_app_message(&self, payload: u64) {
         if let Some(ref handler) = self.app_message_handler {

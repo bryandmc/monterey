@@ -125,7 +125,7 @@ monterey registers all buffers with the kernel once at startup via a single `IOR
 
 - Size: 128 KiB per buffer (configurable)
 - Purpose: file I/O, NVMe I/O
-- Acquired explicitly via `acquire_buf_async()` (suspends if exhausted) or the pool directly
+- Acquired explicitly via `acquire_buf()` (suspends if exhausted) or the pool directly
 - Uses `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` — kernel skips `copy_from_user` since pages are pre-pinned
 - Indexes: `ring_count..total` in the combined registration
 

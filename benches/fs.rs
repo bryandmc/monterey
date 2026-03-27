@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    acquire_buf, close, current_buf_pool, fdatasync, fsync, open, pipe, read_buf, read_direct,
+    try_acquire_buf, close, waiting_pool, DEFAULT_POOL, fdatasync, fsync, open, pipe, read_buf, read_direct,
     spawn, splice, statx, submit_sqe, unlink, write_direct, BufferConfig, OpenFlags, OwnedBuf,
     RingConfig, Runtime, RuntimeConfig, SpliceFlags, StatxMask,
 };
@@ -37,7 +37,7 @@ fn main() {
     let config = RuntimeConfig {
         core_count: 1,
         buffers: BufferConfig {
-            fixed_buf_size: 4096,
+            pools: vec![monterey::FixedPoolTier { count: 256, buf_size: 4096 }],
             alignment: 4096,
             ..BufferConfig::default()
         },
@@ -98,8 +98,8 @@ async fn run_fs_bench() {
     .await
     {
         Ok(fd) => {
-            let pool = current_buf_pool();
-            let mut buf = acquire_buf(&pool).expect("acquire buf for direct pre-fill");
+            let pool = waiting_pool(DEFAULT_POOL);
+            let mut buf = try_acquire_buf(&pool).expect("acquire buf for direct pre-fill");
             buf.as_mut_slice()[..4096].fill(0xAB);
             buf.set_len(4096);
             match write_direct(fd, 0, &buf).await {
@@ -297,14 +297,14 @@ async fn bench_buffered_write_4k(fd: FixedFd, data: &[u8]) -> BenchResult {
 async fn bench_buffered_read_4k(fd: FixedFd) -> BenchResult {
     let warmup = BUFFERED_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
-        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let buf = try_acquire_buf(&waiting_pool(DEFAULT_POOL)).expect("buf");
         let _ = read_buf(fd, 0, buf).await.unwrap();
     }
 
     let mut rec = LatencyRecorder::with_capacity(BUFFERED_ITERS as usize);
     for _ in 0..BUFFERED_ITERS {
         let t0 = Instant::now();
-        let buf = acquire_buf(&current_buf_pool()).expect("buf");
+        let buf = try_acquire_buf(&waiting_pool(DEFAULT_POOL)).expect("buf");
         let _ = read_buf(fd, 0, buf).await.unwrap();
         rec.record(t0.elapsed().as_nanos() as u64);
     }
@@ -314,8 +314,8 @@ async fn bench_buffered_read_4k(fd: FixedFd) -> BenchResult {
 // ── Direct I/O benchmarks ───────────────────────────────────────────────────
 
 async fn bench_direct_write_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
-    let pool = current_buf_pool();
-    let mut buf = acquire_buf(&pool).expect("acquire buf for direct write");
+    let pool = waiting_pool(DEFAULT_POOL);
+    let mut buf = try_acquire_buf(&pool).expect("acquire buf for direct write");
     buf.as_mut_slice()[..4096].fill(0xAB);
     buf.set_len(4096);
 
@@ -347,16 +347,16 @@ async fn bench_direct_write_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
 }
 
 async fn bench_direct_read_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
-    let pool = current_buf_pool();
+    let pool = waiting_pool(DEFAULT_POOL);
 
     let warmup = DIRECT_ITERS / WARMUP_FRACTION;
     if iopoll {
         for _ in 0..warmup {
-            let buf = acquire_buf(&pool).expect("acquire buf for direct read warmup");
+            let buf = try_acquire_buf(&pool).expect("acquire buf for direct read warmup");
             let _ref = read_direct(fd, 0, buf).await.unwrap();
         }
     } else {
-        let mut buf = acquire_buf(&pool).expect("acquire buf for direct read warmup");
+        let mut buf = try_acquire_buf(&pool).expect("acquire buf for direct read warmup");
         for _ in 0..warmup {
             do_direct_read_main_ring(fd, &mut buf).await.unwrap();
         }
@@ -367,12 +367,12 @@ async fn bench_direct_read_4k(fd: FixedFd, iopoll: bool) -> BenchResult {
     if iopoll {
         for _ in 0..DIRECT_ITERS {
             let t0 = Instant::now();
-            let buf = acquire_buf(&pool).expect("acquire buf for direct read");
+            let buf = try_acquire_buf(&pool).expect("acquire buf for direct read");
             let _ref = read_direct(fd, 0, buf).await.unwrap();
             rec.record(t0.elapsed().as_nanos() as u64);
         }
     } else {
-        let mut buf = acquire_buf(&pool).expect("acquire buf for direct read");
+        let mut buf = try_acquire_buf(&pool).expect("acquire buf for direct read");
         for _ in 0..DIRECT_ITERS {
             let t0 = Instant::now();
             do_direct_read_main_ring(fd, &mut buf).await.unwrap();

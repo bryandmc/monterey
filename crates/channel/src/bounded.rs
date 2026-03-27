@@ -206,6 +206,17 @@ impl<T> Receiver<T> {
     }
 }
 
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.closed = true;
+        // Wake all blocked senders so they see the channel is closed.
+        for w in inner.send_wakers.drain(..) {
+            w.wake();
+        }
+    }
+}
+
 struct RecvFuture<T> {
     inner: Rc<RefCell<Inner<T>>>,
 }
@@ -332,12 +343,14 @@ mod tests {
 
     #[test]
     fn bounded_send_after_recv_dropped() {
-        // In this implementation, dropping the receiver does NOT close the
-        // channel from the sender's perspective. Sends still succeed.
+        // Dropping the receiver closes the channel from the sender's
+        // perspective, consistent with unbounded channel semantics.
         let (tx, rx) = bounded::<i32>(4);
         drop(rx);
-        // Send goes into the queue — no error.
-        assert!(tx.try_send(1).is_ok());
+        match tx.try_send(1) {
+            Err(TrySendError::Closed(1)) => {}
+            other => panic!("expected Closed, got {:?}", other),
+        }
     }
 
     #[test]

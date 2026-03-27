@@ -1,12 +1,9 @@
-//! Cross-core task spawning via `IORING_OP_MSG_RING`.
+//! Cross-core task spawning via eventfd.
 
 use std::future::Future;
-use std::os::unix::io::RawFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-
-use monterey_reactor::{with_reactor, with_reactor_mut, RING_FD_TABLE};
 
 use crate::executor::SpawnPayload;
 use crate::queue::{QueueId, CURRENT_QUEUE};
@@ -19,9 +16,9 @@ use crate::waker::CURRENT_TASK_ID;
 struct CrossCoreState<T> {
     /// The result produced by the remote task; `None` until it completes.
     result: Option<T>,
-    /// Where to send the wake-up MSG_RING: `(ring_fd, task_id)`.
+    /// Where to send the wake-up: `(core_id, task_id)`.
     /// Stored by `RemoteJoinHandle::poll` so the remote task can wake us.
-    wake: Option<(RawFd, usize)>,
+    wake: Option<(usize, usize)>,
 }
 
 // ── RemoteJoinHandle ──────────────────────────────────────────────────────────
@@ -47,12 +44,12 @@ impl<T: Send + 'static> Future for RemoteJoinHandle<T> {
             return Poll::Ready(Some(val));
         }
 
-        // Register (ring_fd, task_id) so the remote task can wake this task
-        // via MSG_RING when it completes.
-        let ring_fd = with_reactor(|reactor| reactor.ring_fd());
+        // Register (core_id, task_id) so the remote task can wake this task
+        // via eventfd when it completes.
+        let core_id = crate::CORE_ID.with(|id| id.get());
         let task_id = CURRENT_TASK_ID.with(|id| id.get());
 
-        state.wake = Some((ring_fd, task_id));
+        state.wake = Some((core_id, task_id));
         Poll::Pending
     }
 }
@@ -106,31 +103,20 @@ where
                     state.wake.take()
                 };
 
-                // Send a RemoteWake MSG_RING to the spawning core so it wakes
-                // the RemoteJoinHandle's task on its next event-loop iteration.
-                if let Some((ring_fd, task_id)) = wake_info {
-                    with_reactor_mut(|reactor| {
-                        // MsgType::RemoteWake = 1
-                        reactor.send_msg(ring_fd, 1, task_id as u64);
-                    });
+                // Wake the spawning core's task via eventfd.
+                if let Some((home_core, task_id)) = wake_info {
+                    crate::waker::external_wake(home_core, crate::task::TaskId(task_id));
                 }
             }) as Pin<Box<dyn Future<Output = ()> + 'static>>
         }),
         queue_id,
     }));
 
-    RING_FD_TABLE.with(|table| {
-        let table_ref = table.borrow();
-        let table = table_ref
-            .as_ref()
-            .expect("spawn_on called outside of a monterey runtime");
-        let target_fd = table.get(core_id);
-
-        with_reactor_mut(|reactor| {
-            // MsgType::SpawnRemote = 2
-            reactor.send_msg(target_fd, 2, payload as u64);
-        });
-    });
+    // Send via eventfd instead of MSG_RING for lower latency.
+    crate::waker::external_spawn(
+        core_id,
+        crate::waker::SendPtr(payload as *mut u8),
+    );
 
     RemoteJoinHandle { slot }
 }

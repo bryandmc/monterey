@@ -147,13 +147,12 @@ impl ProvidedBufRing {
 
     /// Get the pointer to a specific buffer by its buffer ID.
     pub fn buf_ptr(&self, buf_id: u16) -> *const u8 {
-        debug_assert!(
+        assert!(
             buf_id < self.entries,
             "buf_id {buf_id} out of range (entries: {})",
             self.entries,
         );
-        // SAFETY: buf_id is validated by the debug_assert above; in release
-        // builds the kernel guarantees buf_id < entries for provided-buffer CQEs.
+        // SAFETY: buf_id is validated by the assert above.
         unsafe { self.buf_base.add(buf_id as usize * self.buf_size) }
     }
 

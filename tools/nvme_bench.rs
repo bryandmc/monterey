@@ -26,8 +26,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use monterey::{
-    acquire_buf, current_core_id, nvme_read, nvme_write, nvme_write_fua, BufferConfig,
-    FixedBufferPool, NvmeDevice, NvmeError, Runtime, RuntimeConfig, SharedBufferPool,
+    current_core_id, nvme_read, nvme_write, nvme_write_fua, try_acquire_buf, waiting_pool,
+    NvmeDevice, NvmeError, Runtime, RuntimeConfig, SharedWaitingPool, DEFAULT_POOL,
 };
 
 fn main() {
@@ -177,10 +177,8 @@ fn run_bench(cfg: BenchConfig) {
 async fn bench_core(cfg: std::sync::Arc<BenchConfig>) {
     let core_id = current_core_id();
 
-    // Create a per-core buffer pool.
-    let buf_config = BufferConfig::default();
-    let buf_pool_rc = FixedBufferPool::new_shared(&buf_config, buf_config.ring_count);
-    let buf_pool: SharedBufferPool = buf_pool_rc.clone();
+    // Use the runtime's default buffer pool.
+    let buf_pool = waiting_pool(DEFAULT_POOL);
 
     let dev = match NvmeDevice::open(&cfg.device).await {
         Ok(d) => d,
@@ -280,7 +278,7 @@ async fn bench_core(cfg: std::sync::Arc<BenchConfig>) {
 /// Issue one I/O to the device. Returns bytes transferred on success.
 async fn do_io(
     dev: &NvmeDevice,
-    pool: &SharedBufferPool,
+    pool: &SharedWaitingPool,
     lba: u64,
     blocks: u16,
     cfg: &BenchConfig,
@@ -291,7 +289,7 @@ async fn do_io(
             Ok(buf.len())
         }
         IoMode::Write => {
-            let buf = acquire_buf(pool).ok_or(NvmeError::NoBufferAvailable)?;
+            let buf = try_acquire_buf(pool).ok_or(NvmeError::NoBufferAvailable)?;
             let byte_len = buf.capacity();
             if cfg.fua {
                 nvme_write_fua(dev, lba, &buf).await?;
@@ -306,7 +304,7 @@ async fn do_io(
                 let buf = nvme_read(dev, lba, blocks).await?;
                 Ok(buf.len())
             } else {
-                let buf = acquire_buf(pool).ok_or(NvmeError::NoBufferAvailable)?;
+                let buf = try_acquire_buf(pool).ok_or(NvmeError::NoBufferAvailable)?;
                 let byte_len = buf.capacity();
                 nvme_write(dev, lba, &buf).await?;
                 Ok(byte_len)

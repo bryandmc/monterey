@@ -241,6 +241,10 @@ pub struct Reactor {
     /// stamp SQEs with the active queue's ioprio. Stored here (not TLS)
     /// because push_sqe() already has `&mut self`.
     pub(crate) current_io_priority: u16,
+
+    /// Set by `dispatch_cqe` when an eventfd wake read completes.
+    /// The event loop checks this, drains the wake queue, and re-submits the read.
+    pub eventfd_wake_pending: bool,
 }
 
 impl Reactor {
@@ -252,7 +256,7 @@ impl Reactor {
         // Register NAPI busy-poll if configured (best-effort).
         if let Some(ref napi) = config.napi {
             if let Err(e) = register_napi(main_ring_fd(&main_ring), napi) {
-                eprintln!("monterey: NAPI registration failed (non-fatal): {e}");
+                tracing::warn!("NAPI registration failed (non-fatal): {e}");
             }
         }
 
@@ -297,6 +301,7 @@ impl Reactor {
             io_strategy: config.io_strategy,
             min_wait_usec: config.min_wait_usec,
             current_io_priority: 0,
+            eventfd_wake_pending: false,
         })
     }
 
@@ -905,6 +910,11 @@ impl Reactor {
                 // Sender-side CQE confirming the MSG_RING SQE was processed.
                 // No task to wake.
             }
+            OpType::EventFdWake => {
+                // Eventfd read completed — cross-core wake data is available.
+                // The event loop will drain the wake queue and re-submit the read.
+                self.eventfd_wake_pending = true;
+            }
             OpType::Timeout | OpType::Io | OpType::FutexWait => {
                 self.slab.store_cqe(slot_id, raw, cqueue::more(raw.flags));
             }
@@ -1047,6 +1057,56 @@ impl Reactor {
         self.push_sqe(sqe);
     }
 
+    // ── Eventfd wake read ─────────────────────────────────────────────────────
+
+    /// Submit an eventfd read SQE for cross-core wake detection.
+    ///
+    /// When another core writes to this core's eventfd (via the waker),
+    /// the read completes → `eventfd_wake_pending` is set → the event loop
+    /// drains the wake queue and calls this again to re-arm.
+    ///
+    /// The SQE uses `OpType::EventFdWake` so `dispatch_cqe` recognizes it.
+    pub fn submit_eventfd_wake_read(
+        &mut self,
+        eventfd_fd: crate::FixedFd,
+        buf: &mut [u8; 8],
+    ) {
+        let ud = crate::cqe::encode_user_data(
+            crate::cqe::OpType::EventFdWake,
+            crate::cqe::SlotId {
+                index: 0,
+                generation: 0,
+            },
+        );
+        let sqe = io_uring::opcode::Read::new(
+            io_uring::types::Fixed(eventfd_fd.0 as u32),
+            buf.as_mut_ptr(),
+            8,
+        )
+        .build()
+        .user_data(ud);
+        self.push_sqe(sqe);
+    }
+
+    // ── Cross-core buffer sharing ────────────────────────────────────────────
+
+    /// Clone a single buffer entry from a remote ring into a local slot.
+    ///
+    /// Uses `IORING_REGISTER_CLONE_BUFFERS` with `nr=1`. O(1) — the kernel
+    /// shares the internal buffer descriptor, no page re-pinning needed.
+    ///
+    /// `src_ring_fd`: the remote core's ring fd (from `RING_FD_TABLE`)
+    /// `src_index`: buffer index on the remote ring
+    /// `dst_index`: local slot to clone into (from the remote slot bitmap)
+    pub fn clone_buffer_slot(
+        &self,
+        src_ring_fd: RawFd,
+        src_index: u32,
+        dst_index: u32,
+    ) -> io::Result<()> {
+        clone_buffers_range(src_ring_fd, self.ring_fd(), src_index, dst_index, 1)
+    }
+
     // ── IFQ registration ────────────────────────────────────────────────────
 
     /// Register a ZC RX interface queue on the main ring.
@@ -1111,8 +1171,17 @@ fn register_napi(ring_fd: RawFd, config: &NapiConfig) -> io::Result<()> {
 /// Clone buffer registrations from one ring to another via
 /// `IORING_REGISTER_CLONE_BUFFERS`. O(1) vs O(buffer_size).
 ///
+/// When `nr=0`, clones the entire table. When `nr>0`, clones `nr` entries
+/// starting at `src_off` into `dst_off`.
+///
 /// Falls back gracefully: returns `Err` if the kernel doesn't support it.
-fn clone_buffers(src_ring_fd: RawFd, dst_ring_fd: RawFd) -> io::Result<()> {
+fn clone_buffers_range(
+    src_ring_fd: RawFd,
+    dst_ring_fd: RawFd,
+    src_off: u32,
+    dst_off: u32,
+    nr: u32,
+) -> io::Result<()> {
     const IORING_REGISTER_CLONE_BUFFERS: libc::c_uint = 30;
 
     #[repr(C)]
@@ -1128,9 +1197,9 @@ fn clone_buffers(src_ring_fd: RawFd, dst_ring_fd: RawFd) -> io::Result<()> {
     let mut arg = CloneBuffersArg {
         src_fd: src_ring_fd as u32,
         flags: 0,
-        src_off: 0,
-        dst_off: 0,
-        nr: 0,
+        src_off,
+        dst_off,
+        nr,
         pad: [0; 3],
     };
     let ret = unsafe {
@@ -1147,6 +1216,11 @@ fn clone_buffers(src_ring_fd: RawFd, dst_ring_fd: RawFd) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Clone entire buffer table (nr=0). Used at startup for IOPOLL ring.
+fn clone_buffers(src_ring_fd: RawFd, dst_ring_fd: RawFd) -> io::Result<()> {
+    clone_buffers_range(src_ring_fd, dst_ring_fd, 0, 0, 0)
 }
 
 // ── Timespec conversion ────────────────────────────────────────────────────────

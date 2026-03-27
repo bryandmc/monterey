@@ -24,6 +24,8 @@ pub enum OpType {
     MsgRing = 2,
     /// `IORING_OP_FUTEX_WAIT` — kernel futex sleep.
     FutexWait = 3,
+    /// Eventfd read for cross-core wake — handled by the event loop directly.
+    EventFdWake = 4,
 }
 
 impl OpType {
@@ -32,6 +34,7 @@ impl OpType {
             1 => Self::Timeout,
             2 => Self::MsgRing,
             3 => Self::FutexWait,
+            4 => Self::EventFdWake,
             _ => Self::Io,
         }
     }
@@ -356,6 +359,11 @@ impl TimespecPool {
     /// Add a new chunk, doubling the total capacity.
     fn grow(&mut self) {
         let base = self.chunks.len() * self.chunk_size;
+        assert!(
+            base + self.chunk_size <= u32::MAX as usize,
+            "TimespecPool: index would overflow u32 ({} timespecs allocated)",
+            base + self.chunk_size,
+        );
         let chunk = vec![io_uring::types::Timespec::new(); self.chunk_size].into_boxed_slice();
         self.chunks.push(chunk);
         // Push new indices onto the free stack (in reverse so lowest index is popped first)

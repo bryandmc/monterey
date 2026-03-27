@@ -43,6 +43,11 @@ pub async fn shutdown(fd: FixedFd, how: Shutdown) -> io::Result<()> {
 }
 
 /// Close a fixed fd and deregister it from the reactor.
+///
+/// The slot is deregistered from our local tracking immediately (before
+/// the close SQE is processed by the kernel) to prevent races with
+/// multishot accept, which auto-allocates fd slots and may reuse a slot
+/// while the close is still in flight.
 pub async fn close(fd: FixedFd) -> io::Result<()> {
     let slot_id = with_reactor_mut(|reactor| {
         let (ud, slot_id) = reactor.alloc_completion(monterey_reactor::OpType::Io);
@@ -52,17 +57,18 @@ pub async fn close(fd: FixedFd) -> io::Result<()> {
             .user_data(ud);
 
         reactor.push_sqe(sqe);
+
+        // Deregister immediately — the kernel will free the slot when it
+        // processes the close SQE. If multishot accept reuses the slot
+        // before the CQE arrives, mark_occupied() won't conflict with
+        // stale tracking. Matches close_fixed_fd_background() semantics.
+        reactor.deregister_fixed_fd(fd);
+
         slot_id
     });
 
     let (result, _) = YieldOnCompletion::new(slot_id).await;
     check_io_result(result)?;
-
-    // Release the slot from our local tracking table. The kernel has already
-    // removed the fd from its fixed file table as part of the close.
-    with_reactor_mut(|reactor| {
-        reactor.deregister_fixed_fd(fd);
-    });
 
     Ok(())
 }

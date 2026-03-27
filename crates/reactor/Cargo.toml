@@ -9,4 +9,5 @@ license.workspace = true
 io-uring.workspace = true
 libc.workspace = true
 nix.workspace = true
+tracing.workspace = true
 monterey-buffers.workspace = true

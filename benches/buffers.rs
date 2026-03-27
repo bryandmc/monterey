@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    accept_once, acquire_buf, close, current_buf_pool, oneshot, open, recv_once, send, shutdown,
+    accept_once, try_acquire_buf, close, waiting_pool, DEFAULT_POOL, oneshot, open, recv_once, send, shutdown,
     spawn, submit_sqe, tcp_connect, tcp_listen, BufferConfig, FixedFd, OpenFlags, OwnedBuf,
     RingConfig, Runtime, RuntimeConfig, Shutdown,
 };
@@ -42,7 +42,7 @@ fn main() {
     let config = RuntimeConfig {
         core_count: 1,
         buffers: BufferConfig {
-            fixed_buf_size: BUF_SIZE,
+            pools: vec![monterey::FixedPoolTier { count: 256, buf_size: BUF_SIZE }],
             alignment: 4096,
             ring_buf_size: BUF_SIZE,
             ..BufferConfig::default()
@@ -317,8 +317,8 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
     };
 
     // Pre-fill with aligned 4K write.
-    let pool = current_buf_pool();
-    let mut buf = acquire_buf(&pool).expect("acquire buf for pre-fill");
+    let pool = waiting_pool(DEFAULT_POOL);
+    let mut buf = try_acquire_buf(&pool).expect("acquire buf for pre-fill");
     buf.as_mut_slice()[..BUF_SIZE].fill(0xAB);
 
     // Write via main ring (IOPOLL disabled).
@@ -341,8 +341,8 @@ async fn setup_direct_file(path: &Path) -> Option<FixedFd> {
 }
 
 async fn bench_read_regular(fd: FixedFd) -> BenchResult {
-    let pool = current_buf_pool();
-    let mut buf = acquire_buf(&pool).expect("acquire buf for read_regular");
+    let pool = waiting_pool(DEFAULT_POOL);
+    let mut buf = try_acquire_buf(&pool).expect("acquire buf for read_regular");
 
     let warmup = READ_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {
@@ -360,8 +360,8 @@ async fn bench_read_regular(fd: FixedFd) -> BenchResult {
 }
 
 async fn bench_read_fixed(fd: FixedFd) -> BenchResult {
-    let pool = current_buf_pool();
-    let mut buf = acquire_buf(&pool).expect("acquire buf for read_fixed");
+    let pool = waiting_pool(DEFAULT_POOL);
+    let mut buf = try_acquire_buf(&pool).expect("acquire buf for read_fixed");
 
     let warmup = READ_ITERS / WARMUP_FRACTION;
     for _ in 0..warmup {

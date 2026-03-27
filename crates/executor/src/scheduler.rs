@@ -206,7 +206,14 @@ impl Scheduler for QueueScheduler {
     fn charge_poll(&mut self) -> bool {
         if let Some(qid) = self.active {
             let q = &mut self.queues[qid.0 as usize];
-            q.vruntime += q.poll_cost();
+            let cost = q.poll_cost();
+            assert!(
+                q.vruntime.checked_add(cost).is_some(),
+                "QueueScheduler: vruntime overflow on queue {:?} (shares={})",
+                qid,
+                q.config.shares,
+            );
+            q.vruntime += cost;
             if q.config.budget_per_turn > 0 {
                 q.budget_remaining = q.budget_remaining.saturating_sub(1);
                 return q.budget_remaining == 0 && !q.ready.is_empty();

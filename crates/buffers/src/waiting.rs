@@ -9,7 +9,7 @@ use std::task::Waker;
 use std::task::{Context, Poll};
 
 use crate::fixed::FixedBufferPool;
-use crate::pool::{acquire_buf, BufferPool, FixedBuf, SharedBufferPool};
+use crate::pool::{try_acquire_buf, BufferPool, FixedBuf};
 
 /// Ref-counted handle to the per-core `WaitingBufferPool<FixedBufferPool>`.
 pub type SharedWaitingPool = Rc<RefCell<WaitingBufferPool<FixedBufferPool>>>;
@@ -29,11 +29,18 @@ impl<P: BufferPool + 'static> WaitingBufferPool<P> {
             waiters: VecDeque::new(),
         }))
     }
+}
 
+impl WaitingBufferPool<FixedBufferPool> {
     /// Acquire a buffer, suspending if the pool is exhausted.
     /// The calling task is woken when another task releases a buffer.
-    pub fn acquire_async(pool: Rc<RefCell<Self>>) -> AcquireFuture<P> {
-        AcquireFuture { pool }
+    pub fn acquire_async(pool: SharedWaitingPool) -> AcquireFuture {
+        AcquireFuture { pool, logged_block: false }
+    }
+
+    /// Check whether a buffer index belongs to this pool's range.
+    pub fn owns_index(&self, index: u16) -> bool {
+        self.inner.borrow().owns_index(index)
     }
 }
 
@@ -68,20 +75,31 @@ impl<P: BufferPool + 'static> BufferPool for WaitingBufferPool<P> {
 }
 
 /// Future returned by [`WaitingBufferPool::acquire_async`].
-pub struct AcquireFuture<P: BufferPool + 'static> {
-    pool: Rc<RefCell<WaitingBufferPool<P>>>,
+pub struct AcquireFuture {
+    pool: SharedWaitingPool,
+    /// True after the first poll returns Pending (used to log only once per block).
+    logged_block: bool,
 }
 
-impl<P: BufferPool + 'static> Future for AcquireFuture<P> {
+impl Future for AcquireFuture {
     type Output = FixedBuf;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<FixedBuf> {
-        let shared: SharedBufferPool = self.pool.clone();
-        if let Some(buf) = acquire_buf(&shared) {
+        let this = self.get_mut();
+        if let Some(buf) = try_acquire_buf(&this.pool) {
             Poll::Ready(buf)
         } else {
+            if !this.logged_block {
+                this.logged_block = true;
+                let pool = this.pool.borrow();
+                tracing::warn!(
+                    capacity = pool.capacity(),
+                    waiters = pool.waiters.len() + 1,
+                    "buffer pool exhausted, task suspended"
+                );
+            }
             // Register waker so we are notified when a buffer is released.
-            self.pool.borrow_mut().waiters.push_back(cx.waker().clone());
+            this.pool.borrow_mut().waiters.push_back(cx.waker().clone());
             Poll::Pending
         }
     }
@@ -91,7 +109,7 @@ impl<P: BufferPool + 'static> Future for AcquireFuture<P> {
 mod tests {
     use super::*;
     use crate::fixed::FixedBufferPool;
-    use crate::BufferConfig;
+    use crate::HugePages;
     use std::task::{RawWaker, RawWakerVTable};
 
     fn noop_waker() -> std::task::Waker {
@@ -106,19 +124,14 @@ mod tests {
         Pin::new(f).poll(&mut cx)
     }
 
-    fn small_config() -> BufferConfig {
-        BufferConfig {
-            fixed_count: 2,
-            fixed_buf_size: 4096,
-            alignment: 4096,
-            ..BufferConfig::default()
-        }
+    fn make_pool(count: usize) -> SharedWaitingPool {
+        let inner = FixedBufferPool::new_shared_with_size(count, 4096, 4096, HugePages::Never, 0);
+        WaitingBufferPool::new(inner)
     }
 
     #[test]
     fn waiting_pool_acquire_immediate() {
-        let inner = FixedBufferPool::new_shared(&small_config(), 0);
-        let pool = WaitingBufferPool::new(inner);
+        let pool = make_pool(2);
         let mut fut = WaitingBufferPool::acquire_async(pool);
         match poll_once(&mut fut) {
             Poll::Ready(buf) => assert_eq!(buf.capacity(), 4096),
@@ -128,12 +141,10 @@ mod tests {
 
     #[test]
     fn waiting_pool_acquire_pending_then_ready() {
-        let inner = FixedBufferPool::new_shared(&small_config(), 0);
-        let pool = WaitingBufferPool::new(inner);
+        let pool = make_pool(2);
         // Acquire both buffers.
-        let shared: SharedBufferPool = pool.clone();
-        let b1 = acquire_buf(&shared).unwrap();
-        let _b2 = acquire_buf(&shared).unwrap();
+        let b1 = try_acquire_buf(&pool).unwrap();
+        let _b2 = try_acquire_buf(&pool).unwrap();
         // Pool exhausted — acquire_async should pend.
         let mut fut = WaitingBufferPool::acquire_async(pool.clone());
         assert!(matches!(poll_once(&mut fut), Poll::Pending));

@@ -67,11 +67,11 @@ impl<T> OneshotSender<T> {
         }
         // Skip our Drop impl (which would set sender_dropped) but still
         // drop the Rc<Inner> to properly decrement the refcount.
-        let this = ManuallyDrop::new(self);
-        // SAFETY: We read the Rc out of the ManuallyDrop'd sender. The
-        // ManuallyDrop prevents OneshotSender::drop from running, and
-        // the read Rc is dropped normally, decrementing the strong count.
-        unsafe { std::ptr::read(&this.inner) };
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: We drop the Rc field directly to decrement the refcount
+        // without running OneshotSender::drop (which would incorrectly set
+        // sender_dropped). The ManuallyDrop wrapper prevents double-drop.
+        unsafe { std::ptr::drop_in_place(&mut this.inner) };
         Ok(())
     }
 }

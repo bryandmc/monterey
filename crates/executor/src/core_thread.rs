@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
 use monterey_buffers::{
-    BufferConfig, BufferPool, FixedBufferPool, HugePages, ProvidedBufRing, WaitingBufferPool,
+    BufferConfig, BufferPool, FixedBufferPool, HugePages, ProvidedBufRing, ReturnInbox,
+    WaitingBufferPool,
 };
 use monterey_reactor::{
     install_core_context, take_core_context, CoreContext, RingConfig, RingFdTable, RING_FD_TABLE,
@@ -68,12 +69,23 @@ pub fn core_main(
     let numa_node = numa_node_for_cpu(config.physical_core);
     let _numa = NumaLocalPolicy::bind(numa_node);
 
-    // 3. Allocate pools (NUMA-local: MAP_POPULATE + MPOL_BIND active).
-    let fixed_pool = FixedBufferPool::new_shared(&config.buffers, config.buffers.ring_count);
-    // When using huge pages, mmap with MAP_POPULATE already faults pages
-    // under the active NUMA policy. Skip the manual prefault.
-    if config.buffers.huge_pages == HugePages::Never {
-        prefault_pool(&fixed_pool);
+    // 3. Allocate fixed buffer pools (NUMA-local: MAP_POPULATE + MPOL_BIND active).
+    //    Each pool tier occupies a contiguous index range after the provided ring.
+    let mut index_offset = config.buffers.ring_count;
+    let mut fixed_pools: Vec<std::rc::Rc<std::cell::RefCell<FixedBufferPool>>> = Vec::new();
+    for tier in &config.buffers.pools {
+        let pool = FixedBufferPool::new_shared_with_size(
+            tier.count,
+            tier.buf_size,
+            config.buffers.alignment,
+            config.buffers.huge_pages,
+            index_offset,
+        );
+        if config.buffers.huge_pages == HugePages::Never {
+            prefault_pool(&pool);
+        }
+        index_offset += tier.count as u16;
+        fixed_pools.push(pool);
     }
 
     let provided_ring = ProvidedBufRing::new(
@@ -85,10 +97,21 @@ pub fn core_main(
     .expect("provided buffer ring allocation failed");
 
     // 4. Build combined iovec array and register with both rings.
-    //    Indexes 0..ring_count          → provided ring (small, network recv)
-    //    Indexes ring_count..total      → fixed pool (large, file/NVMe I/O)
+    //    Indexes 0..ring_count              → provided ring (network recv)
+    //    Indexes ring_count..total_fixed    → fixed pools (in order of PoolId)
+    //    Indexes total_fixed..total         → remote buffer slots (1024, for cross-core transfer)
     let mut combined_iovecs = provided_ring.as_iovecs();
-    combined_iovecs.extend(fixed_pool.borrow().as_iovecs());
+    for pool in &fixed_pools {
+        combined_iovecs.extend(pool.borrow().as_iovecs());
+    }
+    let remote_slots_base = combined_iovecs.len() as u16;
+    const REMOTE_SLOT_COUNT: usize = 1024; // SlotBitmap<16>::CAPACITY
+    for _ in 0..REMOTE_SLOT_COUNT {
+        combined_iovecs.push(libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        });
+    }
 
     let mut reactor =
         monterey_reactor::Reactor::new(config.core_id, &config.ring).expect("io_uring init failed");
@@ -149,16 +172,20 @@ pub fn core_main(
     }
     // After the barrier, all ring fds are available for MSG_RING.
 
-    // 8. Wrap fixed pool in WaitingBufferPool (adds async wait-on-exhaustion).
-    let waiting_pool = WaitingBufferPool::new(fixed_pool);
+    // 8. Wrap fixed pools in WaitingBufferPool (adds async wait-on-exhaustion).
+    let waiting_pools: Vec<_> = fixed_pools
+        .into_iter()
+        .map(WaitingBufferPool::new)
+        .collect();
 
     // 9. Install consolidated CoreContext (replaces 3 separate TLS vars).
-    let ctx = Box::new(CoreContext::new(reactor, provided_ring, waiting_pool));
+    let ctx = Box::new(CoreContext::new(reactor, provided_ring, waiting_pools));
     let ctx_ptr = install_core_context(ctx);
 
-    // Also install ring fd table and core ID.
+    // Also install ring fd table, core ID, and remote slot bitmap.
     RING_FD_TABLE.with(|t| *t.borrow_mut() = Some(ring_fd_table));
     CORE_ID.with(|id| id.set(config.core_id));
+    monterey_reactor::install_remote_slots(remote_slots_base);
 
     // Store shutdown flag pointer for request_shutdown().
     if let Some(ref flag) = config.shutdown_flag {
@@ -183,6 +210,15 @@ pub fn core_main(
     // Drain any tasks spawned by init_fn.
     executor.drain_spawn_queue();
 
+    // Create per-core return inbox for leased buffers.
+    // Capacity = total fixed buffer count across all pools.
+    let total_bufs: usize = config.buffers.pools.iter().map(|t| t.count).sum();
+    let return_inbox = Box::new(ReturnInbox::new(total_bufs));
+    let return_inbox_ptr = Box::into_raw(return_inbox);
+    crate::waker::publish_return_inbox(config.core_id, return_inbox_ptr);
+    let mut return_drain_buf: Vec<u16> = Vec::with_capacity(64);
+    tracing::info!(core_id = config.core_id, capacity = total_bufs, "return inbox initialized");
+
     // Cache SQPOLL mode flag — constant for this core's lifetime.
     let is_sqpoll = {
         // SAFETY: ctx_ptr is valid, single-threaded.
@@ -192,6 +228,16 @@ pub fn core_main(
 
     // Pre-allocate scratch buffer for MSG_RING events — reused each turn.
     let mut msg_events: Vec<(i32, u64)> = Vec::with_capacity(8);
+
+    // Submit initial eventfd read for cross-core wake detection.
+    // The event loop re-submits after each completion.
+    let mut eventfd_wake_buf = [0u8; 8];
+    {
+        let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
+        reactor.submit_eventfd_wake_read(eventfd_fixed, &mut eventfd_wake_buf);
+        // Flush immediately so the eventfd read is in-flight before the loop starts.
+        reactor.submit().expect("initial eventfd read submit failed");
+    }
 
     // Persistent idle timer for cluster mode: a single in-flight TIMEOUT SQE
     // that wakes submit_and_wait() to check the shutdown flag. Rearmed when
@@ -218,6 +264,31 @@ pub fn core_main(
             executor.handle_msg_ring_cqe(result, payload);
         }
 
+        // a0b. If the eventfd read completed (cross-core wake arrived),
+        //      drain the wake queue and re-arm the read.
+        {
+            let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
+            if reactor.eventfd_wake_pending {
+                reactor.eventfd_wake_pending = false;
+                // Drain wakes from the shared queue into the thread-local PENDING_WAKES.
+                crate::waker::drain_external_wakes(config.core_id);
+                executor.drain_pending_wakes();
+                // Drain cross-core spawn payloads.
+                for sp in crate::waker::drain_external_spawns(config.core_id) {
+                    let spawn_fn: Box<crate::executor::SpawnPayload> =
+                        unsafe { Box::from_raw(sp.0 as *mut crate::executor::SpawnPayload) };
+                    executor.spawn_in_queue((spawn_fn.make_future)(), spawn_fn.queue_id);
+                }
+                // Re-arm the eventfd read for the next wake.
+                reactor.submit_eventfd_wake_read(eventfd_fixed, &mut eventfd_wake_buf);
+            }
+        }
+
+        // a1a. Drain deferred cleanup callbacks (e.g., MsgPool reclamation).
+        //      Safe: callbacks were queued in a previous iteration, so their
+        //      cancel SQEs have been flushed and -ECANCELED CQEs processed.
+        unsafe { monterey_reactor::drain_deferred_cleanup(ctx_ptr) };
+
         // a1b. Check persistent idle timer — rearm if fired, check shutdown.
         if let Some(ref mut timer) = idle_timer {
             let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
@@ -240,6 +311,22 @@ pub fn core_main(
 
         // b. Drain spawn queue (picks up tasks spawned between turns).
         executor.drain_spawn_queue();
+
+        // b2. Drain return inbox — release leased buffers back to their pools.
+        //     O(1) when empty (single atomic load of head vs tail).
+        //     Positioned before run_ready() so returned buffers are available
+        //     when tasks try to acquire them.
+        {
+            let inbox = unsafe { &*return_inbox_ptr };
+            inbox.drain_batch(&mut return_drain_buf);
+            if !return_drain_buf.is_empty() {
+                let count = return_drain_buf.len();
+                for index in return_drain_buf.drain(..) {
+                    monterey_reactor::release_to_pool_by_index(index);
+                }
+                tracing::debug!(count, "drained return inbox");
+            }
+        }
 
         // c. Run all ready tasks. Reactor is NOT held here,
         //    so tasks can freely access the reactor via with_reactor_mut.
@@ -335,11 +422,27 @@ pub fn core_main(
     //
     // Drop order matters:
     //   1. Executor   — drops all tasks → releases OwnedBuf / ProvidedBufRef
-    //   2. Reactor    — ring fd closed → kernel unregisters all resources
-    //   3. Buffers    — memory freed (mmap / heap), now safe
+    //   2. Return inbox — drain any final returns, then free
+    //   3. Reactor    — ring fd closed → kernel unregisters all resources
+    //   4. Buffers    — memory freed (mmap / heap), now safe
 
     // 1. Drop executor — all in-flight futures release their buffer handles.
     drop(executor);
+
+    // 2. Final drain of return inbox + free it.
+    {
+        let inbox = unsafe { &*return_inbox_ptr };
+        inbox.drain_batch(&mut return_drain_buf);
+        for index in return_drain_buf.drain(..) {
+            monterey_reactor::release_to_pool_by_index(index);
+        }
+        // Clear the global pointer before freeing.
+        if let Some(inboxes) = crate::waker::RETURN_INBOXES.get() {
+            inboxes[config.core_id].store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: we created this via Box::into_raw above and no one else holds it.
+        drop(unsafe { Box::from_raw(return_inbox_ptr) });
+    }
 
     // 2. Take the CoreContext back from TLS for controlled teardown.
     let ctx = take_core_context().expect("core context missing at teardown");
@@ -348,9 +451,10 @@ pub fn core_main(
     let CoreContext {
         reactor,
         provided_ring,
-        waiting_pool,
+        waiting_pools,
         xdp_poll_fns: _,
         need_preempt: _,
+        ..
     } = *ctx;
     let reactor = reactor.into_inner();
 
@@ -363,7 +467,7 @@ pub fn core_main(
 
     // 6. Now safe to free buffer memory.
     drop(provided_ring); // ProvidedBufRing::drop → munmap
-    drop(waiting_pool); // WaitingBufferPool Rc
+    drop(waiting_pools); // All WaitingBufferPool Rcs
 
     // 7. Close the eventfd raw fd and reset the global slot.
     let core_id = CORE_ID.with(|id| id.get());
@@ -374,9 +478,12 @@ pub fn core_main(
         }
     }
 
-    // 8. Clear remaining thread-locals (no ordering constraints).
+    // 8. Clear remaining thread-locals and drain stale wake queues.
     RING_FD_TABLE.with(|t| *t.borrow_mut() = None);
     SHUTDOWN_FLAG.with(|f| f.set(std::ptr::null()));
+    // Drain any stale entries from the external wake queue to prevent
+    // the next runtime on this core_id from seeing phantom task IDs.
+    crate::waker::drain_external_wakes(core_id);
 }
 
 /// Request graceful shutdown of all runtime cores.

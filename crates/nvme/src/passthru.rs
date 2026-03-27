@@ -2,7 +2,7 @@
 
 use monterey_buffers::{BufferRef, OwnedBuf};
 use monterey_reactor::submit::YieldOnCompletion;
-use monterey_reactor::{acquire_buf_async, with_reactor_mut, FixedFd};
+use monterey_reactor::{acquire_buf, with_reactor_mut, FixedFd};
 
 use crate::command::{NvmeCommand, NVME_URING_CMD_ADMIN, NVME_URING_CMD_IO};
 use crate::device::NvmeDevice;
@@ -107,7 +107,7 @@ pub async fn nvme_read(
     lba: u64,
     num_blocks: u16,
 ) -> Result<BufferRef, NvmeError> {
-    let buf = acquire_buf_async().await;
+    let buf = acquire_buf().await;
 
     let cmd = NvmeCommand::read(dev.nsid(), lba, num_blocks);
     nvme_passthru(dev.fixed_fd(), cmd, Some(&buf)).await?;

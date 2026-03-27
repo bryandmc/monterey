@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use monterey::{
-    accept, accept_once, acquire_buf_async, close, oneshot, pipe, read, recv_from, send,
+    accept, accept_once, acquire_buf, close, oneshot, pipe, read, recv_from, send,
     send_fixed, send_to, send_zc, shutdown, spawn, splice, tcp_connect, tcp_listen, udp_bind,
     FixedFd, IoStrategy, OwnedBuf, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags,
 };
@@ -196,7 +196,7 @@ fn free_udp_port() -> u16 {
 /// Acquire a pool buffer filled with test data. Falls back to
 /// `OwnedBuf::from_slice` for sizes exceeding pool buffer capacity.
 async fn fill_send_buf(size: usize) -> OwnedBuf {
-    let mut buf = acquire_buf_async().await;
+    let mut buf = acquire_buf().await;
     if size <= buf.capacity() {
         buf.as_mut_slice()[..size].fill(0xAB);
         buf.set_len(size);
