@@ -466,6 +466,19 @@ pub fn alloc_remote_slot() -> Option<u16> {
     REMOTE_SLOTS.with(|s| s.borrow_mut().as_mut().and_then(|bm| bm.alloc()))
 }
 
+/// Returns (in_use, total) counts for remote buffer slots on this core.
+pub fn remote_slot_usage() -> (usize, usize) {
+    REMOTE_SLOTS.with(|s| {
+        if let Some(ref bm) = *s.borrow() {
+            let total = bm.count as usize;
+            let free: usize = bm.bits.iter().map(|w| w.count_ones() as usize).sum();
+            (total - free, total)
+        } else {
+            (0, 0)
+        }
+    })
+}
+
 /// Release a buffer back to its owning pool based on the registered buffer index.
 ///
 /// Iterates the waiting pools to find which one owns the given index and

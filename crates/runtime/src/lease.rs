@@ -158,8 +158,14 @@ impl BufferLease {
                 }
             }
         } else {
+            let receiving_core = monterey_executor::CORE_ID.with(|id| id.get());
+            let (in_use, total) = monterey_reactor::remote_slot_usage();
             tracing::warn!(
+                receiving_core,
                 origin_core = self.origin_core,
+                origin_index = self.origin_index,
+                slots_in_use = in_use,
+                slots_total = total,
                 "no free remote slots for buffer registration"
             );
             (self.origin_index, false)
