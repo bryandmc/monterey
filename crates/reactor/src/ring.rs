@@ -1150,6 +1150,23 @@ impl Reactor {
         clone_buffers_range(src_ring_fd, self.ring_fd(), src_index, dst_index, 1)
     }
 
+    /// Clear a cloned buffer slot, making it available for future clones.
+    ///
+    /// Writes a null iovec via `IORING_REGISTER_BUFFERS_UPDATE` to release
+    /// the kernel's reference to the cloned buffer descriptor. Must be called
+    /// before the slot can be reused by another `clone_buffer_slot`.
+    pub fn clear_buffer_slot(&self, index: u32) -> io::Result<()> {
+        let null_iov = libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 0,
+        };
+        unsafe {
+            self.ring
+                .submitter()
+                .register_buffers_update(index, &[null_iov], None)
+        }
+    }
+
     // ── IFQ registration ────────────────────────────────────────────────────
 
     /// Register a ZC RX interface queue on the main ring.

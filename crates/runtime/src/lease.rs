@@ -280,8 +280,14 @@ impl LocalLease {
 
 impl Drop for LocalLease {
     fn drop(&mut self) {
-        // Free the local cloned buffer slot.
+        // Clear the cloned buffer slot in the kernel's registered buffer table,
+        // then free the bitmap bit so the slot can be reused by future clones.
+        // Without the kernel clear, CLONE_BUFFERS into a previously-used slot
+        // returns EINVAL because the slot is still occupied.
         if self.cloned {
+            let _ = monterey_reactor::try_with_reactor_mut(|reactor| {
+                let _ = reactor.clear_buffer_slot(self.local_index as u32);
+            });
             monterey_reactor::free_remote_slot(self.local_index);
         }
 
