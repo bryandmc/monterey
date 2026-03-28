@@ -27,28 +27,6 @@ use monterey_executor::CORE_ID;
 
 use crate::spsc::{self, SpscReceiver, SpscSender};
 
-// ── CLONE_BUFFERS support probing ───────────────────────────────────────────
-
-/// Per-core probe state for CLONE_BUFFERS support.
-/// Starts as Unknown, becomes Supported or Unsupported after first attempt.
-#[derive(Clone, Copy, PartialEq)]
-enum ProbeState {
-    Unknown,
-    Supported,
-    Unsupported,
-}
-
-thread_local! {
-    static CLONE_SUPPORTED: std::cell::Cell<ProbeState> =
-        const { std::cell::Cell::new(ProbeState::Unknown) };
-}
-
-/// Check if CLONE_BUFFERS is supported on this core.
-/// Returns true if supported or untested (will try once).
-fn clone_buffers_supported() -> bool {
-    CLONE_SUPPORTED.with(|c| c.get() != ProbeState::Unsupported)
-}
-
 // ── BufferLease ─────────────────────────────────────────────────────────────
 
 /// Wire metadata for a buffer in transit between cores.
@@ -144,57 +122,46 @@ impl BufferLease {
         self.origin_core
     }
 
-    /// Convert into a `LocalLease` by cloning the buffer into the local
-    /// core's io_uring ring via `IORING_REGISTER_CLONE_BUFFERS`.
+    /// Convert into a `LocalLease` by registering the origin buffer's pointer
+    /// into a sparse slot on this core's io_uring ring.
     ///
     /// The returned `LocalLease` has a `fixed_index()` usable for
     /// `WRITE_FIXED` on the receiving core's ring.
     ///
-    /// If cloning fails (unsupported kernel, no free slots), the lease
-    /// still works for read access but `fixed_index()` returns the origin
-    /// index (which may not be valid for local WRITE_FIXED).
+    /// If registration fails (no free slots), the lease still works for
+    /// read access but `fixed_index()` returns `None`.
     pub fn into_local(self) -> LocalLease {
-        let (local_index, cloned) = if clone_buffers_supported() {
-            if let Some(slot) = monterey_reactor::alloc_remote_slot() {
-                let clone_result = monterey_reactor::with_reactor(|reactor| {
-                    let shared_ptr = monterey_executor::current_shared();
-                    let shared = unsafe { &*shared_ptr };
-                    let src_ring_fd = shared.ring_fd_table.get(self.origin_core as usize);
-                    reactor.clone_buffer_slot(src_ring_fd, self.origin_index as u32, slot as u32)
-                });
-                match clone_result {
-                    Ok(()) => {
-                        CLONE_SUPPORTED.with(|c| c.set(ProbeState::Supported));
-                        tracing::trace!(
-                            origin_core = self.origin_core,
-                            origin_index = self.origin_index,
-                            local_index = slot,
-                            "buffer cloned to local ring"
-                        );
-                        (slot, true)
-                    }
-                    Err(e) => {
-                        monterey_reactor::free_remote_slot(slot);
-                        // First failure disables future attempts on this core.
-                        CLONE_SUPPORTED.with(|c| c.set(ProbeState::Unsupported));
-                        tracing::warn!(
-                            origin_core = self.origin_core,
-                            error = %e,
-                            "CLONE_BUFFERS not supported, disabling for this core \
-                             (leases will use read-only pointer access)"
-                        );
-                        (self.origin_index, false)
-                    }
+        let (local_index, registered) = if let Some(slot) = monterey_reactor::alloc_remote_slot() {
+            let reg_result = monterey_reactor::with_reactor(|reactor| {
+                reactor.register_remote_buffer(slot as u32, self.ptr, self.capacity)
+            });
+            match reg_result {
+                Ok(()) => {
+                    tracing::trace!(
+                        origin_core = self.origin_core,
+                        origin_index = self.origin_index,
+                        local_index = slot,
+                        "buffer registered in local ring"
+                    );
+                    (slot, true)
                 }
-            } else {
-                tracing::warn!(
-                    origin_core = self.origin_core,
-                    "no free remote slots for CLONE_BUFFERS"
-                );
-                (self.origin_index, false)
+                Err(e) => {
+                    monterey_reactor::free_remote_slot(slot);
+                    tracing::error!(
+                        origin_core = self.origin_core,
+                        origin_index = self.origin_index,
+                        dst_index = slot,
+                        error = %e,
+                        "register_buffers_update failed for leased buffer"
+                    );
+                    (self.origin_index, false)
+                }
             }
         } else {
-            // CLONE_BUFFERS known unsupported — skip silently.
+            tracing::warn!(
+                origin_core = self.origin_core,
+                "no free remote slots for buffer registration"
+            );
             (self.origin_index, false)
         };
 
@@ -203,7 +170,7 @@ impl BufferLease {
             len: self.len,
             capacity: self.capacity,
             local_index,
-            cloned,
+            registered,
             origin_index: self.origin_index,
             origin_core: self.origin_core,
             runtime_id: self.runtime_id,
@@ -245,7 +212,7 @@ impl Drop for BufferLease {
 
 // ── LocalLease ──────────────────────────────────────────────────────────────
 
-/// A leased buffer that has been cloned into the local core's io_uring ring.
+/// A leased buffer registered into the local core's io_uring ring.
 ///
 /// `!Send` — must stay on the receiving core. Supports both read access
 /// (`as_slice()`) and io_uring `WRITE_FIXED` via `fixed_index()`.
@@ -257,7 +224,7 @@ pub struct LocalLease {
     len: usize,
     capacity: usize,
     local_index: u16,
-    cloned: bool,
+    registered: bool,
     origin_index: u16,
     origin_core: u16,
     runtime_id: u8,
@@ -299,26 +266,24 @@ impl LocalLease {
     /// write from the wrong buffer (this core's buffer at that index, not
     /// the leased data). Use `as_ptr()`/`as_slice()` for read access instead.
     pub fn fixed_index(&self) -> Option<u16> {
-        if self.cloned {
+        if self.registered {
             Some(self.local_index)
         } else {
             None
         }
     }
 
-    /// Whether the buffer was successfully cloned into the local ring.
-    pub fn is_cloned(&self) -> bool {
-        self.cloned
+    /// Whether the buffer was successfully registered into the local ring.
+    pub fn is_registered(&self) -> bool {
+        self.registered
     }
 }
 
 impl Drop for LocalLease {
     fn drop(&mut self) {
-        // Clear the cloned buffer slot in the kernel's registered buffer table,
-        // then free the bitmap bit so the slot can be reused by future clones.
-        // Without the kernel clear, CLONE_BUFFERS into a previously-used slot
-        // returns EINVAL because the slot is still occupied.
-        if self.cloned {
+        // Clear the buffer slot in the kernel's registered buffer table,
+        // then free the bitmap bit so the slot can be reused.
+        if self.registered {
             let _ = monterey_reactor::try_with_reactor_mut(|reactor| {
                 let _ = reactor.clear_buffer_slot(self.local_index as u32);
             });
@@ -336,7 +301,7 @@ impl Drop for LocalLease {
             unsafe { &*inbox_ptr }.push(self.origin_index);
             tracing::trace!(
                 index = self.origin_index,
-                cloned = self.cloned,
+                registered = self.registered,
                 "local lease dropped (returned to origin)"
             );
         } else {
@@ -370,7 +335,7 @@ const DEFAULT_LEASE_CAPACITY: usize = 1024;
 ///
 /// The sender is `Send` — move it to the producing core. The receiver stays
 /// on the consuming core. When the receiver calls `recv()`, the buffer is
-/// automatically cloned into the local ring via `CLONE_BUFFERS`.
+/// automatically registered into the local ring for `WRITE_FIXED`.
 ///
 /// When the `LocalLease` is dropped, the buffer returns to the origin core's
 /// pool automatically via the `ReturnInbox`.

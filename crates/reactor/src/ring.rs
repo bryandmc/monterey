@@ -1150,11 +1150,28 @@ impl Reactor {
         clone_buffers_range(src_ring_fd, self.ring_fd(), src_index, dst_index, 1)
     }
 
-    /// Clear a cloned buffer slot, making it available for future clones.
+    /// Register a remote buffer's pointer into a sparse slot on this ring.
+    ///
+    /// This makes the buffer usable for `WRITE_FIXED` on this ring without
+    /// needing `CLONE_BUFFERS`. The kernel pins the pages at the given address.
+    ///
+    /// Call `clear_buffer_slot()` to release the slot when done.
+    pub fn register_remote_buffer(&self, index: u32, ptr: *mut u8, len: usize) -> io::Result<()> {
+        let iov = libc::iovec {
+            iov_base: ptr as *mut libc::c_void,
+            iov_len: len,
+        };
+        unsafe {
+            self.ring
+                .submitter()
+                .register_buffers_update(index, &[iov], None)
+        }
+    }
+
+    /// Clear a buffer slot, making it available for future use.
     ///
     /// Writes a null iovec via `IORING_REGISTER_BUFFERS_UPDATE` to release
-    /// the kernel's reference to the cloned buffer descriptor. Must be called
-    /// before the slot can be reused by another `clone_buffer_slot`.
+    /// the kernel's reference to the buffer at this slot.
     pub fn clear_buffer_slot(&self, index: u32) -> io::Result<()> {
         let null_iov = libc::iovec {
             iov_base: std::ptr::null_mut(),
