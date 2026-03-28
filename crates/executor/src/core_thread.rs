@@ -118,9 +118,31 @@ pub fn core_main(
     // Use sparse registration so remote slots are valid CLONE_BUFFERS targets.
     // Real buffers (provided ring + fixed pools) are populated via update.
     // Remote slots (total_fixed..total) stay empty in the sparse table.
-    reactor
+    // Try sparse registration first (needed for CLONE_BUFFERS).
+    // Fall back to plain registration if the kernel rejects sparse mode.
+    let sparse_ok = reactor
         .register_buffers_sparse(&combined_iovecs, total_slots as u32)
-        .expect("sparse buffer registration failed");
+        .is_ok();
+    if !sparse_ok {
+        tracing::warn!(
+            core_id = config.core_id,
+            total_slots,
+            real_bufs = combined_iovecs.len(),
+            "sparse buffer registration failed, falling back to plain registration \
+             (CLONE_BUFFERS will not work)"
+        );
+        // Fallback: plain registration with null iovecs for remote slots.
+        // CLONE_BUFFERS won't work, but basic I/O still functions.
+        for _ in 0..REMOTE_SLOT_COUNT {
+            combined_iovecs.push(libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            });
+        }
+        reactor
+            .register_buffers_raw(&combined_iovecs)
+            .expect("buffer registration failed");
+    }
 
     // 4b. Register the provided buffer ring structure (separate from REGISTER_BUFFERS).
     reactor
