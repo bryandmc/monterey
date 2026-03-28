@@ -48,6 +48,10 @@ pub struct CoreConfig {
     /// Optional shared shutdown flag. When set to `true` by an external thread,
     /// the event loop initiates graceful shutdown. Used by `ClusterHandle::shutdown()`.
     pub shutdown_flag: Option<Arc<AtomicBool>>,
+    /// Barrier for coordinated shutdown. All cores wait here after dropping
+    /// their executor (and thus all tasks/leases) before proceeding to free
+    /// buffers and inboxes. Ensures no orphaned leased buffers.
+    pub shutdown_barrier: Option<Arc<Barrier>>,
     /// Per-runtime shared state (wake queues, ring fd table, return inboxes).
     pub shared: Arc<RuntimeShared>,
 }
@@ -430,36 +434,45 @@ pub fn core_main(
         reactor.release_timespec(timer.ts_idx);
     }
 
-    // ── Explicit teardown ────────────────────────────────────────────────
+    // ── Explicit teardown (coordinated) ─────────────────────────────────
     //
-    // Drop order matters:
-    //   1. Executor   — drops all tasks → releases OwnedBuf / ProvidedBufRef
-    //   2. Return inbox — drain any final returns, then free
-    //   3. Reactor    — ring fd closed → kernel unregisters all resources
-    //   4. Buffers    — memory freed (mmap / heap), now safe
+    // Phased shutdown prevents orphaned leased buffers:
+    //   Phase 1: Drop executor → all tasks drop → leases push to return inboxes
+    //   Phase 2: Barrier → wait for ALL cores to finish phase 1
+    //   Phase 3: Drain return inbox → all returned buffers released to pools
+    //   Phase 4: Null inbox, free buffers, close ring
 
-    // 1. Drop executor — all in-flight futures release their buffer handles.
+    // Phase 1: Drop executor — all in-flight futures release their buffer handles.
+    //          LocalLease/BufferLease Drop impls push indices to origin core's
+    //          ReturnInbox. This must complete on ALL cores before any core
+    //          proceeds to free its inbox.
     drop(executor);
 
-    // 2. Final drain of return inbox.
-    //    We intentionally LEAK the ReturnInbox rather than freeing it.
-    //    Other cores may still hold LocalLease/BufferLease with a cached
-    //    pointer to this inbox. Their Drop impls re-read the global
-    //    RETURN_INBOXES pointer (which we null below), but there's a
-    //    TOCTOU window where they could dereference the old pointer
-    //    between the null-check and the push. Leaking a few KB per core
-    //    eliminates this use-after-free at shutdown.
+    // Phase 2: Wait for all cores to finish dropping tasks.
+    //          After this barrier, every lease has been returned — no more
+    //          pushes to any ReturnInbox will occur.
+    if let Some(ref barrier) = config.shutdown_barrier {
+        barrier.wait();
+    }
+
+    // Phase 3: Drain return inbox — all returned buffers are now available.
     {
         let inbox = unsafe { &*return_inbox_ptr };
         inbox.drain_batch(&mut return_drain_buf);
+        let count = return_drain_buf.len();
         for index in return_drain_buf.drain(..) {
             monterey_reactor::release_to_pool_by_index(index);
         }
-        // Null the shared pointer so future lease Drops see the core is gone.
-        // The inbox memory is intentionally leaked (not Box::from_raw'd).
-        shared.return_inboxes[config.core_id]
-            .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
+        if count > 0 {
+            tracing::debug!(core_id = config.core_id, count, "drained return inbox at shutdown");
+        }
     }
+
+    // Phase 4: Null the inbox pointer and proceed with teardown.
+    //          No more leases exist (all tasks dropped in phase 1), so
+    //          we can safely null and eventually free the inbox.
+    shared.return_inboxes[config.core_id]
+        .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Release);
 
     // 2. Take the CoreContext back from TLS for controlled teardown.
     let ctx = take_core_context().expect("core context missing at teardown");

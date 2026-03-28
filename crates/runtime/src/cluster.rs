@@ -403,6 +403,7 @@ impl Cluster {
         let shared = Arc::new(monterey_executor::RuntimeShared::new(total_cores, 0));
         let runtime_id = monterey_executor::register_runtime(shared.clone());
         let barrier = Arc::new(std::sync::Barrier::new(total_cores));
+        let shutdown_barrier = Arc::new(std::sync::Barrier::new(total_cores));
         let abort = Arc::new(AtomicBool::new(false));
 
         let queue_configs = Arc::new(self.config.queues);
@@ -461,6 +462,7 @@ impl Cluster {
                 },
                 init_fn: Some(init_fn),
                 shutdown_flag: Some(shutdown_flag),
+                shutdown_barrier: Some(Arc::clone(&shutdown_barrier)),
                 shared: thread_shared,
             };
 

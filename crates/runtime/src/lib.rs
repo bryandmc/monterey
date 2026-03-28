@@ -428,6 +428,9 @@ impl Runtime {
         let abort = Arc::new(AtomicBool::new(false));
         // Shared shutdown flag so request_shutdown() works from within tasks.
         let shutdown_flag = Arc::new(AtomicBool::new(false));
+        // Shutdown barrier: all cores wait here after dropping their executor
+        // before proceeding to free buffers. Prevents orphaned leased buffers.
+        let shutdown_barrier = Arc::new(StdBarrier::new(core_count));
 
         let queue_configs = Arc::new(config.queues);
         let mut threads = Vec::with_capacity(core_count);
@@ -470,6 +473,7 @@ impl Runtime {
                 },
                 init_fn: Some(init_fn),
                 shutdown_flag: Some(Arc::clone(&shutdown_flag)),
+                shutdown_barrier: Some(Arc::clone(&shutdown_barrier)),
                 shared: thread_shared,
             };
 
