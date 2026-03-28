@@ -101,28 +101,26 @@ pub fn core_main(
     )
     .expect("provided buffer ring allocation failed");
 
-    // 4. Build combined iovec array and register with both rings.
+    // 4. Build combined iovec array and register with sparse table.
     //    Indexes 0..ring_count              → provided ring (network recv)
     //    Indexes ring_count..total_fixed    → fixed pools (in order of PoolId)
-    //    Indexes total_fixed..total         → remote buffer slots (1024, for cross-core transfer)
+    //    Indexes total_fixed..total         → remote buffer slots (1024, sparse empty for CLONE_BUFFERS)
     let mut combined_iovecs = provided_ring.as_iovecs();
     for pool in &fixed_pools {
         combined_iovecs.extend(pool.borrow().as_iovecs());
     }
     let remote_slots_base = combined_iovecs.len() as u16;
     const REMOTE_SLOT_COUNT: usize = 1024; // SlotBitmap<16>::CAPACITY
-    for _ in 0..REMOTE_SLOT_COUNT {
-        combined_iovecs.push(libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        });
-    }
+    let total_slots = combined_iovecs.len() + REMOTE_SLOT_COUNT;
 
     let mut reactor =
         monterey_reactor::Reactor::new(config.core_id, &config.ring).expect("io_uring init failed");
+    // Use sparse registration so remote slots are valid CLONE_BUFFERS targets.
+    // Real buffers (provided ring + fixed pools) are populated via update.
+    // Remote slots (total_fixed..total) stay empty in the sparse table.
     reactor
-        .register_buffers_raw(&combined_iovecs)
-        .expect("combined buffer registration failed");
+        .register_buffers_sparse(&combined_iovecs, total_slots as u32)
+        .expect("sparse buffer registration failed");
 
     // 4b. Register the provided buffer ring structure (separate from REGISTER_BUFFERS).
     reactor

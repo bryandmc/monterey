@@ -430,6 +430,53 @@ impl Reactor {
         Ok(())
     }
 
+    /// Register a sparse buffer table with room for clone targets.
+    ///
+    /// Registers `total_slots` as a sparse table (empty slots valid for
+    /// `CLONE_BUFFERS`), then populates the first `iovecs.len()` entries
+    /// with the provided real buffers. Slots `iovecs.len()..total_slots`
+    /// remain empty and can be used as `CLONE_BUFFERS` destinations.
+    ///
+    /// For the IOPOLL ring, clones the entire table from the main ring.
+    ///
+    /// # Safety (caller contract)
+    ///
+    /// The memory backing each iovec must remain valid until
+    /// `unregister_buffers()` is called or the ring is destroyed.
+    pub fn register_buffers_sparse(
+        &mut self,
+        iovecs: &[libc::iovec],
+        total_slots: u32,
+    ) -> io::Result<()> {
+        // Step 1: Register a sparse table with total_slots empty entries.
+        self.ring.submitter().register_buffers_sparse(total_slots)?;
+
+        // Step 2: Populate the real buffer entries (provided ring + fixed pools).
+        if !iovecs.is_empty() {
+            unsafe {
+                self.ring
+                    .submitter()
+                    .register_buffers_update(0, iovecs, None)?;
+            }
+        }
+
+        // Mirror to IOPOLL ring.
+        if let Some(ref iopoll) = self.iopoll_ring {
+            if clone_buffers(self.ring_fd(), iopoll_ring_fd(iopoll)).is_err() {
+                // Fallback: sparse + update on IOPOLL ring too.
+                iopoll.submitter().register_buffers_sparse(total_slots)?;
+                if !iovecs.is_empty() {
+                    unsafe {
+                        iopoll
+                            .submitter()
+                            .register_buffers_update(0, iovecs, None)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Unregister fixed buffers from both rings.
     pub fn unregister_buffers(&self) -> io::Result<()> {
         self.ring.submitter().unregister_buffers()?;
