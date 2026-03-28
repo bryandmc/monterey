@@ -400,17 +400,31 @@ pub unsafe fn set_need_preempt_ptr(ptr: *mut CoreContext, val: bool) {
 // ── Remote buffer slot management ──────────────────────────────────────────
 
 /// Per-core bitmap tracking free/used slots for cross-core buffer transfers.
-/// 128 x u64 = 8192 slots.
+/// Max capacity: 128 x u64 = 8192 slots. Actual usable count set at init.
 struct RemoteSlotBitmap {
     bits: [u64; 128],
     base_index: u16,
+    /// Number of usable slots (may be less than 8192 due to kernel limits).
+    count: u16,
 }
 
 impl RemoteSlotBitmap {
-    fn new(base_index: u16) -> Self {
+    fn new(base_index: u16, count: usize) -> Self {
+        let count = count.min(8192);
+        let mut bits = [0u64; 128];
+        // Set only the first `count` bits to 1 (free).
+        let full_words = count / 64;
+        let remaining = count % 64;
+        for word in bits.iter_mut().take(full_words) {
+            *word = u64::MAX;
+        }
+        if remaining > 0 && full_words < 128 {
+            bits[full_words] = (1u64 << remaining) - 1;
+        }
         Self {
-            bits: [u64::MAX; 128],
+            bits,
             base_index,
+            count: count as u16,
         }
     }
 
@@ -439,15 +453,15 @@ thread_local! {
 }
 
 /// Initialize the remote buffer slot bitmap for this core.
-/// Called during core init with the base index of the reserved remote slots.
-pub fn install_remote_slots(base_index: u16) {
+/// Called during core init with the base index and count of reserved remote slots.
+pub fn install_remote_slots(base_index: u16, count: usize) {
     REMOTE_SLOTS.with(|s| {
-        *s.borrow_mut() = Some(RemoteSlotBitmap::new(base_index));
+        *s.borrow_mut() = Some(RemoteSlotBitmap::new(base_index, count));
     });
 }
 
 /// Allocate a remote buffer slot from this core's bitmap.
-/// Returns `None` if all 1024 slots are occupied.
+/// Returns `None` if all slots are occupied.
 pub fn alloc_remote_slot() -> Option<u16> {
     REMOTE_SLOTS.with(|s| s.borrow_mut().as_mut().and_then(|bm| bm.alloc()))
 }

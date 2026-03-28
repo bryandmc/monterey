@@ -110,8 +110,21 @@ pub fn core_main(
         combined_iovecs.extend(pool.borrow().as_iovecs());
     }
     let remote_slots_base = combined_iovecs.len() as u16;
-    const REMOTE_SLOT_COUNT: usize = 8192; // RemoteSlotBitmap: [u64; 128]
-    let total_slots = combined_iovecs.len() + REMOTE_SLOT_COUNT;
+    // Clamp clone slots so total doesn't exceed UIO_MAXIOV (16384).
+    const MAX_REGISTERED_BUFFERS: usize = 16384;
+    let requested_clone_slots = config.buffers.clone_slots;
+    let clone_slots = requested_clone_slots
+        .min(MAX_REGISTERED_BUFFERS.saturating_sub(combined_iovecs.len()));
+    if clone_slots < requested_clone_slots {
+        tracing::warn!(
+            core_id = config.core_id,
+            requested = requested_clone_slots,
+            clamped = clone_slots,
+            real_bufs = combined_iovecs.len(),
+            "clone_slots clamped to fit kernel limit (UIO_MAXIOV=16384)"
+        );
+    }
+    let total_slots = combined_iovecs.len() + clone_slots;
 
     let mut reactor =
         monterey_reactor::Reactor::new(config.core_id, &config.ring).expect("io_uring init failed");
@@ -133,7 +146,7 @@ pub fn core_main(
         );
         // Fallback: plain registration with null iovecs for remote slots.
         // CLONE_BUFFERS won't work, but basic I/O still functions.
-        for _ in 0..REMOTE_SLOT_COUNT {
+        for _ in 0..clone_slots {
             combined_iovecs.push(libc::iovec {
                 iov_base: std::ptr::null_mut(),
                 iov_len: 0,
@@ -205,7 +218,7 @@ pub fn core_main(
 
     // Install core ID, remote slot bitmap, and CURRENT_RUNTIME TLS.
     CORE_ID.with(|id| id.set(config.core_id));
-    monterey_reactor::install_remote_slots(remote_slots_base);
+    monterey_reactor::install_remote_slots(remote_slots_base, clone_slots);
     crate::shared::CURRENT_RUNTIME.with(|r| r.set(&*config.shared as *const RuntimeShared));
 
     // Store shutdown flag pointer for request_shutdown().

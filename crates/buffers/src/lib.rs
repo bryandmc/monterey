@@ -104,6 +104,18 @@ pub struct BufferConfig {
     // or filing upstream if the kernel shouldn't share incremental buffers
     // across different multishot SQEs on different fds.
     pub incremental_ring: bool,
+    /// Number of reserved slots for cross-core buffer cloning (`CLONE_BUFFERS`).
+    ///
+    /// These sparse slots sit at the end of the registered buffer table and
+    /// serve as destinations when a remote core clones a buffer into this
+    /// core's ring. Set to 0 to disable cross-core buffer cloning.
+    ///
+    /// The total registered buffer count (provided ring + fixed pools + clone
+    /// slots) must not exceed 16384 (`UIO_MAXIOV`). If the configured value
+    /// would exceed that limit, it is automatically clamped.
+    ///
+    /// Default: 4096.
+    pub clone_slots: usize,
 }
 
 impl Default for BufferConfig {
@@ -127,6 +139,7 @@ impl Default for BufferConfig {
             ring_group_id: 0,
             huge_pages: HugePages::Auto,
             incremental_ring: false,
+            clone_slots: 4096,
         }
     }
 }
