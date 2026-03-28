@@ -110,7 +110,7 @@ pub fn core_main(
         combined_iovecs.extend(pool.borrow().as_iovecs());
     }
     let remote_slots_base = combined_iovecs.len() as u16;
-    const REMOTE_SLOT_COUNT: usize = 1024; // SlotBitmap<16>::CAPACITY
+    const REMOTE_SLOT_COUNT: usize = 8192; // RemoteSlotBitmap: [u64; 128]
     let total_slots = combined_iovecs.len() + REMOTE_SLOT_COUNT;
 
     let mut reactor =

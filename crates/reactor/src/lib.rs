@@ -400,16 +400,16 @@ pub unsafe fn set_need_preempt_ptr(ptr: *mut CoreContext, val: bool) {
 // ── Remote buffer slot management ──────────────────────────────────────────
 
 /// Per-core bitmap tracking free/used slots for cross-core buffer transfers.
-/// 16 x u64 = 1024 slots.
+/// 128 x u64 = 8192 slots.
 struct RemoteSlotBitmap {
-    bits: [u64; 16],
+    bits: [u64; 128],
     base_index: u16,
 }
 
 impl RemoteSlotBitmap {
     fn new(base_index: u16) -> Self {
         Self {
-            bits: [u64::MAX; 16],
+            bits: [u64::MAX; 128],
             base_index,
         }
     }
