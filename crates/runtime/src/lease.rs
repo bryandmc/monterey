@@ -27,6 +27,28 @@ use monterey_executor::CORE_ID;
 
 use crate::spsc::{self, SpscReceiver, SpscSender};
 
+// ── CLONE_BUFFERS support probing ───────────────────────────────────────────
+
+/// Per-core probe state for CLONE_BUFFERS support.
+/// Starts as Unknown, becomes Supported or Unsupported after first attempt.
+#[derive(Clone, Copy, PartialEq)]
+enum ProbeState {
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+thread_local! {
+    static CLONE_SUPPORTED: std::cell::Cell<ProbeState> =
+        const { std::cell::Cell::new(ProbeState::Unknown) };
+}
+
+/// Check if CLONE_BUFFERS is supported on this core.
+/// Returns true if supported or untested (will try once).
+fn clone_buffers_supported() -> bool {
+    CLONE_SUPPORTED.with(|c| c.get() != ProbeState::Unsupported)
+}
+
 // ── BufferLease ─────────────────────────────────────────────────────────────
 
 /// Wire metadata for a buffer in transit between cores.
@@ -132,41 +154,47 @@ impl BufferLease {
     /// still works for read access but `fixed_index()` returns the origin
     /// index (which may not be valid for local WRITE_FIXED).
     pub fn into_local(self) -> LocalLease {
-        let (local_index, cloned) = if let Some(slot) = monterey_reactor::alloc_remote_slot() {
-            let clone_result = monterey_reactor::with_reactor(|reactor| {
-                let shared_ptr = monterey_executor::current_shared();
-                let shared = unsafe { &*shared_ptr };
-                let src_ring_fd = shared.ring_fd_table.get(self.origin_core as usize);
-                reactor.clone_buffer_slot(src_ring_fd, self.origin_index as u32, slot as u32)
-            });
-            match clone_result {
-                Ok(()) => {
-                    tracing::trace!(
-                        origin_core = self.origin_core,
-                        origin_index = self.origin_index,
-                        local_index = slot,
-                        "buffer cloned to local ring"
-                    );
-                    (slot, true)
+        let (local_index, cloned) = if clone_buffers_supported() {
+            if let Some(slot) = monterey_reactor::alloc_remote_slot() {
+                let clone_result = monterey_reactor::with_reactor(|reactor| {
+                    let shared_ptr = monterey_executor::current_shared();
+                    let shared = unsafe { &*shared_ptr };
+                    let src_ring_fd = shared.ring_fd_table.get(self.origin_core as usize);
+                    reactor.clone_buffer_slot(src_ring_fd, self.origin_index as u32, slot as u32)
+                });
+                match clone_result {
+                    Ok(()) => {
+                        CLONE_SUPPORTED.with(|c| c.set(ProbeState::Supported));
+                        tracing::trace!(
+                            origin_core = self.origin_core,
+                            origin_index = self.origin_index,
+                            local_index = slot,
+                            "buffer cloned to local ring"
+                        );
+                        (slot, true)
+                    }
+                    Err(e) => {
+                        monterey_reactor::free_remote_slot(slot);
+                        // First failure disables future attempts on this core.
+                        CLONE_SUPPORTED.with(|c| c.set(ProbeState::Unsupported));
+                        tracing::warn!(
+                            origin_core = self.origin_core,
+                            error = %e,
+                            "CLONE_BUFFERS not supported, disabling for this core \
+                             (leases will use read-only pointer access)"
+                        );
+                        (self.origin_index, false)
+                    }
                 }
-                Err(e) => {
-                    monterey_reactor::free_remote_slot(slot);
-                    tracing::error!(
-                        origin_core = self.origin_core,
-                        origin_index = self.origin_index,
-                        dst_index = slot,
-                        error = %e,
-                        errno = e.raw_os_error().unwrap_or(0),
-                        "CLONE_BUFFERS failed, falling back to origin index"
-                    );
-                    (self.origin_index, false)
-                }
+            } else {
+                tracing::warn!(
+                    origin_core = self.origin_core,
+                    "no free remote slots for CLONE_BUFFERS"
+                );
+                (self.origin_index, false)
             }
         } else {
-            tracing::error!(
-                origin_core = self.origin_core,
-                "no free remote slots for CLONE_BUFFERS"
-            );
+            // CLONE_BUFFERS known unsupported — skip silently.
             (self.origin_index, false)
         };
 

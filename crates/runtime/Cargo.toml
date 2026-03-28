@@ -53,6 +53,10 @@ flume = { version = "0.11", features = ["async"] }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 
 [[example]]
+name = "clone_test"
+path = "../../examples/clone_test.rs"
+
+[[example]]
 name = "hello_nvme"
 path = "../../examples/hello_nvme.rs"
 required-features = ["nvme"]
