@@ -294,10 +294,16 @@ impl LocalLease {
 
     /// The buffer index usable with this core's io_uring for `WRITE_FIXED`.
     ///
-    /// If `CLONE_BUFFERS` succeeded, this is the local cloned slot. Otherwise,
-    /// it falls back to the origin index (may not work for local WRITE_FIXED).
-    pub fn fixed_index(&self) -> u16 {
-        self.local_index
+    /// Returns `Some(index)` only if `CLONE_BUFFERS` succeeded. Without a
+    /// cloned slot, using the origin index for `WRITE_FIXED` would silently
+    /// write from the wrong buffer (this core's buffer at that index, not
+    /// the leased data). Use `as_ptr()`/`as_slice()` for read access instead.
+    pub fn fixed_index(&self) -> Option<u16> {
+        if self.cloned {
+            Some(self.local_index)
+        } else {
+            None
+        }
     }
 
     /// Whether the buffer was successfully cloned into the local ring.
