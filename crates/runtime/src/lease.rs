@@ -139,22 +139,28 @@ impl BufferLease {
                 let src_ring_fd = shared.ring_fd_table.get(self.origin_core as usize);
                 reactor.clone_buffer_slot(src_ring_fd, self.origin_index as u32, slot as u32)
             });
-            if clone_result.is_ok() {
-                tracing::trace!(
-                    origin_core = self.origin_core,
-                    origin_index = self.origin_index,
-                    local_index = slot,
-                    "buffer cloned to local ring"
-                );
-                (slot, true)
-            } else {
-                monterey_reactor::free_remote_slot(slot);
-                tracing::error!(
-                    origin_core = self.origin_core,
-                    origin_index = self.origin_index,
-                    "CLONE_BUFFERS failed, falling back to origin index"
-                );
-                (self.origin_index, false)
+            match clone_result {
+                Ok(()) => {
+                    tracing::trace!(
+                        origin_core = self.origin_core,
+                        origin_index = self.origin_index,
+                        local_index = slot,
+                        "buffer cloned to local ring"
+                    );
+                    (slot, true)
+                }
+                Err(e) => {
+                    monterey_reactor::free_remote_slot(slot);
+                    tracing::error!(
+                        origin_core = self.origin_core,
+                        origin_index = self.origin_index,
+                        dst_index = slot,
+                        error = %e,
+                        errno = e.raw_os_error().unwrap_or(0),
+                        "CLONE_BUFFERS failed, falling back to origin index"
+                    );
+                    (self.origin_index, false)
+                }
             }
         } else {
             tracing::error!(
