@@ -175,9 +175,9 @@ async fn run_all_benchmarks() {
     println!("  Buffer transfer ({BUF_MESSAGES} msgs: acquire + fill + send + recv + return)");
     println!("{}", "-".repeat(72));
 
-    // ── monterey buffer_channel ──────────────────────────────────────────
+    // ── monterey lease_channel ──────────────────────────────────────────
     {
-        let (tx, mut rx) = monterey::buffer_channel();
+        let (tx, mut rx) = monterey::lease_channel(4096);
         monterey::spawn_on(1, async move {
             spawn(async move {
                 let mut tx = tx;
@@ -185,11 +185,10 @@ async fn run_all_benchmarks() {
                     let mut buf = monterey::acquire_buf().await;
                     buf.as_mut_slice()[..8].copy_from_slice(&42u64.to_le_bytes());
                     buf.set_len(8);
-                    tx.send(buf, DEFAULT_POOL);
+                    tx.send(buf).ok();
                 }
             });
         });
-        // Give spawn_on a moment to deliver.
         monterey::yield_now().await;
         let t0 = Instant::now();
         let mut n = 0u64;
@@ -199,7 +198,7 @@ async fn run_all_benchmarks() {
                 None => break,
             }
         }
-        print_result("monterey buffer_channel", n, t0.elapsed());
+        print_result("monterey lease_channel", n, t0.elapsed());
     }
 
     println!("{}", "=".repeat(72));

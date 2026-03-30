@@ -73,14 +73,24 @@ pub use monterey_buffers::{
     FixedBufSlice, FixedBufferPool, FixedPoolTier, HugePages, OwnedBuf, PoolId, ProvidedBufRef,
     SharedWaitingPool, WaitingBufferPool, DEFAULT_POOL,
 };
-pub use monterey_reactor::{acquire_buf, acquire_from, waiting_pool};
+pub use monterey_reactor::{acquire_buf, acquire_from, current_provided_ring, waiting_pool};
 
-// Cross-core channels (always available — core infrastructure).
+// ── Channels ─────────────────────────────────────────────────────────────────
+
+// Cross-core channels (always available — Send, uses atomics or MSG_RING).
+pub use spsc::{spsc_channel, SpscReceiver, SpscSender};
 pub use cross_channel::{
     cross_channel, cross_channel_mpsc, CrossMpscSender, CrossReceiver, CrossSender,
 };
 pub use lease::{lease_channel, BufferLease, LeaseReceiver, LeaseSender, LocalLease};
-pub use spsc::{spsc_channel, SpscReceiver, SpscSender};
+
+// Intra-core channels (single-threaded, !Send, zero atomics).
+#[cfg(feature = "channel")]
+#[cfg_attr(docsrs, doc(cfg(feature = "channel")))]
+pub use monterey_channel::{
+    bounded, oneshot, unbounded, OneshotReceiver, OneshotSender, Receiver, RecvError, SendError,
+    Sender, TryRecvError, TrySendError, UnboundedReceiver, UnboundedSender,
+};
 
 // Reactor — configuration and low-level submission (always available).
 pub use monterey_reactor::{
@@ -127,14 +137,6 @@ pub use monterey_net::{
     unix_connect, unix_listen, AcceptStream, Datagram, LazySocketAddr, RecvBundleStream,
     RecvMsgStream, RecvStream, Shutdown, TcpListener, TcpStream, UdpSocket, UnixListener,
     UnixStream, ZcRxBuf, ZcRxConfig, ZcRxIfq, ZcRxStream, ZcSendResult,
-};
-
-// Local channels.
-#[cfg(feature = "channel")]
-#[cfg_attr(docsrs, doc(cfg(feature = "channel")))]
-pub use monterey_channel::{
-    bounded, oneshot, unbounded, OneshotReceiver, OneshotSender, Receiver, RecvError, SendError,
-    Sender, TryRecvError, TrySendError, UnboundedReceiver, UnboundedSender,
 };
 
 // Sync primitives.

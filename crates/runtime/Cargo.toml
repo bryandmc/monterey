@@ -198,6 +198,12 @@ path = "../../benches/cross_channel.rs"
 harness = false
 
 [[bench]]
+name = "channels"
+path = "../../benches/channels.rs"
+harness = false
+required-features = ["full"]
+
+[[bench]]
 name = "incremental"
 path = "../../benches/incremental.rs"
 harness = false
