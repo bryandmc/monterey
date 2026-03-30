@@ -3708,6 +3708,8 @@ fn buffer_channel_send_recv() {
     let tx_slot: Arc<std::sync::Mutex<Option<monterey::BufferSender>>> =
         Arc::new(std::sync::Mutex::new(None));
     let tx_slot2 = tx_slot.clone();
+    let setup_barrier = Arc::new(std::sync::Barrier::new(2));
+    let sb2 = setup_barrier.clone();
 
     let config = RuntimeConfig {
         core_count: 2,
@@ -3727,6 +3729,7 @@ fn buffer_channel_send_recv() {
             if core_id == 1 {
                 let (tx, mut rx) = monterey::buffer_channel();
                 *tx_slot2.lock().unwrap() = Some(tx);
+                sb2.wait(); // signal core 0 that sender is ready
                 let received = received2.clone();
                 let done = done2.clone();
 
@@ -3743,8 +3746,8 @@ fn buffer_channel_send_recv() {
 
             if core_id == 0 {
                 let tx_slot = tx_slot.clone();
+                setup_barrier.wait(); // wait for core 1 to set up sender
                 monterey::spawn(async move {
-                    sleep(Duration::from_millis(50)).await;
                     let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
 
                     let pool = waiting_pool(DEFAULT_POOL);
@@ -3787,6 +3790,8 @@ fn buffer_channel_return_to_pool() {
     let tx_slot: Arc<std::sync::Mutex<Option<monterey::BufferSender>>> =
         Arc::new(std::sync::Mutex::new(None));
     let tx_slot2 = tx_slot.clone();
+    let setup_barrier = Arc::new(std::sync::Barrier::new(2));
+    let sb2 = setup_barrier.clone();
 
     let config = RuntimeConfig {
         core_count: 2,
@@ -3807,6 +3812,7 @@ fn buffer_channel_return_to_pool() {
                 // Create channel on receiver core (1).
                 let (tx, mut rx) = monterey::buffer_channel();
                 *tx_slot2.lock().unwrap() = Some(tx);
+                sb2.wait(); // signal core 0 that sender is ready
 
                 // Receive and immediately drop.
                 monterey::spawn(async move {
@@ -3820,10 +3826,9 @@ fn buffer_channel_return_to_pool() {
                 let avail = avail2.clone();
                 let done = done2.clone();
                 let tx_slot = tx_slot.clone();
+                setup_barrier.wait(); // wait for core 1 to set up sender
 
                 monterey::spawn(async move {
-                    // Wait for sender to be available.
-                    sleep(Duration::from_millis(50)).await;
                     let mut tx = tx_slot.lock().unwrap().take().expect("sender not set");
 
                     let pool = waiting_pool(DEFAULT_POOL);
