@@ -113,11 +113,6 @@ path = "../../benches/scheduler.rs"
 harness = false
 
 [[bench]]
-name = "msg_ring"
-path = "../../benches/msg_ring.rs"
-harness = false
-
-[[bench]]
 name = "chain"
 path = "../../benches/chain.rs"
 harness = false
@@ -190,11 +185,6 @@ required-features = ["xdp-net"]
 [[bench]]
 name = "queues"
 path = "../../benches/queues.rs"
-harness = false
-
-[[bench]]
-name = "cross_channel"
-path = "../../benches/cross_channel.rs"
 harness = false
 
 [[bench]]

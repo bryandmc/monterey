@@ -1,7 +1,7 @@
 //! io_uring reactor for the monterey runtime.
 //!
 //! The reactor owns one or two `io_uring` instances per core:
-//! - **Main ring**: handles NVMe passthrough, network, timers, cross-core MSG_RING.
+//! - **Main ring**: handles NVMe passthrough, network, timers.
 //! - **IOPOLL ring** (optional): dedicated to O_DIRECT file I/O with kernel-polled completions.
 
 #![allow(clippy::missing_safety_doc)]

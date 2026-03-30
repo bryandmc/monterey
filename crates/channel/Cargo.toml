@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+monterey-reactor.workspace = true
+monterey-executor.workspace = true
+monterey-buffers.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 monterey.workspace = true

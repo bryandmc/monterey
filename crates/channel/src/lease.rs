@@ -33,7 +33,7 @@ use crate::spsc::{self, SpscReceiver, SpscSender};
 ///
 /// `Send` — this is the type that crosses core boundaries. On the receiving
 /// core, convert to a [`LocalLease`] via [`BufferLease::into_local()`] which
-/// clones the buffer into the local ring.
+/// registers the buffer into the local ring.
 pub struct BufferLease {
     ptr: *mut u8,
     len: usize,

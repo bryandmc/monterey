@@ -1,4 +1,4 @@
-//! Lock-free SPSC cross-core channel backed by a cache-line-padded ring buffer.
+//! Cross-core lock-free SPSC channel backed by a cache-line-padded ring buffer.
 //!
 //! Data flows through shared memory (atomic store/load, no CAS). The kernel is
 //! only involved for wake notification when the consumer was parked. This gives

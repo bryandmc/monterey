@@ -10,7 +10,6 @@ use crate::queue::{QueueId, CURRENT_QUEUE, DEFAULT_QUEUE, QUEUE_CREATES, QUEUE_U
 use crate::raw_task::{RawTask, TaskHeader};
 use crate::scheduler::Scheduler;
 use crate::task::{TaskId, TaskState};
-use crate::typed_msg::TypedEnvelope;
 use crate::waker::{create_waker, CURRENT_TASK_ID, PENDING_WAKES};
 
 /// Default wall-clock budget per `run_ready()` pass.
@@ -30,10 +29,6 @@ pub struct Executor {
     /// Stores `(TaskId, QueueId)` so displaced tasks can be enqueued
     /// without borrowing the task slab.
     lifo_slot: Option<(TaskId, QueueId)>,
-    /// Handler for application-level cross-core messages (64-bit payloads).
-    pub(crate) app_message_handler: Option<Box<dyn Fn(u64)>>,
-    /// Handler for typed cross-core messages ([`TypedEnvelope`] payloads).
-    pub(crate) typed_message_handler: Option<Box<dyn Fn(TypedEnvelope)>>,
     /// Flag set when shutdown has been requested.
     pub(crate) shutdown: bool,
     /// Wall-clock budget per `run_ready()` pass.
@@ -48,8 +43,6 @@ impl Executor {
             scheduler,
             task_count: 0,
             lifo_slot: None,
-            app_message_handler: None,
-            typed_message_handler: None,
             shutdown: false,
             preempt_timer: DEFAULT_PREEMPT_TIMER,
         }
@@ -128,113 +121,8 @@ impl Executor {
         self.enqueue_or_lifo(task_id, queue_id);
     }
 
-    /// Handle a cross-core MSG_RING CQE.
-    ///
-    /// `result` encodes the `MsgType`; `payload` carries the 64-bit message.
-    pub fn handle_msg_ring_cqe(&mut self, result: i32, payload: u64) {
-        match result as u32 {
-            1 => {
-                // RemoteWake
-                let task_id = TaskId(payload as usize);
-                self.wake(task_id);
-            }
-            2 => {
-                // SpawnRemote — payload is a pointer to a heap-allocated SpawnPayload.
-                // SAFETY: the sender Box::into_raw'd this payload.
-                let spawn_fn: Box<SpawnPayload> =
-                    unsafe { Box::from_raw(payload as *mut SpawnPayload) };
-                self.spawn_in_queue((spawn_fn.make_future)(), spawn_fn.queue_id);
-            }
-            3 => {
-                // AppMessage
-                if let Some(ref handler) = self.app_message_handler {
-                    handler(payload);
-                }
-            }
-            4 => {
-                // Shutdown
-                self.initiate_shutdown();
-            }
-            5 => {
-                // TypedMessage — payload is a pointer to a heap-allocated TypedEnvelope.
-                // SAFETY: the sender Box::into_raw'd this envelope.
-                let envelope: Box<TypedEnvelope> =
-                    unsafe { Box::from_raw(payload as *mut TypedEnvelope) };
-                if let Some(ref handler) = self.typed_message_handler {
-                    handler(*envelope);
-                } else {
-                    // No handler registered — drop the contained message to avoid leaks.
-                    unsafe {
-                        envelope.drop_data();
-                    }
-                }
-            }
-            6 => {
-                // ChannelMessage — payload is a pointer to a ChannelEnvelope.
-                // The envelope carries monomorphized function pointers that
-                // handle dispatch directly (no registry, no handler).
-                // SAFETY: the sender Box::into_raw'd this envelope.
-                let envelope =
-                    unsafe { Box::from_raw(payload as *mut crate::cross_core::ChannelEnvelope) };
-                unsafe { (envelope.push_fn)(envelope.inbox, envelope.data) };
-            }
-            7 => {
-                // ChannelClose — payload is a pointer to a CloseEnvelope.
-                // SAFETY: the sender Box::into_raw'd this envelope.
-                let envelope =
-                    unsafe { Box::from_raw(payload as *mut crate::cross_core::CloseEnvelope) };
-                unsafe {
-                    (envelope.close_fn)(envelope.inbox);
-                    (envelope.rc_drop_fn)(envelope.rc_ptr);
-                };
-            }
-            8 => {
-                // BufferTransfer — envelope carries push_fn for direct dispatch.
-                let envelope = unsafe {
-                    *Box::from_raw(payload as *mut crate::cross_core::BufferTransferEnvelope)
-                };
-                unsafe { (envelope.push_fn)(envelope.inbox, envelope) };
-            }
-            9 => {
-                // BufferReturn — payload encodes (pool_id, index).
-                // Release buffer back to its origin pool on this core.
-                let pool_id = monterey_buffers::PoolId((payload >> 16) as u8);
-                let index = payload as u16;
-                let pool = monterey_reactor::waiting_pool(pool_id);
-                monterey_buffers::BufferPool::release(&mut *pool.borrow_mut(), index);
-            }
-            10 => {
-                // BufferChannelClose — envelope carries close_fn + rc_drop_fn.
-                let envelope = unsafe {
-                    Box::from_raw(payload as *mut crate::cross_core::BufferCloseEnvelope)
-                };
-                unsafe {
-                    (envelope.close_fn)(envelope.inbox);
-                    (envelope.rc_drop_fn)(envelope.rc_ptr);
-                };
-            }
-            _ => {
-                // Unknown message type — ignore.
-            }
-        }
-    }
-
     pub fn core_id(&self) -> usize {
         self.core_id
-    }
-
-    pub fn set_app_message_handler(&mut self, handler: Box<dyn Fn(u64)>) {
-        self.app_message_handler = Some(handler);
-    }
-
-    pub fn set_typed_message_handler(&mut self, handler: Box<dyn Fn(TypedEnvelope)>) {
-        self.typed_message_handler = Some(handler);
-    }
-
-    pub fn deliver_app_message(&self, payload: u64) {
-        if let Some(ref handler) = self.app_message_handler {
-            handler(payload);
-        }
     }
 
     pub fn initiate_shutdown(&mut self) {
@@ -432,7 +320,7 @@ impl Drop for Executor {
     }
 }
 
-/// Type-erased future factory for remote task spawning via MSG_RING.
+/// Type-erased future factory for remote task spawning via eventfd.
 pub struct SpawnPayload {
     pub make_future: Box<
         dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>> + Send,

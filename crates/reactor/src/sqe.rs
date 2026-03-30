@@ -1,7 +1,6 @@
 //! SQE builder helpers for all supported io_uring opcodes.
 
 use io_uring::{opcode, squeue, types};
-use std::os::unix::io::RawFd;
 
 use crate::registered::FixedFd;
 
@@ -15,15 +14,6 @@ pub fn async_cancel(target_user_data: u64) -> squeue::Entry {
     opcode::AsyncCancel::new(target_user_data)
         .build()
         .user_data(0)
-}
-
-/// Helper to build an `IORING_OP_MSG_RING` SQE for cross-core messaging.
-///
-/// `msg_type` is encoded as the CQE `res` field on the target ring.
-/// `payload` is encoded as the CQE `user_data` field on the target ring.
-/// `cqe_flags` are passed via `user_flags` to the target CQE.
-pub fn msg_ring(target_fd: RawFd, msg_type: i32, payload: u64, cqe_flags: u32) -> squeue::Entry {
-    opcode::MsgRingData::new(types::Fd(target_fd), msg_type, payload, Some(cqe_flags)).build()
 }
 
 /// Helper to build a `IORING_OP_CLOSE` SQE for a fixed fd.
@@ -213,10 +203,4 @@ mod tests {
         assert_eq!(entry.get_user_data(), 0);
     }
 
-    #[test]
-    fn sqe_msg_ring() {
-        let entry = msg_ring(3, 1, 0x1234, 0);
-        // MsgRingData builds correctly.
-        assert_eq!(entry.get_user_data(), 0);
-    }
 }

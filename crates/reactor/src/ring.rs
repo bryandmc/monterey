@@ -197,7 +197,7 @@ impl RingFdTable {
 ///
 /// `Reactor` is `!Send` — it lives entirely on one core thread.
 pub struct Reactor {
-    /// Main ring — handles NVMe passthrough, network, timers, MSG_RING.
+    /// Main ring — handles NVMe passthrough, network, timers.
     ring: MainRing,
 
     /// Optional IOPOLL ring — dedicated to O_DIRECT file I/O.
@@ -339,7 +339,7 @@ impl Reactor {
             .build(config.ring_size)
     }
 
-    /// Return the raw fd of the main ring (for cross-core MSG_RING).
+    /// Return the raw fd of the main ring.
     pub fn ring_fd(&self) -> RawFd {
         // AsRawFd is implemented for IoUring<S, C> in the io-uring crate.
         use std::os::unix::io::AsRawFd as _;
@@ -818,12 +818,7 @@ impl Reactor {
     ///
     /// Uses a staged-drain strategy to avoid borrow conflicts:
     /// collect raw CQE integers → drop ring borrow → dispatch via slab/map.
-    ///
-    /// `msg_fn(result, payload)` is called for each MSG_RING CQE (cross-core message).
-    pub fn poll_completions<G>(&mut self, mut msg_fn: G) -> usize
-    where
-        G: FnMut(i32, u64),
-    {
+    pub fn poll_completions(&mut self) -> usize {
         let mut total = 0;
 
         // ── Phase 1: IOPOLL ring (latency-sensitive O_DIRECT / NVMe) ─────
@@ -833,20 +828,17 @@ impl Reactor {
                 let _ = iopoll.submit(); // 0 min_complete → non-blocking
                 iopoll.completion().sync();
             }
-            total += self.collect_and_dispatch_iopoll(&mut msg_fn);
+            total += self.collect_and_dispatch_iopoll();
         }
 
         // ── Phase 2: Main ring ──────────────────────────────────────────────
         self.ring.completion().sync();
-        total += self.collect_and_dispatch_main(&mut msg_fn);
+        total += self.collect_and_dispatch_main();
 
         total
     }
 
-    fn collect_and_dispatch_main<G>(&mut self, msg_fn: &mut G) -> usize
-    where
-        G: FnMut(i32, u64),
-    {
+    fn collect_and_dispatch_main(&mut self) -> usize {
         let mut batch = [RawCqe::default(); CQE_BATCH];
         let mut total = 0;
 
@@ -871,7 +863,7 @@ impl Reactor {
             }
 
             for raw in &batch[..n] {
-                self.dispatch_cqe(raw, msg_fn);
+                self.dispatch_cqe(raw);
             }
 
             total += n;
@@ -884,10 +876,7 @@ impl Reactor {
         total
     }
 
-    fn collect_and_dispatch_iopoll<G>(&mut self, msg_fn: &mut G) -> usize
-    where
-        G: FnMut(i32, u64),
-    {
+    fn collect_and_dispatch_iopoll(&mut self) -> usize {
         let mut batch = [RawCqe::default(); CQE_BATCH];
         let mut total = 0;
 
@@ -915,7 +904,7 @@ impl Reactor {
             }
 
             for raw in &batch[..n] {
-                self.dispatch_cqe(raw, msg_fn);
+                self.dispatch_cqe(raw);
                 if self.iopoll_inflight > 0 {
                     self.iopoll_inflight -= 1;
                 }
@@ -931,20 +920,7 @@ impl Reactor {
         total
     }
 
-    fn dispatch_cqe<G>(&mut self, raw: &RawCqe, msg_fn: &mut G)
-    where
-        G: FnMut(i32, u64),
-    {
-        // MSG_RING CQEs are identified by IORING_CQE_F_MSG_RING (bit 24) in
-        // the CQE flags field. When this bit is set, the user_data and result
-        // fields carry the cross-core message payload and type respectively —
-        // NOT our encoded token — so we must check the flag FIRST.
-        const IORING_CQE_F_MSG_RING: u32 = 1 << 24;
-        if raw.flags & IORING_CQE_F_MSG_RING != 0 {
-            msg_fn(raw.result, raw.user_data);
-            return;
-        }
-
+    fn dispatch_cqe(&mut self, raw: &RawCqe) {
         // Fire-and-forget SQEs use user_data=0 — discard silently.
         if raw.user_data == 0 {
             return;
@@ -953,10 +929,6 @@ impl Reactor {
         let (op, slot_id) = decode_user_data(raw.user_data);
 
         match op {
-            OpType::MsgRing => {
-                // Sender-side CQE confirming the MSG_RING SQE was processed.
-                // No task to wake.
-            }
             OpType::EventFdWake => {
                 // Eventfd read completed — cross-core wake data is available.
                 // The event loop will drain the wake queue and re-submit the read.
@@ -1083,25 +1055,6 @@ impl Reactor {
     /// need to free the slot in our parallel bookkeeping.
     pub fn deregister_fixed_fd(&mut self, fd: FixedFd) {
         self.fixed_files.remove(fd);
-    }
-
-    /// Send a cross-core message to another core via `IORING_OP_MSG_RING`.
-    ///
-    /// `msg_type` is encoded as the target CQE `res` field.
-    /// `payload` is encoded as the target CQE `user_data` field.
-    pub fn send_msg(&mut self, target_ring_fd: RawFd, msg_type: u32, payload: u64) {
-        // CQE_FLAG_MSG_RING (bit 24) lets the receiver distinguish MSG_RING
-        // completions from I/O completions on the target core.
-        const CQE_FLAG_MSG_RING: u32 = 1 << 24;
-        let sqe = crate::sqe::msg_ring(target_ring_fd, msg_type as i32, payload, CQE_FLAG_MSG_RING)
-            .user_data(encode_user_data(
-                OpType::MsgRing,
-                SlotId {
-                    index: 0,
-                    generation: 0,
-                },
-            ));
-        self.push_sqe(sqe);
     }
 
     // ── Eventfd wake read ─────────────────────────────────────────────────────

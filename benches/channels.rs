@@ -14,7 +14,6 @@ use monterey::{current_core_id, spawn, BufferPool, Runtime, RuntimeConfig, DEFAU
 
 const INTRA_MESSAGES: u64 = 2_000_000;
 const CROSS_MESSAGES: u64 = 2_000_000;
-const CROSS_MSGRING: u64 = 10_000; // MSG_RING is ~600ns/msg, keep count low
 const BUF_MESSAGES: u64 = 10_000;
 
 fn main() {
@@ -217,57 +216,6 @@ async fn run_all() {
         print_result("spsc(8192) 64B struct", n, t0.elapsed());
     }
 
-    // cross_channel SPSC u64 (MSG_RING based)
-    {
-        let (tx, rx) = monterey::cross_channel::<u64>(0);
-        monterey::spawn_on(1, async move {
-            spawn(async move {
-                for i in 0..CROSS_MSGRING {
-                    tx.send(i);
-                }
-            });
-        });
-        let t0 = Instant::now();
-        let mut n = 0u64;
-        while n < CROSS_MSGRING {
-            if rx.recv().await.is_some() {
-                n += 1;
-            } else {
-                break;
-            }
-        }
-        print_result("cross_channel (MSG_RING) u64", n, t0.elapsed());
-    }
-
-    // cross_channel MPSC u64 (MSG_RING based)
-    {
-        let (tx, rx) = monterey::cross_channel_mpsc::<u64>(0);
-        let tx2 = tx.clone();
-        let half = CROSS_MSGRING / 2;
-        monterey::spawn_on(1, async move {
-            spawn(async move {
-                for i in 0..half {
-                    tx.send(i);
-                }
-            });
-            spawn(async move {
-                for i in half..CROSS_MSGRING {
-                    tx2.send(i);
-                }
-            });
-        });
-        let t0 = Instant::now();
-        let mut n = 0u64;
-        while n < CROSS_MSGRING {
-            if rx.recv().await.is_some() {
-                n += 1;
-            } else {
-                break;
-            }
-        }
-        print_result("cross_channel_mpsc (MSG_RING) u64", n, t0.elapsed());
-    }
-
     // ── C. Buffer transfer (lease_channel) ───────────────────────────────
 
     print_header("C. Buffer transfer (acquire + fill + send + recv + drop)");
@@ -336,7 +284,6 @@ async fn run_all() {
     println!("  Legend:");
     println!("    Intra-core: !Send, zero atomics, single-threaded (fastest possible)");
     println!("    SPSC:       Send, lock-free atomic ring, ~5-15ns (cross-core fast path)");
-    println!("    MSG_RING:   Send, kernel-mediated, ~600ns (fire-and-forget, any topology)");
     println!("    lease:      SPSC + buffer registration (zero-copy I/O transfer)");
     println!();
 }

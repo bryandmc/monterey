@@ -6,7 +6,6 @@
 //! any I/O or reactor code.
 
 pub mod core_thread;
-pub mod cross_core;
 pub mod executor;
 pub mod join;
 pub mod queue;
@@ -16,7 +15,6 @@ pub mod shared;
 pub mod spawn;
 pub mod spawn_on;
 pub mod task;
-pub mod typed_msg;
 pub mod waker;
 
 pub use core_thread::{core_main, request_shutdown, CoreConfig, EVENTFD_FIXED, EVENTFD_RAW};
@@ -42,9 +40,9 @@ pub use waker::{
 thread_local! {
     // Thread-local reference to the current core's executor.
     //
-    // Populated during core init so that `on_app_message()` can register
-    // handlers. Set to `None` before the event loop starts (the executor
-    // moves to a local variable). Not used on the hot path.
+    // Populated during core init so that init_fn can access the executor.
+    // Set to `None` before the event loop starts (the executor moves to a
+    // local variable). Not used on the hot path.
     pub static CURRENT_EXECUTOR: std::cell::RefCell<Option<Executor>> =
         const { std::cell::RefCell::new(None) };
 }

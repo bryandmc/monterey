@@ -20,21 +20,18 @@ pub enum OpType {
     Io = 0,
     /// `IORING_OP_TIMEOUT` — sleep and timeout futures.
     Timeout = 1,
-    /// `IORING_OP_MSG_RING` — cross-core message delivery.
-    MsgRing = 2,
     /// `IORING_OP_FUTEX_WAIT` — kernel futex sleep.
-    FutexWait = 3,
+    FutexWait = 2,
     /// Eventfd read for cross-core wake — handled by the event loop directly.
-    EventFdWake = 4,
+    EventFdWake = 3,
 }
 
 impl OpType {
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Timeout,
-            2 => Self::MsgRing,
-            3 => Self::FutexWait,
-            4 => Self::EventFdWake,
+            2 => Self::FutexWait,
+            3 => Self::EventFdWake,
             _ => Self::Io,
         }
     }
@@ -426,8 +423,8 @@ mod tests {
         for &op in &[
             OpType::Io,
             OpType::Timeout,
-            OpType::MsgRing,
             OpType::FutexWait,
+            OpType::EventFdWake,
         ] {
             let ud = encode_user_data(op, slot);
             let (decoded_op, _) = decode_user_data(ud);
@@ -473,8 +470,8 @@ mod tests {
     fn optype_from_u8() {
         assert_eq!(OpType::from_u8(0), OpType::Io);
         assert_eq!(OpType::from_u8(1), OpType::Timeout);
-        assert_eq!(OpType::from_u8(2), OpType::MsgRing);
-        assert_eq!(OpType::from_u8(3), OpType::FutexWait);
+        assert_eq!(OpType::from_u8(2), OpType::FutexWait);
+        assert_eq!(OpType::from_u8(3), OpType::EventFdWake);
         // Unknown values fall back to Io.
         assert_eq!(OpType::from_u8(255), OpType::Io);
     }

@@ -1,8 +1,10 @@
-//! Intra-core async channels for the monterey runtime.
+//! Async channels for the monterey runtime.
 //!
-//! All channels are `!Send` and require no atomic operations — they live
-//! entirely on one core thread. For cross-core communication, use
-//! `send_to_core()` / `spawn_on()` (MSG_RING-based).
+//! **Intra-core** channels (`bounded`, `unbounded`, `oneshot`) are `!Send` and
+//! require no atomic operations — they live entirely on one core thread.
+//!
+//! **Cross-core** channels (`spsc`) use lock-free shared memory with atomic
+//! loads/stores for high-throughput data transfer between cores.
 //!
 //! # Examples
 //!
@@ -34,9 +36,15 @@
 //! ```
 
 pub mod bounded;
+pub mod lease;
+pub mod mpsc;
 pub mod oneshot;
+pub mod spsc;
 pub mod unbounded;
 
 pub use bounded::{bounded, Receiver, SendError, Sender, TryRecvError, TrySendError};
+pub use lease::{lease_channel, BufferLease, LeaseReceiver, LeaseSender, LocalLease};
+pub use mpsc::{mpsc_channel, MpscReceiver, MpscSender};
 pub use oneshot::{oneshot, OneshotReceiver, OneshotSender, RecvError};
+pub use spsc::{spsc_channel, SpscReceiver, SpscSender};
 pub use unbounded::{unbounded, UnboundedReceiver, UnboundedSender};

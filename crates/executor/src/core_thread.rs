@@ -229,8 +229,8 @@ pub fn core_main(
     }
 
     // 9. Initialize executor.
-    //    Store in CURRENT_EXECUTOR so that on_app_message() can register
-    //    handlers during init_fn. spawn() goes through SPAWN_QUEUE instead.
+    //    Store in CURRENT_EXECUTOR so that init_fn can access it.
+    //    spawn() goes through SPAWN_QUEUE instead.
     let scheduler = (config.scheduler)();
     CURRENT_EXECUTOR.with(|e| *e.borrow_mut() = Some(Executor::new(config.core_id, scheduler)));
 
@@ -267,9 +267,6 @@ pub fn core_main(
         reactor.is_sqpoll()
     };
 
-    // Pre-allocate scratch buffer for MSG_RING events — reused each turn.
-    let mut msg_events: Vec<(i32, u64)> = Vec::with_capacity(8);
-
     // Submit initial eventfd read for cross-core wake detection.
     // The event loop re-submits after each completion.
     let mut eventfd_wake_buf = [0u8; 8];
@@ -299,12 +296,7 @@ pub fn core_main(
         {
             // SAFETY: single-threaded, no aliased &mut during this block.
             let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
-            let _ = reactor.poll_completions(|result, payload| {
-                msg_events.push((result, payload));
-            });
-        }
-        for (result, payload) in msg_events.drain(..) {
-            executor.handle_msg_ring_cqe(result, payload);
+            let _ = reactor.poll_completions();
         }
 
         // a0b. If the eventfd read completed (cross-core wake arrived),

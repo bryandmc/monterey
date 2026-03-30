@@ -220,6 +220,10 @@ name = "monterey-channel"
 version = "0.1.0"
 dependencies = [
  "monterey",
+ "monterey-buffers",
+ "monterey-executor",
+ "monterey-reactor",
+ "tracing",
 ]
 
 [[package]]

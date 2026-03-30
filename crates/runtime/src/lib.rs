@@ -49,18 +49,14 @@
 
 mod blocking;
 pub mod cluster;
-pub mod cross_channel;
-pub mod lease;
 mod select;
-pub mod spsc;
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
-use monterey_executor::{core_main, CoreConfig, QueueScheduler, RuntimeShared, CURRENT_EXECUTOR};
-use monterey_reactor::with_reactor_mut;
+use monterey_executor::{core_main, CoreConfig, QueueScheduler, RuntimeShared};
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
 
@@ -77,12 +73,15 @@ pub use monterey_reactor::{acquire_buf, acquire_from, current_provided_ring, wai
 
 // ── Channels ─────────────────────────────────────────────────────────────────
 
-// Cross-core channels (always available — Send, uses atomics or MSG_RING).
-pub use spsc::{spsc_channel, SpscReceiver, SpscSender};
-pub use cross_channel::{
-    cross_channel, cross_channel_mpsc, CrossMpscSender, CrossReceiver, CrossSender,
+// All channels live in the monterey-channel crate, re-exported here.
+
+// Cross-core channels (Send, lock-free SPSC/MPSC rings, ~5ns).
+pub use monterey_channel::{
+    lease_channel, mpsc_channel, spsc_channel, BufferLease, LeaseReceiver, LeaseSender,
+    LocalLease, MpscReceiver, MpscSender, SpscReceiver, SpscSender,
 };
-pub use lease::{lease_channel, BufferLease, LeaseReceiver, LeaseSender, LocalLease};
+// Re-export the spsc module for qualified access to error types.
+pub use monterey_channel::spsc;
 
 // Intra-core channels (single-threaded, !Send, zero atomics).
 #[cfg(feature = "channel")]
@@ -179,110 +178,6 @@ pub use monterey_xdp_net::{
 
 // Cluster API.
 pub use cluster::{Cluster, ClusterBuilder, ClusterConfig, ClusterHandle, RoleConfig, RoleContext};
-
-// ── Message types (cross-core) ────────────────────────────────────────────────
-
-/// Message type discriminants encoded in the MSG_RING CQE `res` field.
-///
-/// Values must match what the executor expects in `handle_msg_ring_cqe`.
-#[repr(u32)]
-pub(crate) enum MsgType {
-    /// Application-level 64-bit message.
-    AppMessage = 3,
-    /// Typed cross-core message (payload = `Box<TypedEnvelope>` ptr).
-    TypedMessage = 5,
-    /// Cross-core channel message (payload = `Box<ChannelEnvelope>` ptr).
-    ChannelMessage = 6,
-    /// Cross-core channel close notification (payload = inbox ptr).
-    ChannelClose = 7,
-}
-
-// ── Cross-core API ────────────────────────────────────────────────────────────
-
-/// Send a 64-bit application message to a specific core.
-///
-/// The message is delivered via `IORING_OP_MSG_RING` and dispatched to the
-/// handler registered with [`on_app_message`] on the target core.
-///
-/// # Panics
-/// Panics if called outside a monterey runtime thread.
-pub fn send_to_core(core_id: usize, message: u64) {
-    with_reactor_mut(|reactor| {
-        let shared_ptr = monterey_executor::current_shared();
-        assert!(
-            !shared_ptr.is_null(),
-            "send_to_core: not on a monterey core thread"
-        );
-        let shared = unsafe { &*shared_ptr };
-        let target_fd = shared.ring_fd_table.get(core_id);
-        reactor.send_msg(target_fd, MsgType::AppMessage as u32, message);
-    });
-}
-
-/// Register a handler for application messages on the current core.
-///
-/// Called during core initialization. The handler receives 64-bit payloads
-/// sent via [`send_to_core`].
-///
-/// # Panics
-/// Panics if called outside a monterey runtime thread.
-pub fn on_app_message(handler: impl Fn(u64) + 'static) {
-    CURRENT_EXECUTOR.with(|e| {
-        let mut guard = e.borrow_mut();
-        let executor = guard
-            .as_mut()
-            .expect("on_app_message: not on a monterey core");
-        executor.set_app_message_handler(Box::new(handler));
-    });
-}
-
-/// Send a typed message to a specific core.
-///
-/// The message is heap-allocated, sent via `IORING_OP_MSG_RING`, and dispatched
-/// to the handler registered with [`on_typed_message`] on the target core.
-/// If no handler is registered, the message is dropped without leaking.
-///
-/// For multiple message types, use an enum as `T`.
-///
-/// # Panics
-/// Panics if called outside a monterey runtime thread.
-pub fn send_typed<T: Send + 'static>(core_id: usize, message: T) {
-    use monterey_executor::typed_msg::make_envelope;
-
-    let envelope = make_envelope(message);
-    let ptr = Box::into_raw(Box::new(envelope)) as u64;
-
-    with_reactor_mut(|reactor| {
-        let shared_ptr = monterey_executor::current_shared();
-        assert!(
-            !shared_ptr.is_null(),
-            "send_typed: not on a monterey core thread"
-        );
-        let shared = unsafe { &*shared_ptr };
-        let target_fd = shared.ring_fd_table.get(core_id);
-        reactor.send_msg(target_fd, MsgType::TypedMessage as u32, ptr);
-    });
-}
-
-/// Register a handler for typed cross-core messages on the current core.
-///
-/// Only one typed handler per core. For multiple message types, use an enum.
-///
-/// # Panics
-/// Panics if called outside a monterey runtime thread.
-pub fn on_typed_message<T: Send + 'static>(handler: impl Fn(T) + 'static) {
-    CURRENT_EXECUTOR.with(|e| {
-        let mut guard = e.borrow_mut();
-        let executor = guard
-            .as_mut()
-            .expect("on_typed_message: not on a monterey core");
-        executor.set_typed_message_handler(Box::new(move |envelope| {
-            // SAFETY: T matches the type used by the sender's `send_typed::<T>()`.
-            let value: T = unsafe { envelope.into_inner() };
-            handler(value);
-        }));
-    });
-}
 
 // ── Utility ───────────────────────────────────────────────────────────────────
 
