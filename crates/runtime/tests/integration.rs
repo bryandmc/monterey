@@ -2420,6 +2420,9 @@ fn cluster_role_dispatch() {
     let al = acceptor_is_leader.clone();
     let wc = worker_count.clone();
     let wp = worker_peers.clone();
+    let init_done = Arc::new(std::sync::Barrier::new(4)); // 3 cores + main thread
+    let init_done2 = init_done.clone();
+    let init_done3 = init_done.clone();
 
     let (handle, join) = Cluster::builder()
         .role("acceptor", 1, move |ctx: RoleContext| {
@@ -2429,6 +2432,7 @@ fn cluster_role_dispatch() {
             assert_eq!(ctx.role_size, 1);
             assert_eq!(ctx.role_index, 0);
             assert_eq!(ctx.cluster_size, 3);
+            init_done2.wait();
         })
         .role("worker", 2, move |ctx: RoleContext| {
             wc.fetch_add(1, Ordering::SeqCst);
@@ -2436,6 +2440,7 @@ fn cluster_role_dispatch() {
             assert_eq!(ctx.role, "worker");
             assert_eq!(ctx.role_size, 2);
             assert_eq!(ctx.cluster_size, 3);
+            init_done3.wait();
         })
         .build()
         .start()
@@ -2447,8 +2452,8 @@ fn cluster_role_dispatch() {
     assert_eq!(handle.cores_for_role("nonexistent"), Vec::<usize>::new());
     assert_eq!(handle.core_count(), 3);
 
-    // Give cores a moment to run init.
-    std::thread::sleep(Duration::from_millis(200));
+    // Wait for all init functions to complete (deterministic, no sleep).
+    init_done.wait();
 
     // Verify RoleContext values.
     assert_eq!(acceptor_core.load(Ordering::SeqCst), 0);
