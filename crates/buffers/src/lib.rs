@@ -14,11 +14,8 @@ pub mod provided;
 pub mod return_inbox;
 pub mod waiting;
 
-pub use aligned::{AlignedBuffer, MmapRegion};
 pub use fixed::FixedBufferPool;
-pub use pool::{
-    try_acquire_buf, BufferPool, BufferRef, DetachedFixedBuf, FixedBuf, FixedBufSlice, OwnedBuf,
-};
+pub use pool::{try_acquire_buf, BufferPool, BufferRef, FixedBuf, FixedBufSlice, OwnedBuf};
 pub use provided::{DetachedBuf, ProvidedBufRef, ProvidedBufRing};
 pub use return_inbox::ReturnInbox;
 pub use waiting::{AcquireFuture, SharedWaitingPool, WaitingBufferPool};

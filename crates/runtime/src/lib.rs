@@ -48,9 +48,6 @@
 //! ```
 
 mod blocking;
-#[allow(deprecated)]
-pub mod buffer_channel;
-
 pub mod cluster;
 pub mod cross_channel;
 pub mod lease;
@@ -72,21 +69,17 @@ pub use blocking::{spawn_blocking, BlockingJoinHandle};
 
 // Buffer management (always available — core infrastructure).
 pub use monterey_buffers::{
-    try_acquire_buf, AcquireFuture, AlignedBuffer, BufferConfig, BufferPool, BufferRef,
-    DetachedBuf, FixedBuf, FixedBufSlice, FixedBufferPool, FixedPoolTier, HugePages, OwnedBuf,
-    PoolId, ProvidedBufRef, SharedWaitingPool, WaitingBufferPool, DEFAULT_POOL,
+    try_acquire_buf, AcquireFuture, BufferConfig, BufferPool, BufferRef, DetachedBuf, FixedBuf,
+    FixedBufSlice, FixedBufferPool, FixedPoolTier, HugePages, OwnedBuf, PoolId, ProvidedBufRef,
+    SharedWaitingPool, WaitingBufferPool, DEFAULT_POOL,
 };
-pub use monterey_reactor::{acquire_buf, acquire_from, current_provided_ring, waiting_pool};
+pub use monterey_reactor::{acquire_buf, acquire_from, waiting_pool};
 
 // Cross-core channels (always available — core infrastructure).
-#[allow(deprecated)]
-pub use buffer_channel::{buffer_channel, BufferReceiver, BufferSender, RemoteBuf};
 pub use cross_channel::{
     cross_channel, cross_channel_mpsc, CrossMpscSender, CrossReceiver, CrossSender,
 };
-pub use lease::{
-    lease_channel, lease_channel_default, BufferLease, LeaseReceiver, LeaseSender, LocalLease,
-};
+pub use lease::{lease_channel, BufferLease, LeaseReceiver, LeaseSender, LocalLease};
 pub use spsc::{spsc_channel, SpscReceiver, SpscSender};
 
 // Reactor — configuration and low-level submission (always available).
@@ -188,28 +181,18 @@ pub use cluster::{Cluster, ClusterBuilder, ClusterConfig, ClusterHandle, RoleCon
 // ── Message types (cross-core) ────────────────────────────────────────────────
 
 /// Message type discriminants encoded in the MSG_RING CQE `res` field.
+///
+/// Values must match what the executor expects in `handle_msg_ring_cqe`.
 #[repr(u32)]
-pub enum MsgType {
-    /// Wake a specific task on the receiving core.
-    RemoteWake = 1,
-    /// Spawn a task on the receiving core (payload = `Box<SpawnPayload>` ptr).
-    SpawnRemote = 2,
+pub(crate) enum MsgType {
     /// Application-level 64-bit message.
     AppMessage = 3,
-    /// Graceful shutdown signal.
-    Shutdown = 4,
     /// Typed cross-core message (payload = `Box<TypedEnvelope>` ptr).
     TypedMessage = 5,
     /// Cross-core channel message (payload = `Box<ChannelEnvelope>` ptr).
     ChannelMessage = 6,
     /// Cross-core channel close notification (payload = inbox ptr).
     ChannelClose = 7,
-    /// Cross-core buffer transfer (payload = `Box<BufferEnvelope>` ptr).
-    BufferTransfer = 8,
-    /// Buffer return to origin pool (payload = packed pool_id + index).
-    BufferReturn = 9,
-    /// Buffer channel close notification (payload = Box<BufferCloseEnvelope> ptr).
-    BufferChannelClose = 10,
 }
 
 // ── Cross-core API ────────────────────────────────────────────────────────────

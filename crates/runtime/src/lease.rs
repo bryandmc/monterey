@@ -341,9 +341,6 @@ impl AsRef<[u8]> for BufferLease {
 
 // ── LeaseChannel ────────────────────────────────────────────────────────────
 
-/// Default capacity for lease channel SPSC rings.
-const DEFAULT_LEASE_CAPACITY: usize = 1024;
-
 /// Create a lease channel for zero-copy cross-core buffer transfer.
 ///
 /// The sender is `Send` — move it to the producing core. The receiver stays
@@ -356,11 +353,6 @@ pub fn lease_channel(capacity: usize) -> (LeaseSender, LeaseReceiver) {
     let (tx, rx) = spsc::spsc_channel::<BufferLease>(capacity);
     tracing::info!(capacity, "lease channel created");
     (LeaseSender { tx }, LeaseReceiver { rx })
-}
-
-/// Create a lease channel with the default capacity (1024).
-pub fn lease_channel_default() -> (LeaseSender, LeaseReceiver) {
-    lease_channel(DEFAULT_LEASE_CAPACITY)
 }
 
 /// Sender half of a lease channel. `Send` — move to the producing core.
