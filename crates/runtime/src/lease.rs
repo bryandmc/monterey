@@ -61,13 +61,18 @@ impl BufferLease {
     pub fn new(buf: FixedBuf) -> Self {
         let core_id = CORE_ID.with(|id| id.get());
         let runtime_id = monterey_executor::current_runtime_id();
-        debug_assert!({
-            if let Some(shared) = monterey_executor::get_runtime(runtime_id) {
-                !shared.return_inboxes[core_id].load(std::sync::atomic::Ordering::Acquire).is_null()
-            } else {
-                false
-            }
-        }, "BufferLease::new: return inbox not initialized for core {core_id}");
+        debug_assert!(
+            {
+                if let Some(shared) = monterey_executor::get_runtime(runtime_id) {
+                    !shared.return_inboxes[core_id]
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .is_null()
+                } else {
+                    false
+                }
+            },
+            "BufferLease::new: return inbox not initialized for core {core_id}"
+        );
 
         let detached = buf.detach();
         tracing::trace!(
@@ -193,7 +198,8 @@ impl Drop for BufferLease {
         // Re-read the inbox pointer from the runtime registry to handle the case
         // where the origin core has shut down and freed its inbox.
         let inbox_ptr = if let Some(shared) = monterey_executor::get_runtime(self.runtime_id) {
-            shared.return_inboxes[self.origin_core as usize].load(std::sync::atomic::Ordering::Acquire)
+            shared.return_inboxes[self.origin_core as usize]
+                .load(std::sync::atomic::Ordering::Acquire)
         } else {
             std::ptr::null()
         };
@@ -299,7 +305,8 @@ impl Drop for LocalLease {
         // Re-read the inbox pointer from the runtime registry — the origin core
         // may have already shut down and freed its inbox.
         let inbox_ptr = if let Some(shared) = monterey_executor::get_runtime(self.runtime_id) {
-            shared.return_inboxes[self.origin_core as usize].load(std::sync::atomic::Ordering::Acquire)
+            shared.return_inboxes[self.origin_core as usize]
+                .load(std::sync::atomic::Ordering::Acquire)
         } else {
             std::ptr::null()
         };

@@ -27,13 +27,13 @@ pub use queue::{
     MAX_QUEUES,
 };
 pub use scheduler::{FifoScheduler, QueueScheduler, Scheduler};
-pub use spawn::{spawn, spawn_on_queue, yield_if_needed, yield_now, JoinHandle};
-pub use spawn_on::{spawn_on, RemoteJoinHandle};
-pub use task::{TaskId, TaskState};
 pub use shared::{
     current_runtime_id, current_shared, deregister_runtime, get_runtime, register_runtime,
     RuntimeShared, CURRENT_RUNTIME,
 };
+pub use spawn::{spawn, spawn_on_queue, yield_if_needed, yield_now, JoinHandle};
+pub use spawn_on::{spawn_on, RemoteJoinHandle};
+pub use task::{TaskId, TaskState};
 pub use waker::{
     create_waker, drain_cross_core_wakes, drain_external_spawns, drain_external_wakes,
     external_spawn, external_wake, CURRENT_TASK_ID,

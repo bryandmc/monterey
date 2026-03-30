@@ -113,8 +113,8 @@ pub fn core_main(
     // Clamp clone slots so total doesn't exceed UIO_MAXIOV (16384).
     const MAX_REGISTERED_BUFFERS: usize = 16384;
     let requested_clone_slots = config.buffers.clone_slots;
-    let clone_slots = requested_clone_slots
-        .min(MAX_REGISTERED_BUFFERS.saturating_sub(combined_iovecs.len()));
+    let clone_slots =
+        requested_clone_slots.min(MAX_REGISTERED_BUFFERS.saturating_sub(combined_iovecs.len()));
     if clone_slots < requested_clone_slots {
         tracing::warn!(
             core_id = config.core_id,
@@ -190,7 +190,9 @@ pub fn core_main(
     EVENTFD_RAW.with(|f| f.set(eventfd_raw));
 
     // 7. Publish our ring fd and wait for all cores to be ready.
-    shared.ring_fd_table.publish(config.core_id, reactor.ring_fd());
+    shared
+        .ring_fd_table
+        .publish(config.core_id, reactor.ring_fd());
     init_barrier.wait();
 
     // If another thread failed to spawn, abort this core early.
@@ -249,7 +251,8 @@ pub fn core_main(
     let total_bufs: usize = config.buffers.pools.iter().map(|t| t.count).sum();
     let return_inbox = Box::new(ReturnInbox::new(total_bufs));
     let return_inbox_ptr = Box::into_raw(return_inbox);
-    shared.return_inboxes[config.core_id].store(return_inbox_ptr, std::sync::atomic::Ordering::Release);
+    shared.return_inboxes[config.core_id]
+        .store(return_inbox_ptr, std::sync::atomic::Ordering::Release);
     let mut return_drain_buf: Vec<u16> = Vec::with_capacity(64);
     tracing::info!(
         core_id = config.core_id,
@@ -497,7 +500,11 @@ pub fn core_main(
             monterey_reactor::release_to_pool_by_index(index);
         }
         if count > 0 {
-            tracing::debug!(core_id = config.core_id, count, "drained return inbox at shutdown");
+            tracing::debug!(
+                core_id = config.core_id,
+                count,
+                "drained return inbox at shutdown"
+            );
         }
     }
 

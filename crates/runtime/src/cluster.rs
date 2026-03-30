@@ -472,11 +472,7 @@ impl Cluster {
                     core_roles[core_id].ctx.role, core_roles[core_id].ctx.role_index
                 ))
                 .spawn(move || {
-                    monterey_executor::core_main(
-                        core_cfg,
-                        thread_barrier,
-                        thread_abort,
-                    );
+                    monterey_executor::core_main(core_cfg, thread_barrier, thread_abort);
                 }) {
                 Ok(thread) => threads.push(thread),
                 Err(e) => {

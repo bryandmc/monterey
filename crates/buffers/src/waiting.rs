@@ -136,7 +136,8 @@ mod tests {
     }
 
     fn make_pool(count: usize) -> SharedWaitingPool {
-        let inner = FixedBufferPool::new_shared_with_size(count, 4096, 4096, HugePages::Never, 0, "test");
+        let inner =
+            FixedBufferPool::new_shared_with_size(count, 4096, 4096, HugePages::Never, 0, "test");
         WaitingBufferPool::new(inner)
     }
 

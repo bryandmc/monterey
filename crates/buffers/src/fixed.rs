@@ -168,8 +168,14 @@ mod tests {
     use crate::WaitingBufferPool;
 
     fn make_pool(count: usize, buf_size: usize, offset: u16) -> SharedWaitingPool {
-        let inner =
-            FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Never, offset, "test");
+        let inner = FixedBufferPool::new_shared_with_size(
+            count,
+            buf_size,
+            4096,
+            HugePages::Never,
+            offset,
+            "test",
+        );
         WaitingBufferPool::new(inner)
     }
 
@@ -230,7 +236,8 @@ mod tests {
 
     #[test]
     fn pool_mmap_auto_acquire_release() {
-        let inner = FixedBufferPool::new_shared_with_size(4, 4096, 4096, HugePages::Auto, 0, "test");
+        let inner =
+            FixedBufferPool::new_shared_with_size(4, 4096, 4096, HugePages::Auto, 0, "test");
         let pool = WaitingBufferPool::new(inner);
         assert_eq!(pool.borrow().capacity(), 4);
 
@@ -245,7 +252,8 @@ mod tests {
 
     #[test]
     fn pool_mmap_iovecs_contiguous() {
-        let inner = FixedBufferPool::new_shared_with_size(4, 8192, 4096, HugePages::Auto, 0, "test");
+        let inner =
+            FixedBufferPool::new_shared_with_size(4, 8192, 4096, HugePages::Auto, 0, "test");
         let iovecs = inner.borrow().as_iovecs();
         assert_eq!(iovecs.len(), 4);
 
@@ -262,8 +270,14 @@ mod tests {
     fn pool_auto_uses_mmap_storage() {
         let count = 64;
         let buf_size = 4096;
-        let inner =
-            FixedBufferPool::new_shared_with_size(count, buf_size, 4096, HugePages::Auto, 0, "test");
+        let inner = FixedBufferPool::new_shared_with_size(
+            count,
+            buf_size,
+            4096,
+            HugePages::Auto,
+            0,
+            "test",
+        );
         let pool = WaitingBufferPool::new(inner.clone());
 
         assert_eq!(pool.borrow().capacity(), count);

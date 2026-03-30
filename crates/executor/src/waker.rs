@@ -35,7 +35,10 @@ const EXTERNAL_SENTINEL: usize = usize::MAX;
 /// Used for both cross-core monterey wakes and external thread wakes.
 /// Pushes the task ID to the per-core queue and signals the eventfd.
 pub fn external_wake(shared: &crate::shared::RuntimeShared, home_core: usize, task_id: TaskId) {
-    shared.external_wakes[home_core].lock().unwrap().push(task_id);
+    shared.external_wakes[home_core]
+        .lock()
+        .unwrap()
+        .push(task_id);
     shared.signal_eventfd(home_core);
 }
 
@@ -43,13 +46,20 @@ pub fn external_wake(shared: &crate::shared::RuntimeShared, home_core: usize, ta
 ///
 /// Used by `spawn_on` to send tasks cross-core via eventfd instead of MSG_RING.
 pub fn external_spawn(shared: &crate::shared::RuntimeShared, target_core: usize, payload: SendPtr) {
-    shared.external_spawns[target_core].lock().unwrap().push(payload);
+    shared.external_spawns[target_core]
+        .lock()
+        .unwrap()
+        .push(payload);
     shared.signal_eventfd(target_core);
 }
 
 /// Drain the external wake queue for the given core into thread-local PENDING_WAKES.
 pub fn drain_external_wakes(shared: &crate::shared::RuntimeShared, core_id: usize) {
-    let wakes: Vec<TaskId> = shared.external_wakes[core_id].lock().unwrap().drain(..).collect();
+    let wakes: Vec<TaskId> = shared.external_wakes[core_id]
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect();
     for task_id in wakes {
         push_wake(task_id);
     }
@@ -58,15 +68,26 @@ pub fn drain_external_wakes(shared: &crate::shared::RuntimeShared, core_id: usiz
 /// Drain the external spawn queue for the given core.
 ///
 /// Returns spawn payload pointers. Called by the event loop.
-pub fn drain_external_spawns(shared: &crate::shared::RuntimeShared, core_id: usize) -> Vec<SendPtr> {
-    shared.external_spawns[core_id].lock().unwrap().drain(..).collect()
+pub fn drain_external_spawns(
+    shared: &crate::shared::RuntimeShared,
+    core_id: usize,
+) -> Vec<SendPtr> {
+    shared.external_spawns[core_id]
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect()
 }
 
 /// Drain the cross-core wake queue for the given core into PENDING_WAKES.
 ///
 /// Called by the event loop on each turn, BEFORE running tasks.
 pub fn drain_cross_core_wakes(shared: &crate::shared::RuntimeShared, core_id: usize) {
-    let wakes: Vec<TaskId> = shared.cross_core_wakes[core_id].lock().unwrap().drain(..).collect();
+    let wakes: Vec<TaskId> = shared.cross_core_wakes[core_id]
+        .lock()
+        .unwrap()
+        .drain(..)
+        .collect();
     for task_id in wakes {
         push_wake(task_id);
     }
@@ -156,7 +177,10 @@ fn do_wake(ptr: *const ()) {
     if current_core == EXTERNAL_SENTINEL {
         // External thread: registry lookup
         if let Some(shared) = crate::shared::get_runtime(runtime_id) {
-            shared.external_wakes[home_core].lock().unwrap().push(task_id);
+            shared.external_wakes[home_core]
+                .lock()
+                .unwrap()
+                .push(task_id);
             shared.signal_eventfd(home_core);
         }
     } else if current_core == home_core {
@@ -167,7 +191,10 @@ fn do_wake(ptr: *const ()) {
         let ptr = crate::shared::current_shared();
         if !ptr.is_null() {
             let shared = unsafe { &*ptr };
-            shared.external_wakes[home_core].lock().unwrap().push(task_id);
+            shared.external_wakes[home_core]
+                .lock()
+                .unwrap()
+                .push(task_id);
             shared.signal_eventfd(home_core);
         }
     }

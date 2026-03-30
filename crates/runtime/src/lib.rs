@@ -62,9 +62,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier as StdBarrier};
 use std::thread;
 
-use monterey_executor::{
-    core_main, CoreConfig, QueueScheduler, RuntimeShared, CURRENT_EXECUTOR,
-};
+use monterey_executor::{core_main, CoreConfig, QueueScheduler, RuntimeShared, CURRENT_EXECUTOR};
 use monterey_reactor::with_reactor_mut;
 
 // ── Re-exports ────────────────────────────────────────────────────────────────
