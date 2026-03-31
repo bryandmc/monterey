@@ -65,6 +65,15 @@ pub fn core_main(
     abort: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let shared = &config.shared;
+
+    // 0. Auto-kill this thread if the parent process dies.
+    // Prevents orphaned core threads when the test harness or main
+    // process is killed by signal.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+
     // 1. Pin to physical core.
     pin_to_core(config.physical_core);
 

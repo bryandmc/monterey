@@ -33,8 +33,19 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+
+/// Global core allocator. Each Cluster claims a contiguous range of
+/// physical cores by atomically incrementing this counter. Prevents
+/// multiple Clusters in the same process from pinning to the same cores.
+static NEXT_PHYSICAL_CORE: AtomicUsize = AtomicUsize::new(0);
+
+/// Reset the global core allocator. Call between test cases that
+/// create/destroy multiple clusters.
+pub fn reset_core_allocator() {
+    NEXT_PHYSICAL_CORE.store(0, Ordering::SeqCst);
+}
 
 use crate::{BufferConfig, RingConfig, RuntimeJoinHandle};
 use monterey_executor::{CoreConfig, QueueScheduler};
@@ -95,6 +106,7 @@ pub struct ClusterConfig {
     pub ring: RingConfig,
     pub queues: Vec<crate::QueueConfig>,
     pub blocking_threads: Option<usize>,
+    pub core_offset: usize,
 }
 
 // ── ClusterHandle ────────────────────────────────────────────────────────────
@@ -164,6 +176,9 @@ pub struct ClusterBuilder {
     ring: RingConfig,
     queues: Vec<crate::QueueConfig>,
     blocking_threads: Option<usize>,
+    /// Offset added to physical core IDs for pinning.
+    /// Allows multiple Clusters to use non-overlapping physical cores.
+    core_offset: usize,
     // Homogeneous mode fields.
     homogeneous_cores: Option<usize>,
     homogeneous_init: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -261,6 +276,15 @@ impl ClusterBuilder {
         self
     }
 
+    /// Offset physical core IDs by this amount.
+    ///
+    /// When running multiple Clusters in the same process (e.g., tests),
+    /// use different offsets to avoid pinning to the same physical cores.
+    pub fn core_offset(mut self, offset: usize) -> Self {
+        self.core_offset = offset;
+        self
+    }
+
     // ── Terminal methods ─────────────────────────────────────────────────
 
     /// Build the cluster configuration.
@@ -306,6 +330,7 @@ impl ClusterBuilder {
                 ring: self.ring,
                 queues: self.queues,
                 blocking_threads: self.blocking_threads,
+                core_offset: self.core_offset,
             },
         }
     }
@@ -340,6 +365,7 @@ impl Cluster {
             ring: RingConfig::default(),
             queues: Vec::new(),
             blocking_threads: None,
+            core_offset: usize::MAX, // sentinel: auto-allocate from global counter
             homogeneous_cores: None,
             homogeneous_init: None,
         }
@@ -349,9 +375,19 @@ impl Cluster {
     ///
     /// Assigns core IDs to roles in order, builds a composite init function,
     /// and delegates to the core runtime.
-    pub fn start(self) -> io::Result<(ClusterHandle, RuntimeJoinHandle)> {
+    pub fn start(mut self) -> io::Result<(ClusterHandle, RuntimeJoinHandle)> {
         let total_cores: usize = self.config.roles.iter().map(|r| r.core_count).sum();
         assert!(total_cores > 0, "cluster must have at least one core");
+
+        // Auto-allocate physical core range if not explicitly set.
+        if self.config.core_offset == usize::MAX {
+            self.config.core_offset = NEXT_PHYSICAL_CORE.fetch_add(total_cores, Ordering::SeqCst);
+        } else {
+            // Explicit offset — still advance the counter past our range
+            // so subsequent auto-allocating clusters don't overlap.
+            let end = self.config.core_offset + total_cores;
+            let _ = NEXT_PHYSICAL_CORE.fetch_max(end, Ordering::SeqCst);
+        }
 
         // Initialize blocking thread pool if configured.
         if let Some(n) = self.config.blocking_threads {
@@ -447,7 +483,7 @@ impl Cluster {
 
             let core_cfg = CoreConfig {
                 core_id,
-                physical_core: core_id,
+                physical_core: core_id + self.config.core_offset,
                 ring,
                 buffers,
                 scheduler: {

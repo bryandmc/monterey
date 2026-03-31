@@ -177,7 +177,10 @@ pub use monterey_xdp_net::{
 };
 
 // Cluster API.
-pub use cluster::{Cluster, ClusterBuilder, ClusterConfig, ClusterHandle, RoleConfig, RoleContext};
+pub use cluster::{
+    reset_core_allocator, Cluster, ClusterBuilder, ClusterConfig, ClusterHandle, RoleConfig,
+    RoleContext,
+};
 
 // ── Utility ───────────────────────────────────────────────────────────────────
 
