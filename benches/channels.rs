@@ -216,6 +216,31 @@ async fn run_all() {
         print_result("spsc(8192) 64B struct", n, t0.elapsed());
     }
 
+    // mpsc u64 (2 senders → 1 receiver)
+    {
+        let (senders, mut rx) = monterey::mpsc_channel::<u64>(2, 8192);
+        let tx0 = senders.into_iter().next().unwrap();
+        monterey::spawn_on(1, async move {
+            spawn(async move {
+                let half = CROSS_MESSAGES / 2;
+                for i in 0..half {
+                    tx0.send(i).await.ok();
+                }
+            });
+        });
+        // Second sender on core 0 (same core as receiver — tests mixed path)
+        let t0_time = Instant::now();
+        let mut n = 0u64;
+        while n < CROSS_MESSAGES / 2 {
+            if rx.recv().await.is_some() {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        print_result("mpsc(2→1, 8192) u64", n, t0_time.elapsed());
+    }
+
     // ── C. Buffer transfer (lease_channel) ───────────────────────────────
 
     print_header("C. Buffer transfer (acquire + fill + send + recv + drop)");
