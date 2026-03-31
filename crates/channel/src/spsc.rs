@@ -48,6 +48,13 @@ struct Ring<T> {
     // returned Pending and won't touch the waker until re-polled.
     waker: UnsafeCell<Option<Waker>>,
 
+    // Cache line 4: producer notification state (for async send).
+    sender_parked: CachePad<AtomicBool>,
+
+    // Producer stores waker here when parking on a full ring. Consumer reads
+    // it (only when sender_parked==true) and calls wake() after popping.
+    sender_waker: UnsafeCell<Option<Waker>>,
+
     // Read-only after init.
     capacity: usize,
     mask: u64,
@@ -77,6 +84,8 @@ impl<T> Ring<T> {
             tail: CachePad(AtomicU64::new(0)),
             parked: CachePad(AtomicBool::new(false)),
             waker: UnsafeCell::new(None),
+            sender_parked: CachePad(AtomicBool::new(false)),
+            sender_waker: UnsafeCell::new(None),
             capacity: cap,
             mask: (cap - 1) as u64,
             buffer: ptr,
@@ -158,6 +167,20 @@ impl<T: Send + 'static> SpscSender<T> {
         Ok(())
     }
 
+    /// Send a value, suspending if the ring is full.
+    ///
+    /// Returns `Err(value)` only if the receiver has been dropped.
+    pub fn send(&mut self, value: T) -> SendFuture<'_, T>
+    where
+        T: Unpin,
+    {
+        SendFuture {
+            sender: self,
+            value: Some(value),
+            yields: 0,
+        }
+    }
+
     /// Channel capacity (always a power of two).
     pub fn capacity(&self) -> usize {
         self.ring.capacity
@@ -216,6 +239,15 @@ impl<T: Send + 'static> SpscReceiver<T> {
             let new_tail = tail + 1;
             self.ring.tail.0.store(new_tail, Ordering::Release);
             self.cached_tail = new_tail;
+
+            // Wake the sender if it was waiting for space.
+            if self.ring.sender_parked.0.load(Ordering::Acquire) {
+                self.ring.sender_parked.0.store(false, Ordering::Relaxed);
+                if let Some(waker) = unsafe { (*self.ring.sender_waker.get()).take() } {
+                    waker.wake();
+                }
+            }
+
             Ok(value)
         } else if self.ring.closed.load(Ordering::Acquire) {
             Err(TryRecvError::Closed)
@@ -235,6 +267,25 @@ impl<T: Send + 'static> Drop for SpscReceiver<T> {
             tail += 1;
         }
         self.ring.tail.0.store(tail, Ordering::Release);
+
+        // Wake the sender if it was parked — it'll see is_closed() and return Err.
+        if self.ring.sender_parked.0.load(Ordering::Acquire) {
+            self.ring.sender_parked.0.store(false, Ordering::Relaxed);
+            if let Some(waker) = unsafe { (*self.ring.sender_waker.get()).take() } {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// Wake the sender if it was parked waiting for space.
+#[inline]
+fn wake_sender<T>(ring: &Ring<T>) {
+    if ring.sender_parked.0.load(Ordering::Acquire) {
+        ring.sender_parked.0.store(false, Ordering::Relaxed);
+        if let Some(waker) = unsafe { (*ring.sender_waker.get()).take() } {
+            waker.wake();
+        }
     }
 }
 
@@ -269,6 +320,8 @@ impl<T: Send + 'static> Future for RecvFuture<'_, T> {
             ring.tail.0.store(new_tail, Ordering::Release);
             this.receiver.cached_tail = new_tail;
             this.yields = 0;
+            // Wake sender if it was waiting for space.
+            wake_sender(ring);
             return Poll::Ready(Some(value));
         }
 
@@ -304,12 +357,104 @@ impl<T: Send + 'static> Future for RecvFuture<'_, T> {
             let value = unsafe { ring.slot(tail).read().assume_init() };
             ring.tail.0.store(tail + 1, Ordering::Release);
             this.receiver.cached_tail = tail + 1;
+            wake_sender(ring);
             return Poll::Ready(Some(value));
         }
 
         if ring.closed.load(Ordering::Acquire) {
             ring.parked.0.store(false, Ordering::Relaxed);
             return Poll::Ready(None);
+        }
+
+        Poll::Pending
+    }
+}
+
+// ── SendFuture ──────────────────────────────────────────────────────────────
+
+/// Future returned by [`SpscSender::send`].
+pub struct SendFuture<'a, T: Send + 'static> {
+    sender: &'a mut SpscSender<T>,
+    value: Option<T>,
+    yields: u32,
+}
+
+impl<T: Send + Unpin + 'static> Future for SendFuture<'_, T> {
+    type Output = Result<(), T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), T>> {
+        let this = self.get_mut();
+        let ring = &this.sender.ring;
+
+        // Receiver gone — return the value.
+        if Arc::strong_count(ring) == 1 {
+            return Poll::Ready(Err(this.value.take().unwrap()));
+        }
+
+        let head = this.sender.cached_head;
+
+        // Check if ring has space (using cached tail).
+        let mut tail = this.sender.cached_tail;
+        if head.wrapping_sub(tail) >= ring.capacity as u64 {
+            // Reload tail — consumer may have advanced.
+            tail = ring.tail.0.load(Ordering::Acquire);
+            this.sender.cached_tail = tail;
+        }
+
+        if head.wrapping_sub(tail) < ring.capacity as u64 {
+            // Space available — write the value.
+            let value = this.value.take().unwrap();
+            unsafe { ring.slot(head).write(MaybeUninit::new(value)) };
+            ring.head.0.store(head + 1, Ordering::Release);
+            this.sender.cached_head = head + 1;
+
+            // Wake the consumer if it was parked.
+            if ring.parked.0.load(Ordering::Acquire) {
+                ring.parked.0.store(false, Ordering::Relaxed);
+                if let Some(waker) = unsafe { (*ring.waker.get()).take() } {
+                    waker.wake();
+                }
+            }
+
+            this.yields = 0;
+            return Poll::Ready(Ok(()));
+        }
+
+        // Ring full — spin then park.
+        if this.yields < SPIN_YIELDS {
+            this.yields += 1;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+
+        // Park: store waker, set sender_parked flag.
+        this.yields = 0;
+        unsafe { *ring.sender_waker.get() = Some(cx.waker().clone()) };
+        ring.sender_parked.0.store(true, Ordering::Release);
+
+        // Re-check to prevent lost wake.
+        let tail2 = ring.tail.0.load(Ordering::Acquire);
+        this.sender.cached_tail = tail2;
+        if head.wrapping_sub(tail2) < ring.capacity as u64 {
+            ring.sender_parked.0.store(false, Ordering::Relaxed);
+            let value = this.value.take().unwrap();
+            unsafe { ring.slot(head).write(MaybeUninit::new(value)) };
+            ring.head.0.store(head + 1, Ordering::Release);
+            this.sender.cached_head = head + 1;
+
+            if ring.parked.0.load(Ordering::Acquire) {
+                ring.parked.0.store(false, Ordering::Relaxed);
+                if let Some(waker) = unsafe { (*ring.waker.get()).take() } {
+                    waker.wake();
+                }
+            }
+            return Poll::Ready(Ok(()));
+        }
+
+        // Check if receiver dropped while we were parking.
+        if Arc::strong_count(ring) == 1 {
+            ring.sender_parked.0.store(false, Ordering::Relaxed);
+            return Poll::Ready(Err(this.value.take().unwrap()));
         }
 
         Poll::Pending
