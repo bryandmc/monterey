@@ -41,8 +41,18 @@ impl<T: Send + 'static> MpscSender<T> {
     /// Try to enqueue a value. Returns the value back if the underlying ring is
     /// full or the receiver has been dropped.
     #[inline]
-    pub fn try_send(&mut self, value: T) -> Result<(), spsc::TrySendError<T>> {
+    pub fn try_send(&self, value: T) -> Result<(), spsc::TrySendError<T>> {
         self.inner.try_send(value)
+    }
+
+    /// Send a value, suspending if the ring is full.
+    ///
+    /// Returns `Err(value)` only if the receiver has been dropped.
+    pub fn send(&self, value: T) -> spsc::SendFuture<'_, T>
+    where
+        T: Unpin,
+    {
+        self.inner.send(value)
     }
 
     /// Channel capacity (per-sender, always a power of two).
