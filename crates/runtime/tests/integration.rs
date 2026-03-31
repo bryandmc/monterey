@@ -4832,3 +4832,170 @@ fn lease_channel_n_to_1_fan_in() {
         num_senders * msgs_per_sender
     );
 }
+
+// ── Cross-core MPSC channel tests ───────────────────────────────────────────
+
+#[test]
+fn mpsc_channel_cross_core_wake() {
+    // Verify that mpsc_channel recv() works cross-core: 2 sender cores → 1 receiver.
+    // The receiver must be woken via eventfd when senders push data.
+    let total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let total2 = total.clone();
+    let done2 = done.clone();
+
+    let num_senders = 2usize;
+    let msgs_per_sender = 100usize;
+
+    let tx_slots: Arc<std::sync::Mutex<Vec<Option<monterey::MpscSender<u64>>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tx_slots2 = tx_slots.clone();
+
+    let setup_barrier = Arc::new(std::sync::Barrier::new(3)); // 2 senders + receiver
+    let sb2 = setup_barrier.clone();
+    let sb3 = setup_barrier.clone();
+
+    let config = RuntimeConfig {
+        core_count: 3,
+        ..RuntimeConfig::default()
+    };
+
+    let config = RuntimeConfig {
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 0 {
+                // Receiver core: create mpsc channel, hand out senders.
+                let (senders, mut rx) = monterey::mpsc_channel::<u64>(num_senders, 1024);
+                {
+                    let mut slots = tx_slots2.lock().unwrap();
+                    for s in senders {
+                        slots.push(Some(s));
+                    }
+                }
+                sb2.wait(); // senders can take their slots now
+
+                let total = total2.clone();
+                let done = done2.clone();
+                let expected = num_senders * msgs_per_sender;
+
+                monterey::spawn(async move {
+                    let mut count = 0;
+                    while count < expected {
+                        match rx.recv().await {
+                            Some(val) => {
+                                assert!(val < (num_senders * msgs_per_sender) as u64);
+                                count += 1;
+                                total.fetch_add(1, Ordering::SeqCst);
+                            }
+                            None => panic!("mpsc channel closed early at count={count}"),
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+
+            if core_id == 1 || core_id == 2 {
+                let tx_slots = tx_slots.clone();
+                let sb = sb3.clone();
+                let sender_id = core_id - 1; // 0 or 1
+
+                monterey::spawn(async move {
+                    sb.wait(); // wait for receiver to set up senders
+                    let tx = tx_slots.lock().unwrap()[sender_id]
+                        .take()
+                        .expect("sender not set");
+
+                    for i in 0..msgs_per_sender {
+                        let val = (sender_id * msgs_per_sender + i) as u64;
+                        tx.send(val).await.expect("send failed");
+                    }
+                });
+            }
+        })),
+        ..config
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!(
+                "mpsc_channel_cross_core_wake timed out (received {}/{})",
+                total.load(Ordering::SeqCst),
+                num_senders * msgs_per_sender,
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    assert_eq!(total.load(Ordering::SeqCst), num_senders * msgs_per_sender);
+}
+
+#[test]
+fn spsc_channel_cross_core_wake() {
+    // Verify SPSC recv() works cross-core: sender on core 1, receiver on core 0.
+    let received = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let done = Arc::new(AtomicBool::new(false));
+    let r2 = received.clone();
+    let d2 = done.clone();
+
+    // Create channel on receiver core, pass sender to sender core via Mutex.
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::SpscSender<u64>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+    let setup_barrier = Arc::new(std::sync::Barrier::new(2));
+    let sb2 = setup_barrier.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+
+            if core_id == 0 {
+                let (tx, mut rx) = monterey::spsc_channel::<u64>(1024);
+                *tx_slot2.lock().unwrap() = Some(tx);
+                sb2.wait(); // sender can take tx now
+
+                let r = r2.clone();
+                let d = d2.clone();
+                monterey::spawn(async move {
+                    for _ in 0..10 {
+                        match rx.recv().await {
+                            Some(val) => r.lock().unwrap().push(val),
+                            None => break,
+                        }
+                    }
+                    d.store(true, Ordering::SeqCst);
+                });
+            }
+
+            if core_id == 1 {
+                setup_barrier.wait();
+                let tx = tx_slot.lock().unwrap().take().unwrap();
+
+                monterey::spawn(async move {
+                    for i in 0..10u64 {
+                        tx.send(i).await.ok();
+                    }
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_handle, _join) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("spsc_channel_cross_core_wake timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let data = received.lock().unwrap();
+    assert_eq!(data.len(), 10);
+    assert_eq!(*data, (0..10).collect::<Vec<u64>>());
+}

@@ -154,10 +154,17 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let this = self.get_mut();
 
-        // Try all receivers via round-robin.
+        // Try all receivers via round-robin. If we find data, unpark any
+        // receivers that were parked from a previous poll cycle.
         match this.receiver.try_recv() {
             Ok(val) => {
                 this.yields = 0;
+                // Unpark all receivers (we may have parked them last poll).
+                for i in 0..this.receiver.receivers.len() {
+                    if !this.receiver.closed[i] {
+                        this.receiver.receivers[i].unpark();
+                    }
+                }
                 return Poll::Ready(Some(val));
             }
             Err(TryRecvError::Closed) => return Poll::Ready(None),
@@ -171,20 +178,29 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
             return Poll::Pending;
         }
 
-        // After spinning, we still re-schedule ourselves. The SPSC senders wake
-        // the consumer core's event loop (via the waker/eventfd stored in each
-        // underlying ring), so we will eventually get re-polled even if the
-        // executor has nothing else to do.
-        //
-        // We do NOT call wake_by_ref() here — instead we store the waker on
-        // ONE of the live SPSC receivers so the next send on that ring wakes us
-        // directly. If a different ring receives data first, its sender's
-        // eventfd wake will trigger an event loop turn that re-polls us.
-        //
-        // For simplicity and correctness, just wake ourselves: the event loop
-        // will re-poll us on the next turn regardless because the SPSC senders
-        // poke the eventfd on send.
-        cx.waker().wake_by_ref();
+        // After spinning, park on ALL live SPSC receivers so ANY sender's
+        // wake() triggers our eventfd. Without this, the sender sees parked=false
+        // and never signals the eventfd — the receiver core sleeps forever.
+        this.yields = 0;
+        let len = this.receiver.receivers.len();
+        for i in 0..len {
+            if this.receiver.closed[i] {
+                continue;
+            }
+            // Park returns Some(value) if data arrived between try_recv and park.
+            if let Some(value) = this.receiver.receivers[i].park(cx.waker()) {
+                // Unpark all receivers we already parked.
+                for j in 0..i {
+                    if !this.receiver.closed[j] {
+                        this.receiver.receivers[j].unpark();
+                    }
+                }
+                return Poll::Ready(Some(value));
+            }
+        }
+
+        // All receivers parked. Any sender's try_send() will now see parked=true
+        // and call waker.wake() → eventfd → event loop → re-poll this future.
         Poll::Pending
     }
 }

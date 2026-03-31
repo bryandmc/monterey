@@ -255,6 +255,37 @@ impl<T: Send + 'static> SpscReceiver<T> {
             Err(TryRecvError::Empty)
         }
     }
+
+    /// Park the receiver with the given waker, so the sender's next
+    /// `try_send()` will call `waker.wake()` (triggers eventfd cross-core).
+    ///
+    /// Returns `Some(value)` if data arrived between the caller's last
+    /// `try_recv()` and this call (prevents lost wakes).
+    /// Returns `None` if successfully parked.
+    ///
+    /// Used by `MpscReceiver` to park on all underlying SPSC rings.
+    pub fn park(&mut self, waker: &Waker) -> Option<T> {
+        unsafe { *self.ring.waker.get() = Some(waker.clone()) };
+        self.ring.parked.0.store(true, Ordering::Release);
+
+        // Re-check for data to prevent lost wake.
+        let head = self.ring.head.0.load(Ordering::Acquire);
+        if head != self.cached_tail {
+            self.ring.parked.0.store(false, Ordering::Relaxed);
+            let value = unsafe { self.ring.slot(self.cached_tail).read().assume_init() };
+            self.cached_tail += 1;
+            self.ring.tail.0.store(self.cached_tail, Ordering::Release);
+            wake_sender(&self.ring);
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    /// Unpark the receiver (clear parked flag without consuming data).
+    pub fn unpark(&self) {
+        self.ring.parked.0.store(false, Ordering::Relaxed);
+    }
 }
 
 impl<T: Send + 'static> Drop for SpscReceiver<T> {
