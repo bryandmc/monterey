@@ -243,13 +243,20 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let this = self.get_mut();
 
-        // Step 1: Register waker FIRST so any concurrent sender can wake us.
+        // Fast path: check for data without touching the waker Mutex.
+        match this.receiver.try_recv() {
+            Ok(val) => return Poll::Ready(Some(val)),
+            Err(TryRecvError::Closed) => return Poll::Ready(None),
+            Err(TryRecvError::Empty) => {}
+        }
+
+        // Slow path: no data available. Register waker so the next
+        // sender notify() wakes us via eventfd.
         this.receiver.wake.register(cx.waker());
 
-        // Step 2: Try to receive data.
+        // Re-check to catch data that arrived between try_recv and register.
         match this.receiver.try_recv() {
             Ok(val) => {
-                // Got data — clear waker (we don't need to be woken).
                 this.receiver.wake.clear();
                 Poll::Ready(Some(val))
             }
@@ -257,11 +264,7 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
                 this.receiver.wake.clear();
                 Poll::Ready(None)
             }
-            Err(TryRecvError::Empty) => {
-                // No data. Waker is registered. The next sender notify()
-                // will call wake() → eventfd → event loop → re-poll us.
-                Poll::Pending
-            }
+            Err(TryRecvError::Empty) => Poll::Pending,
         }
     }
 }
