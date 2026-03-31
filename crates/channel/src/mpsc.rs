@@ -37,45 +37,26 @@ use crate::spsc::{self, SpscReceiver, SpscSender};
 /// is lock-free.
 struct MpscWake {
     waker: Mutex<Option<Waker>>,
-    /// Raw eventfd of the receiver core. Written to directly by senders
-    /// as a guaranteed wake mechanism — bypasses the waker entirely.
-    /// -1 if not yet initialized (receiver hasn't registered).
-    eventfd: std::sync::atomic::AtomicI32,
 }
 
 impl MpscWake {
     fn new() -> Self {
         Self {
             waker: Mutex::new(None),
-            eventfd: std::sync::atomic::AtomicI32::new(-1),
         }
     }
 
-    /// Called by senders after writing data. Two wake paths for reliability:
-    /// 1. Take + call the stored waker (schedules the task)
-    /// 2. Write to the eventfd (wakes the core's event loop)
+    /// Called by senders after writing data. Takes the stored waker and calls
+    /// wake(), which signals the eventfd cross-core via the monterey waker vtable.
     fn notify(&self) {
-        // Path 1: waker-based task scheduling.
         if let Some(waker) = self.waker.lock().unwrap().take() {
             waker.wake();
         }
-
-        // Path 2: direct eventfd poke — guarantees the receiver core's
-        // event loop wakes from submit_and_wait even if the waker path
-        // fails or races.
-        let fd = self.eventfd.load(std::sync::atomic::Ordering::Acquire);
-        if fd >= 0 {
-            let val: u64 = 1;
-            unsafe {
-                libc::write(fd, &val as *const u64 as *const libc::c_void, 8);
-            }
-        }
     }
 
-    /// Called by the receiver to register its waker and eventfd.
-    fn register(&self, waker: &Waker, eventfd: i32) {
+    /// Called by the receiver to register its waker before returning Pending.
+    fn register(&self, waker: &Waker) {
         *self.waker.lock().unwrap() = Some(waker.clone());
-        self.eventfd.store(eventfd, std::sync::atomic::Ordering::Release);
     }
 
     /// Called by the receiver when it finds data (no need to be woken).
@@ -196,8 +177,6 @@ impl<T: Send + Unpin + 'static> Future for MpscSendFuture<'_, T> {
 pub struct MpscReceiver<T: Send + 'static> {
     receivers: Vec<SpscReceiver<T>>,
     wake: Arc<MpscWake>,
-    /// Raw eventfd of this core (for register to pass to senders).
-    eventfd_raw: i32,
     /// Tracks which receivers have been permanently closed.
     closed: Vec<bool>,
     /// Next receiver index to poll (round-robin).
@@ -209,10 +188,7 @@ impl<T: Send + 'static> MpscReceiver<T> {
     ///
     /// Returns `None` when **all** senders have been dropped and drained.
     pub fn recv(&mut self) -> MpscRecvFuture<'_, T> {
-        MpscRecvFuture {
-            receiver: self,
-            yields: 0,
-        }
+        MpscRecvFuture { receiver: self }
     }
 
     /// Try to receive without suspending.
@@ -259,10 +235,7 @@ impl<T: Send + 'static> MpscReceiver<T> {
 /// Future returned by [`MpscReceiver::recv`].
 pub struct MpscRecvFuture<'a, T: Send + 'static> {
     receiver: &'a mut MpscReceiver<T>,
-    yields: u32,
 }
-
-const SPIN_YIELDS: u32 = 4;
 
 impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
     type Output = Option<T>;
@@ -270,35 +243,13 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let this = self.get_mut();
 
-        // Clear any previous waker registration (we're being polled = awake).
-        this.receiver.wake.clear();
+        // Step 1: Register waker FIRST so any concurrent sender can wake us.
+        this.receiver.wake.register(cx.waker());
 
-        // Try all receivers.
+        // Step 2: Try to receive data.
         match this.receiver.try_recv() {
             Ok(val) => {
-                this.yields = 0;
-                return Poll::Ready(Some(val));
-            }
-            Err(TryRecvError::Closed) => return Poll::Ready(None),
-            Err(TryRecvError::Empty) => {}
-        }
-
-        // Spin phase: yield back to executor for fast re-poll.
-        if this.yields < SPIN_YIELDS {
-            this.yields += 1;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-
-        // Register waker. Any sender's notify() after this point will
-        // call wake() → signal_eventfd → wake the receiver core.
-        this.yields = 0;
-        this.receiver.wake.register(cx.waker(), this.receiver.eventfd_raw);
-
-        // Re-check to catch data that arrived between try_recv and register.
-        // This is the critical anti-race step.
-        match this.receiver.try_recv() {
-            Ok(val) => {
+                // Got data — clear waker (we don't need to be woken).
                 this.receiver.wake.clear();
                 Poll::Ready(Some(val))
             }
@@ -307,7 +258,8 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
                 Poll::Ready(None)
             }
             Err(TryRecvError::Empty) => {
-                // Waker is registered. The next sender notify() will wake us.
+                // No data. Waker is registered. The next sender notify()
+                // will call wake() → eventfd → event loop → re-poll us.
                 Poll::Pending
             }
         }
@@ -339,14 +291,10 @@ pub fn mpsc_channel<T: Send + 'static>(
         receivers.push(rx);
     }
 
-    // Capture the eventfd of the core creating the channel (the receiver core).
-    let eventfd_raw = monterey_executor::EVENTFD_RAW.with(|f| f.get());
-
     let closed = vec![false; sender_count];
     let receiver = MpscReceiver {
         receivers,
         wake,
-        eventfd_raw,
         closed,
         next: 0,
     };
@@ -480,7 +428,7 @@ mod tests {
         assert!(wake.waker.lock().unwrap().is_none());
 
         // Register waker → notify should take and consume it
-        wake.register(&waker, -1); // -1 = no eventfd in test
+        wake.register(&waker);
         assert!(wake.waker.lock().unwrap().is_some());
         wake.notify();
         assert!(wake.waker.lock().unwrap().is_none());
