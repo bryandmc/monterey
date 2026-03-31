@@ -121,8 +121,8 @@ impl<T> Drop for Ring<T> {
 /// `Send` — move to the producer core via `spawn_on`. `!Clone` — single producer.
 pub struct SpscSender<T: Send + 'static> {
     ring: Arc<Ring<T>>,
-    cached_head: u64,
-    cached_tail: u64,
+    cached_head: std::cell::Cell<u64>,
+    cached_tail: std::cell::Cell<u64>,
 }
 
 // SAFETY: SpscSender is the only writer of `head`. It contains Arc<Ring<T>>
@@ -133,18 +133,18 @@ impl<T: Send + 'static> SpscSender<T> {
     /// Try to enqueue a value. Returns the value back if the ring is full
     /// or the receiver has been dropped.
     #[inline]
-    pub fn try_send(&mut self, value: T) -> Result<(), TrySendError<T>> {
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
         if self.ring.closed.load(Ordering::Relaxed) {
             return Err(TrySendError::Closed(value));
         }
 
-        let head = self.cached_head;
+        let head = self.cached_head.get();
 
         // Check if ring is full (using cached tail).
-        if head.wrapping_sub(self.cached_tail) >= self.ring.capacity as u64 {
+        if head.wrapping_sub(self.cached_tail.get()) >= self.ring.capacity as u64 {
             // Reload tail — consumer may have advanced.
-            self.cached_tail = self.ring.tail.0.load(Ordering::Acquire);
-            if head.wrapping_sub(self.cached_tail) >= self.ring.capacity as u64 {
+            self.cached_tail.set(self.ring.tail.0.load(Ordering::Acquire));
+            if head.wrapping_sub(self.cached_tail.get()) >= self.ring.capacity as u64 {
                 return Err(TrySendError::Full(value));
             }
         }
@@ -154,7 +154,7 @@ impl<T: Send + 'static> SpscSender<T> {
 
         // Publish: make the value visible before incrementing head.
         self.ring.head.0.store(head + 1, Ordering::Release);
-        self.cached_head = head + 1;
+        self.cached_head.set(head + 1);
 
         // Wake the consumer if it was parked.
         if self.ring.parked.0.load(Ordering::Acquire) {
@@ -170,7 +170,7 @@ impl<T: Send + 'static> SpscSender<T> {
     /// Send a value, suspending if the ring is full.
     ///
     /// Returns `Err(value)` only if the receiver has been dropped.
-    pub fn send(&mut self, value: T) -> SendFuture<'_, T>
+    pub fn send(&self, value: T) -> SendFuture<'_, T>
     where
         T: Unpin,
     {
@@ -374,7 +374,7 @@ impl<T: Send + 'static> Future for RecvFuture<'_, T> {
 
 /// Future returned by [`SpscSender::send`].
 pub struct SendFuture<'a, T: Send + 'static> {
-    sender: &'a mut SpscSender<T>,
+    sender: &'a SpscSender<T>,
     value: Option<T>,
     yields: u32,
 }
@@ -391,24 +391,21 @@ impl<T: Send + Unpin + 'static> Future for SendFuture<'_, T> {
             return Poll::Ready(Err(this.value.take().unwrap()));
         }
 
-        let head = this.sender.cached_head;
+        let head = this.sender.cached_head.get();
 
         // Check if ring has space (using cached tail).
-        let mut tail = this.sender.cached_tail;
+        let mut tail = this.sender.cached_tail.get();
         if head.wrapping_sub(tail) >= ring.capacity as u64 {
-            // Reload tail — consumer may have advanced.
             tail = ring.tail.0.load(Ordering::Acquire);
-            this.sender.cached_tail = tail;
+            this.sender.cached_tail.set(tail);
         }
 
         if head.wrapping_sub(tail) < ring.capacity as u64 {
-            // Space available — write the value.
             let value = this.value.take().unwrap();
             unsafe { ring.slot(head).write(MaybeUninit::new(value)) };
             ring.head.0.store(head + 1, Ordering::Release);
-            this.sender.cached_head = head + 1;
+            this.sender.cached_head.set(head + 1);
 
-            // Wake the consumer if it was parked.
             if ring.parked.0.load(Ordering::Acquire) {
                 ring.parked.0.store(false, Ordering::Relaxed);
                 if let Some(waker) = unsafe { (*ring.waker.get()).take() } {
@@ -434,13 +431,13 @@ impl<T: Send + Unpin + 'static> Future for SendFuture<'_, T> {
 
         // Re-check to prevent lost wake.
         let tail2 = ring.tail.0.load(Ordering::Acquire);
-        this.sender.cached_tail = tail2;
+        this.sender.cached_tail.set(tail2);
         if head.wrapping_sub(tail2) < ring.capacity as u64 {
             ring.sender_parked.0.store(false, Ordering::Relaxed);
             let value = this.value.take().unwrap();
             unsafe { ring.slot(head).write(MaybeUninit::new(value)) };
             ring.head.0.store(head + 1, Ordering::Release);
-            this.sender.cached_head = head + 1;
+            this.sender.cached_head.set(head + 1);
 
             if ring.parked.0.load(Ordering::Acquire) {
                 ring.parked.0.store(false, Ordering::Relaxed);
@@ -451,7 +448,6 @@ impl<T: Send + Unpin + 'static> Future for SendFuture<'_, T> {
             return Poll::Ready(Ok(()));
         }
 
-        // Check if receiver dropped while we were parking.
         if Arc::strong_count(ring) == 1 {
             ring.sender_parked.0.store(false, Ordering::Relaxed);
             return Poll::Ready(Err(this.value.take().unwrap()));
@@ -477,8 +473,8 @@ pub fn spsc_channel<T: Send + 'static>(capacity: usize) -> (SpscSender<T>, SpscR
 
     let sender = SpscSender {
         ring: ring.clone(),
-        cached_head: 0,
-        cached_tail: 0,
+        cached_head: std::cell::Cell::new(0),
+        cached_tail: std::cell::Cell::new(0),
     };
 
     let receiver = SpscReceiver {
