@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc.workspace = true
 monterey-reactor.workspace = true
 monterey-executor.workspace = true
 monterey-buffers.workspace = true
