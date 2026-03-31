@@ -16,60 +16,52 @@
 //! }
 //! ```
 
-use std::cell::UnsafeCell;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use crate::spsc::{self, SpscReceiver, SpscSender};
 
 // ── Shared wake state ───────────────────────────────────────────────────────
 
-/// Shared between all senders and the receiver. When the receiver parks,
-/// it stores its waker here. Any sender's `try_send` wakes it.
+/// Shared between all senders and the receiver. Uses a `Mutex<Option<Waker>>`
+/// for correctness — eliminates all ordering races between park/notify.
+///
+/// Protocol (same as flume/tokio):
+/// - Receiver: register waker → re-check for data → if empty, Pending
+/// - Sender: write data → always call notify → if waker stored, take + wake
+///
+/// The Mutex is only contended when sender and receiver race on the
+/// park/notify boundary (~10ns hold time). The data path (SPSC ring)
+/// is lock-free.
 struct MpscWake {
-    /// True when the receiver is parked (waiting for data).
-    parked: AtomicBool,
-    /// The receiver's waker. Only written by the receiver (single consumer),
-    /// read by senders (only when parked==true).
-    waker: UnsafeCell<Option<Waker>>,
+    waker: Mutex<Option<Waker>>,
 }
-
-// SAFETY: Same protocol as SPSC — parked flag guards waker access.
-// Receiver sets waker then sets parked=true (Release).
-// Sender loads parked (Acquire), if true takes waker and calls wake().
-unsafe impl Send for MpscWake {}
-unsafe impl Sync for MpscWake {}
 
 impl MpscWake {
     fn new() -> Self {
         Self {
-            parked: AtomicBool::new(false),
-            waker: UnsafeCell::new(None),
+            waker: Mutex::new(None),
         }
     }
 
-    /// Called by senders after writing data. Wakes the receiver if parked.
+    /// Called by senders after writing data. Always tries to wake.
+    /// If no waker is registered, this is a no-op (lock + check).
     fn notify(&self) {
-        if self.parked.load(Ordering::Acquire) {
-            self.parked.store(false, Ordering::Relaxed);
-            if let Some(waker) = unsafe { (*self.waker.get()).take() } {
-                waker.wake();
-            }
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
         }
     }
 
-    /// Called by the receiver to park. Stores the waker and sets parked=true.
-    fn park(&self, waker: &Waker) {
-        unsafe { *self.waker.get() = Some(waker.clone()) };
-        self.parked.store(true, Ordering::Release);
+    /// Called by the receiver to register its waker before returning Pending.
+    fn register(&self, waker: &Waker) {
+        *self.waker.lock().unwrap() = Some(waker.clone());
     }
 
-    /// Called by the receiver to unpark (e.g., when data found on re-check).
-    fn unpark(&self) {
-        self.parked.store(false, Ordering::Relaxed);
+    /// Called by the receiver when it finds data (no need to be woken).
+    fn clear(&self) {
+        *self.waker.lock().unwrap() = None;
     }
 }
 
@@ -257,8 +249,8 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let this = self.get_mut();
 
-        // Always unpark first (we're being polled, so we're awake).
-        this.receiver.wake.unpark();
+        // Clear any previous waker registration (we're being polled = awake).
+        this.receiver.wake.clear();
 
         // Try all receivers.
         match this.receiver.try_recv() {
@@ -270,30 +262,33 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
             Err(TryRecvError::Empty) => {}
         }
 
-        // Spin phase.
+        // Spin phase: yield back to executor for fast re-poll.
         if this.yields < SPIN_YIELDS {
             this.yields += 1;
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
 
-        // Park: store waker on the shared MpscWake.
-        // ANY sender's try_send() will call notify() → wake().
+        // Register waker. Any sender's notify() after this point will
+        // call wake() → signal_eventfd → wake the receiver core.
         this.yields = 0;
-        this.receiver.wake.park(cx.waker());
+        this.receiver.wake.register(cx.waker());
 
-        // Re-check to prevent lost wake (sender may have written between
-        // our try_recv and the park).
+        // Re-check to catch data that arrived between try_recv and register.
+        // This is the critical anti-race step.
         match this.receiver.try_recv() {
             Ok(val) => {
-                this.receiver.wake.unpark();
+                this.receiver.wake.clear();
                 Poll::Ready(Some(val))
             }
             Err(TryRecvError::Closed) => {
-                this.receiver.wake.unpark();
+                this.receiver.wake.clear();
                 Poll::Ready(None)
             }
-            Err(TryRecvError::Empty) => Poll::Pending,
+            Err(TryRecvError::Empty) => {
+                // Waker is registered. The next sender notify() will wake us.
+                Poll::Pending
+            }
         }
     }
 }
@@ -451,19 +446,22 @@ mod tests {
     }
 
     #[test]
-    fn notify_wakes_parked_receiver() {
+    fn notify_wakes_registered_receiver() {
         let wake = Arc::new(MpscWake::new());
         let waker = noop_waker();
 
-        // Not parked → notify is no-op
+        // No waker registered → notify is no-op
         wake.notify();
-        assert!(!wake.parked.load(Ordering::Relaxed));
+        assert!(wake.waker.lock().unwrap().is_none());
 
-        // Park → notify should clear parked and take waker
-        wake.park(&waker);
-        assert!(wake.parked.load(Ordering::Relaxed));
+        // Register waker → notify should take and consume it
+        wake.register(&waker);
+        assert!(wake.waker.lock().unwrap().is_some());
         wake.notify();
-        assert!(!wake.parked.load(Ordering::Relaxed));
-        assert!(unsafe { (*wake.waker.get()).is_none() });
+        assert!(wake.waker.lock().unwrap().is_none());
+
+        // Clear is idempotent
+        wake.clear();
+        assert!(wake.waker.lock().unwrap().is_none());
     }
 }
