@@ -323,8 +323,12 @@ pub fn core_main(
                         unsafe { Box::from_raw(sp.0 as *mut crate::executor::SpawnPayload) };
                     executor.spawn_in_queue((spawn_fn.make_future)(), spawn_fn.queue_id);
                 }
-                // Re-arm the eventfd read for the next wake.
+                // Re-arm the eventfd read and flush immediately so it's
+                // in-flight before we process tasks. Without the immediate
+                // flush, a cross-core write between here and step (e) would
+                // increment the eventfd counter but have no read to complete.
                 reactor.submit_eventfd_wake_read(eventfd_fixed, &mut eventfd_wake_buf);
+                let _ = reactor.submit();
             }
         }
 

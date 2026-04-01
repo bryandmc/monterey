@@ -177,11 +177,18 @@ fn do_wake(ptr: *const ()) {
     if current_core == EXTERNAL_SENTINEL {
         // External thread: registry lookup
         if let Some(shared) = crate::shared::get_runtime(runtime_id) {
+            if home_core >= shared.core_count {
+                tracing::error!(home_core, core_count = shared.core_count,
+                    "waker home_core out of bounds — corrupt waker data?");
+                return;
+            }
             shared.external_wakes[home_core]
                 .lock()
                 .unwrap()
                 .push(task_id);
             shared.signal_eventfd(home_core);
+        } else {
+            tracing::debug!(runtime_id, "external wake: runtime not found (shutdown?)");
         }
     } else if current_core == home_core {
         // Same core: fast path, direct thread-local push
@@ -191,6 +198,11 @@ fn do_wake(ptr: *const ()) {
         let ptr = crate::shared::current_shared();
         if !ptr.is_null() {
             let shared = unsafe { &*ptr };
+            if home_core >= shared.core_count {
+                tracing::error!(home_core, core_count = shared.core_count,
+                    "waker home_core out of bounds — corrupt waker data?");
+                return;
+            }
             shared.external_wakes[home_core]
                 .lock()
                 .unwrap()

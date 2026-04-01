@@ -401,6 +401,15 @@ impl<T: Send + 'static> Future for RecvFuture<'_, T> {
     }
 }
 
+impl<T: Send + 'static> Drop for RecvFuture<'_, T> {
+    fn drop(&mut self) {
+        // Clear the parked flag and waker to prevent the sender from
+        // waking a stale future if this future is dropped mid-poll.
+        self.receiver.ring.parked.0.store(false, Ordering::Relaxed);
+        unsafe { (*self.receiver.ring.waker.get()).take() };
+    }
+}
+
 // ── SendFuture ──────────────────────────────────────────────────────────────
 
 /// Future returned by [`SpscSender::send`].
@@ -485,6 +494,15 @@ impl<T: Send + Unpin + 'static> Future for SendFuture<'_, T> {
         }
 
         Poll::Pending
+    }
+}
+
+impl<T: Send + 'static> Drop for SendFuture<'_, T> {
+    fn drop(&mut self) {
+        // Clear the sender_parked flag and waker to prevent the receiver
+        // from waking a stale future.
+        self.sender.ring.sender_parked.0.store(false, Ordering::Relaxed);
+        unsafe { (*self.sender.ring.sender_waker.get()).take() };
     }
 }
 
@@ -603,13 +621,17 @@ mod tests {
 
     #[test]
     fn recv_future_returns_none_on_close() {
-        let (mut tx, mut rx) = spsc_channel::<u64>(4);
+        let (tx, mut rx) = spsc_channel::<u64>(4);
         tx.try_send(1).unwrap();
         drop(tx);
-        let mut fut = rx.recv();
-        assert_eq!(poll_once(&mut fut), Poll::Ready(Some(1)));
-        let mut fut = rx.recv();
-        assert_eq!(poll_once(&mut fut), Poll::Ready(None));
+        {
+            let mut fut = rx.recv();
+            assert_eq!(poll_once(&mut fut), Poll::Ready(Some(1)));
+        } // fut dropped here, releases &mut rx
+        {
+            let mut fut = rx.recv();
+            assert_eq!(poll_once(&mut fut), Poll::Ready(None));
+        }
     }
 
     #[test]
