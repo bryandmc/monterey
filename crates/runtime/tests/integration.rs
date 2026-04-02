@@ -5436,3 +5436,79 @@ fn mpsc_select_timer_wins_waker_reliability() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn mpsc_select_waker_fires_after_pending() {
+    // Epaxos pattern: try_recv drains first, then select! blocks, then a
+    // delayed cross-core send must wake the task via eventfd.
+    //
+    // This test ensures the waker registered during MpscRecvFuture::poll()
+    // actually fires when a cross-core send happens AFTER the task is sleeping.
+    // Uses biased select to eliminate rotation as a variable.
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::MpscSender<u64>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+    let setup = Arc::new(std::sync::Barrier::new(2));
+    let setup2 = setup.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+            if core_id == 0 {
+                let (senders, mut rx) = monterey::mpsc_channel::<u64>(1, 1024);
+                *tx_slot2.lock().unwrap() = Some(senders.into_iter().next().unwrap());
+                setup2.wait();
+
+                let done = done2.clone();
+                monterey::spawn(async move {
+                    for expected in 0..10u64 {
+                        // Phase 1: drain via try_recv (epaxos pattern).
+                        while let Ok(_) = rx.try_recv() {}
+
+                        // Phase 2: block in select! until MPSC data arrives.
+                        // Biased: MPSC is always polled first. Long timer
+                        // ensures it only fires if the waker is truly broken.
+                        let val = monterey::select! {
+                            biased;
+                            msg = rx.recv() => msg,
+                            _ = monterey::sleep(Duration::from_secs(3)) => {
+                                panic!(
+                                    "waker never fired for msg {expected} — \
+                                     cross-core wake is broken"
+                                );
+                            },
+                        };
+                        assert_eq!(val, Some(expected));
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+            if core_id == 1 {
+                setup.wait();
+                let tx = tx_slot.lock().unwrap().take().unwrap();
+                monterey::spawn(async move {
+                    for i in 0..10u64 {
+                        // Wait long enough that the receiver is definitely
+                        // sleeping in select! before we send.
+                        monterey::sleep(Duration::from_millis(100)).await;
+                        tx.send(i).await.ok();
+                    }
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_h, _j) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(10) {
+            panic!("test timed out — cross-core MPSC waker not firing");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
