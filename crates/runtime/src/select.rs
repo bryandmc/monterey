@@ -276,9 +276,13 @@ macro_rules! __select_codegen {
         let mut _sf1 = unsafe { ::core::pin::Pin::new_unchecked(&mut _sf1) };
         let mut _sd0 = false;
         let mut _sd1 = false;
+        // Evaluate start ONCE per select! invocation, not per re-poll.
+        // Otherwise __select_start() advances the global counter on every
+        // wake, creating unpredictable rotation patterns that can
+        // systematically starve specific branches.
+        let _start: u32 = $start;
 
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..2u32 {
                 match _start.wrapping_add(_i) % 2 {
@@ -318,8 +322,8 @@ macro_rules! __select_codegen {
         let mut _sd1 = false;
         let mut _sd2 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..3u32 {
                 match _start.wrapping_add(_i) % 3 {
@@ -366,8 +370,8 @@ macro_rules! __select_codegen {
         let mut _sd2 = false;
         let mut _sd3 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..4u32 {
                 match _start.wrapping_add(_i) % 4 {
@@ -421,8 +425,8 @@ macro_rules! __select_codegen {
         let mut _sd3 = false;
         let mut _sd4 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..5u32 {
                 match _start.wrapping_add(_i) % 5 {
@@ -483,8 +487,8 @@ macro_rules! __select_codegen {
         let mut _sd4 = false;
         let mut _sd5 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..6u32 {
                 match _start.wrapping_add(_i) % 6 {
@@ -552,8 +556,8 @@ macro_rules! __select_codegen {
         let mut _sd5 = false;
         let mut _sd6 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..7u32 {
                 match _start.wrapping_add(_i) % 7 {
@@ -628,8 +632,8 @@ macro_rules! __select_codegen {
         let mut _sd6 = false;
         let mut _sd7 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..8u32 {
                 match _start.wrapping_add(_i) % 8 {
@@ -711,8 +715,8 @@ macro_rules! __select_codegen {
         let mut _sd7 = false;
         let mut _sd8 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..9u32 {
                 match _start.wrapping_add(_i) % 9 {
@@ -801,8 +805,8 @@ macro_rules! __select_codegen {
         let mut _sd8 = false;
         let mut _sd9 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..10u32 {
                 match _start.wrapping_add(_i) % 10 {
@@ -898,8 +902,8 @@ macro_rules! __select_codegen {
         let mut _sd9 = false;
         let mut _sd10 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..11u32 {
                 match _start.wrapping_add(_i) % 11 {
@@ -1002,8 +1006,8 @@ macro_rules! __select_codegen {
         let mut _sd10 = false;
         let mut _sd11 = false;
 
+        let _start: u32 = $start;
         ::core::future::poll_fn(|_cx| {
-            let _start: u32 = $start;
             let mut _pending = 0u32;
             for _i in 0..12u32 {
                 match _start.wrapping_add(_i) % 12 {
