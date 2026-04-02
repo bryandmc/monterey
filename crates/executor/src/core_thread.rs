@@ -315,6 +315,7 @@ pub fn core_main(
             if reactor.eventfd_wake_pending {
                 reactor.eventfd_wake_pending = false;
                 // Drain wakes from the shared queue into the thread-local PENDING_WAKES.
+                tracing::trace!(core_id = config.core_id, "eventfd wake: draining external wakes");
                 crate::waker::drain_external_wakes(shared, config.core_id);
                 executor.drain_pending_wakes();
                 // Drain cross-core spawn payloads.

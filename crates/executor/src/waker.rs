@@ -208,6 +208,15 @@ fn do_wake(ptr: *const ()) {
                 .unwrap()
                 .push(task_id);
             shared.signal_eventfd(home_core);
+            tracing::trace!(
+                current_core, home_core, task_id = task_id.0,
+                "do_wake: cross-core → external_wakes + eventfd"
+            );
+        } else {
+            tracing::warn!(
+                current_core, home_core, task_id = task_id.0,
+                "do_wake: CURRENT_RUNTIME null — wake silently dropped!"
+            );
         }
     }
 }

@@ -58,12 +58,16 @@ impl MpscWake {
     /// the data stalls until the idle timer fires.
     fn notify(&self) {
         if let Some(waker) = self.waker.lock().unwrap().as_ref() {
+            tracing::trace!("mpsc::notify: waker present, firing wake_by_ref");
             waker.wake_by_ref();
+        } else {
+            tracing::debug!("mpsc::notify: no waker registered — send before first poll");
         }
     }
 
     /// Called by the receiver to register its waker before returning Pending.
     fn register(&self, waker: &Waker) {
+        tracing::trace!("mpsc::register: storing waker");
         *self.waker.lock().unwrap() = Some(waker.clone());
     }
 
@@ -258,7 +262,10 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
 
         // Fast path: check for data without touching the waker Mutex.
         match this.receiver.try_recv() {
-            Ok(val) => return Poll::Ready(Some(val)),
+            Ok(val) => {
+                tracing::trace!("mpsc::poll: fast-path hit — data available");
+                return Poll::Ready(Some(val));
+            }
             Err(TryRecvError::Closed) => return Poll::Ready(None),
             Err(TryRecvError::Empty) => {}
         }
@@ -272,9 +279,15 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
 
         // Re-check to catch data that arrived between try_recv and register.
         match this.receiver.try_recv() {
-            Ok(val) => Poll::Ready(Some(val)),
+            Ok(val) => {
+                tracing::trace!("mpsc::poll: slow-path recheck hit — data arrived during register");
+                Poll::Ready(Some(val))
+            }
             Err(TryRecvError::Closed) => Poll::Ready(None),
-            Err(TryRecvError::Empty) => Poll::Pending,
+            Err(TryRecvError::Empty) => {
+                tracing::trace!("mpsc::poll: returning Pending — waker registered");
+                Poll::Pending
+            }
         }
     }
 }
