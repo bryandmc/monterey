@@ -5224,3 +5224,215 @@ fn mpsc_channel_with_select() {
 
     assert_eq!(received_count.load(Ordering::SeqCst), 100);
 }
+
+#[test]
+fn mpsc_select_latency_cross_core() {
+    // Tight latency test: cross-core MPSC send must wake the receiver inside
+    // select! within 50ms. If the eventfd wake path is broken, messages stall
+    // until the idle timer (~2s) fires. This catches that regression.
+    let max_latency_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let ml2 = max_latency_ms.clone();
+    let done2 = done.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Vec<Option<monterey::MpscSender<u64>>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tx_slot2 = tx_slot.clone();
+    let setup = Arc::new(std::sync::Barrier::new(2));
+    let setup2 = setup.clone();
+
+    // Shared timestamps: sender writes Instant before each send, receiver
+    // measures latency = recv_time - send_time.
+    let timestamps: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ts2 = timestamps.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+            if core_id == 0 {
+                let (senders, mut rx) = monterey::mpsc_channel::<u64>(1, 1024);
+                {
+                    let mut slots = tx_slot2.lock().unwrap();
+                    for s in senders {
+                        slots.push(Some(s));
+                    }
+                }
+                setup2.wait();
+
+                let ml = ml2.clone();
+                let done = done2.clone();
+                let ts = ts2.clone();
+                monterey::spawn(async move {
+                    let mut count = 0u64;
+                    let expected = 50u64;
+                    while count < expected {
+                        monterey::select! {
+                            msg = rx.recv() => {
+                                let recv_time = std::time::Instant::now();
+                                match msg {
+                                    Some(_) => {
+                                        let send_time = ts.lock().unwrap()[count as usize];
+                                        let latency = recv_time.duration_since(send_time);
+                                        let latency_ms = latency.as_millis() as u64;
+                                        ml.fetch_max(latency_ms, Ordering::SeqCst);
+                                        if latency_ms > 50 {
+                                            panic!(
+                                                "msg {count}: latency {latency_ms}ms > 50ms — \
+                                                 eventfd wake likely broken"
+                                            );
+                                        }
+                                        count += 1;
+                                    }
+                                    None => panic!("channel closed at {count}"),
+                                }
+                            },
+                            _ = monterey::sleep(Duration::from_secs(2)) => {
+                                panic!(
+                                    "select! timed out at {count}/{expected} — \
+                                     cross-core wake is broken"
+                                );
+                            },
+                        }
+                    }
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+            if core_id == 1 {
+                setup.wait();
+                let tx = tx_slot.lock().unwrap()[0].take().unwrap();
+                let ts = timestamps.clone();
+                monterey::spawn(async move {
+                    for i in 0..50u64 {
+                        {
+                            let mut stamps = ts.lock().unwrap();
+                            stamps.push(std::time::Instant::now());
+                        }
+                        tx.send(i).await.ok();
+                        // Space sends apart so each one is a distinct cross-core wake
+                        monterey::sleep(Duration::from_millis(20)).await;
+                    }
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_h, _j) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(15) {
+            panic!(
+                "test timed out — max latency was {}ms",
+                max_latency_ms.load(Ordering::SeqCst)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn mpsc_select_timer_wins_waker_reliability() {
+    // Verifies the MPSC waker survives select! Drop/re-create cycles.
+    //
+    // Setup: 1 sender (core 1) → 1 receiver (core 0) in a select! loop with
+    // a 10ms timer. Sender sends every 50ms, so the timer fires ~4 times
+    // between each message. Each timer win drops MpscRecvFuture, clearing the
+    // waker. The next loop iteration must re-register a fresh waker so the
+    // cross-core send actually wakes the task.
+    //
+    // Measures per-message latency: each MPSC message must arrive within 200ms
+    // of being sent. Without the waker fix, messages stall indefinitely.
+    let done = Arc::new(AtomicBool::new(false));
+    let done2 = done.clone();
+    let max_latency_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ml2 = max_latency_ms.clone();
+
+    let tx_slot: Arc<std::sync::Mutex<Option<monterey::MpscSender<u64>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let tx_slot2 = tx_slot.clone();
+
+    // Shared timestamps: sender writes Instant before each send.
+    let timestamps: Arc<std::sync::Mutex<Vec<std::time::Instant>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ts2 = timestamps.clone();
+
+    let setup = Arc::new(std::sync::Barrier::new(2));
+    let setup2 = setup.clone();
+
+    let config = RuntimeConfig {
+        core_count: 2,
+        init_fn: Some(Arc::new(move || {
+            let core_id = monterey::current_core_id();
+            if core_id == 0 {
+                let (senders, mut rx) = monterey::mpsc_channel::<u64>(1, 1024);
+                *tx_slot2.lock().unwrap() = Some(senders.into_iter().next().unwrap());
+                setup2.wait();
+
+                let done = done2.clone();
+                let ml = ml2.clone();
+                let ts = ts2.clone();
+                monterey::spawn(async move {
+                    let expected = 20u64;
+                    let mut count = 0u64;
+                    let mut timer_wins = 0u64;
+                    while count < expected {
+                        monterey::select! {
+                            msg = rx.recv() => {
+                                match msg {
+                                    Some(i) => {
+                                        let send_time = ts.lock().unwrap()[i as usize];
+                                        let latency_ms = send_time.elapsed().as_millis() as u64;
+                                        ml.fetch_max(latency_ms, Ordering::SeqCst);
+                                        assert!(
+                                            latency_ms < 200,
+                                            "msg {i}: latency {latency_ms}ms > 200ms — waker broken"
+                                        );
+                                        count += 1;
+                                    }
+                                    None => panic!("channel closed at {count}"),
+                                }
+                            },
+                            _ = monterey::sleep(Duration::from_millis(10)) => {
+                                timer_wins += 1;
+                            },
+                        }
+                    }
+                    // Sanity: timer must have won at least a few times, otherwise
+                    // we didn't test the Drop→re-register path at all.
+                    assert!(
+                        timer_wins >= 10,
+                        "only {timer_wins} timer wins — test didn't exercise Drop path enough"
+                    );
+                    done.store(true, Ordering::SeqCst);
+                });
+            }
+            if core_id == 1 {
+                setup.wait();
+                let tx = tx_slot.lock().unwrap().take().unwrap();
+                let ts = timestamps.clone();
+                monterey::spawn(async move {
+                    for i in 0..20u64 {
+                        ts.lock().unwrap().push(std::time::Instant::now());
+                        tx.send(i).await.ok();
+                        monterey::sleep(Duration::from_millis(50)).await;
+                    }
+                });
+            }
+        })),
+        ..RuntimeConfig::default()
+    };
+
+    let (_h, _j) = Runtime::start(config).expect("runtime start");
+    let start = std::time::Instant::now();
+    while !done.load(Ordering::SeqCst) {
+        if start.elapsed() > Duration::from_secs(5) {
+            panic!(
+                "timed out — max latency was {}ms",
+                max_latency_ms.load(Ordering::SeqCst)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

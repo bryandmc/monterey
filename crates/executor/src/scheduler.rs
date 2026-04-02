@@ -62,6 +62,12 @@ pub trait Scheduler {
     fn queue_io_priority(&self, _queue: QueueId) -> u16 {
         0
     }
+
+    /// Returns `true` if the given queue still has budget remaining this turn.
+    /// Used by the LIFO slot to avoid bypassing budget enforcement.
+    fn has_queue_budget(&self, _queue: QueueId) -> bool {
+        true
+    }
 }
 
 // ── FifoScheduler ─────────────────────────────────────────────────────────────
@@ -268,6 +274,13 @@ impl Scheduler for QueueScheduler {
             .get(queue.0 as usize)
             .map(|q| q.config.io_priority.encode())
             .unwrap_or(0)
+    }
+
+    fn has_queue_budget(&self, queue: QueueId) -> bool {
+        match self.queues.get(queue.0 as usize) {
+            Some(q) => q.has_budget(),
+            None => true,
+        }
     }
 }
 

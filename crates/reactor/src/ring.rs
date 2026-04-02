@@ -863,7 +863,7 @@ impl Reactor {
             }
 
             for raw in &batch[..n] {
-                self.dispatch_cqe(raw);
+                let _ = self.dispatch_cqe(raw);
             }
 
             total += n;
@@ -904,8 +904,7 @@ impl Reactor {
             }
 
             for raw in &batch[..n] {
-                self.dispatch_cqe(raw);
-                if self.iopoll_inflight > 0 {
+                if self.dispatch_cqe(raw) && self.iopoll_inflight > 0 {
                     self.iopoll_inflight -= 1;
                 }
             }
@@ -920,10 +919,12 @@ impl Reactor {
         total
     }
 
-    fn dispatch_cqe(&mut self, raw: &RawCqe) {
+    /// Dispatch a single CQE. Returns `true` if it was consumed (not
+    /// fire-and-forget and not a stale generation mismatch).
+    fn dispatch_cqe(&mut self, raw: &RawCqe) -> bool {
         // Fire-and-forget SQEs use user_data=0 — discard silently.
         if raw.user_data == 0 {
-            return;
+            return false;
         }
 
         let (op, slot_id) = decode_user_data(raw.user_data);
@@ -933,9 +934,10 @@ impl Reactor {
                 // Eventfd read completed — cross-core wake data is available.
                 // The event loop will drain the wake queue and re-submit the read.
                 self.eventfd_wake_pending = true;
+                true
             }
             OpType::Timeout | OpType::Io | OpType::FutexWait => {
-                self.slab.store_cqe(slot_id, raw, cqueue::more(raw.flags));
+                self.slab.store_cqe(slot_id, raw, cqueue::more(raw.flags))
             }
         }
     }

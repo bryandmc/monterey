@@ -328,7 +328,7 @@ pub fn core_main(
                 // flush, a cross-core write between here and step (e) would
                 // increment the eventfd counter but have no read to complete.
                 reactor.submit_eventfd_wake_read(eventfd_fixed, &mut eventfd_wake_buf);
-                let _ = reactor.submit();
+                reactor.submit().expect("eventfd re-arm submit failed: SQ ring full");
             }
         }
 

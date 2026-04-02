@@ -46,11 +46,19 @@ impl MpscWake {
         }
     }
 
-    /// Called by senders after writing data. Takes the stored waker and calls
-    /// wake(), which signals the eventfd cross-core via the monterey waker vtable.
+    /// Called by senders after writing data. Wakes the stored waker via
+    /// `wake_by_ref()`, which signals the eventfd cross-core via the monterey
+    /// waker vtable.
+    ///
+    /// Uses `wake_by_ref` instead of `take` + `wake` so the waker persists
+    /// across multiple sends. This is critical for `select!`: if another branch
+    /// fires and the MpscRecvFuture is dropped without re-polling, the waker
+    /// must survive so the next send can still wake the task. Without this,
+    /// sends during the window between select! iterations find no waker and
+    /// the data stalls until the idle timer fires.
     fn notify(&self) {
-        if let Some(waker) = self.waker.lock().unwrap().take() {
-            waker.wake();
+        if let Some(waker) = self.waker.lock().unwrap().as_ref() {
+            waker.wake_by_ref();
         }
     }
 
@@ -59,10 +67,8 @@ impl MpscWake {
         *self.waker.lock().unwrap() = Some(waker.clone());
     }
 
-    /// Called by the receiver when it finds data (no need to be woken).
-    fn clear(&self) {
-        *self.waker.lock().unwrap() = None;
-    }
+    // clear() intentionally removed: the waker must persist across select!
+    // iterations to avoid lost wakes. See comment above MpscRecvFuture.
 }
 
 // ── Sender ───────────────────────────────────────────────────────────────────
@@ -237,6 +243,13 @@ pub struct MpscRecvFuture<'a, T: Send + 'static> {
     receiver: &'a mut MpscReceiver<T>,
 }
 
+// No Drop impl: the waker in MpscWake must persist across select! iterations.
+// With wake_by_ref() in notify(), the waker is never consumed. Clearing it
+// (in Drop or on success) opens a gap where sends find no waker — the exact
+// bug that caused 2-second stalls in epaxos. The waker is always the task's
+// waker and remains valid as long as the task exists. register() overwrites
+// it on each poll, keeping it fresh.
+
 impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
     type Output = Option<T>;
 
@@ -251,19 +264,16 @@ impl<T: Send + 'static> Future for MpscRecvFuture<'_, T> {
         }
 
         // Slow path: no data available. Register waker so the next
-        // sender notify() wakes us via eventfd.
+        // sender notify() wakes us via eventfd. Waker is intentionally
+        // NOT cleared on success — it must persist across select!
+        // Drop/re-create cycles and through gaps where user code runs
+        // between iterations (e.g., try_recv before entering select!).
         this.receiver.wake.register(cx.waker());
 
         // Re-check to catch data that arrived between try_recv and register.
         match this.receiver.try_recv() {
-            Ok(val) => {
-                this.receiver.wake.clear();
-                Poll::Ready(Some(val))
-            }
-            Err(TryRecvError::Closed) => {
-                this.receiver.wake.clear();
-                Poll::Ready(None)
-            }
+            Ok(val) => Poll::Ready(Some(val)),
+            Err(TryRecvError::Closed) => Poll::Ready(None),
             Err(TryRecvError::Empty) => Poll::Pending,
         }
     }
@@ -387,14 +397,16 @@ mod tests {
         senders[0].try_send(1).unwrap();
         drop(senders);
 
-        let mut fut = rx.recv();
-        // Should get the value first
-        match poll_once(&mut fut) {
-            Poll::Ready(Some(1)) => {}
-            other => panic!("expected value, got {other:?}"),
-        }
+        // Should get the value first.
+        {
+            let mut fut = rx.recv();
+            match poll_once(&mut fut) {
+                Poll::Ready(Some(1)) => {}
+                other => panic!("expected value, got {other:?}"),
+            }
+        } // fut dropped here, releasing &mut rx.
 
-        // Then None
+        // Then None.
         let mut fut = rx.recv();
         for _ in 0..20 {
             if let Poll::Ready(None) = poll_once(&mut fut) {
@@ -430,14 +442,18 @@ mod tests {
         wake.notify();
         assert!(wake.waker.lock().unwrap().is_none());
 
-        // Register waker → notify should take and consume it
+        // Register waker → notify should wake_by_ref, keeping waker in place
         wake.register(&waker);
         assert!(wake.waker.lock().unwrap().is_some());
         wake.notify();
-        assert!(wake.waker.lock().unwrap().is_none());
+        assert!(wake.waker.lock().unwrap().is_some()); // waker persists
 
-        // Clear is idempotent
-        wake.clear();
-        assert!(wake.waker.lock().unwrap().is_none());
+        // Multiple notifies still find the waker
+        wake.notify();
+        assert!(wake.waker.lock().unwrap().is_some());
+
+        // Register overwrites (same waker, different waker — doesn't matter)
+        wake.register(&waker);
+        assert!(wake.waker.lock().unwrap().is_some());
     }
 }

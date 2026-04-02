@@ -229,9 +229,18 @@ impl Executor {
 
         loop {
             // Check LIFO slot first (cache-hot from recent I/O completion),
-            // then fall back to the scheduler queue.
+            // then fall back to the scheduler queue. If the LIFO task's
+            // queue has exhausted its budget, re-enqueue it instead of
+            // bypassing budget enforcement.
             let task_id = match self.lifo_slot.take() {
-                Some((id, _)) => id,
+                Some((id, queue)) if self.scheduler.has_queue_budget(queue) => id,
+                Some((id, queue)) => {
+                    self.scheduler.enqueue_to_queue(id, queue);
+                    match self.scheduler.next() {
+                        Some(id) => id,
+                        None => break,
+                    }
+                }
                 None => match self.scheduler.next() {
                     Some(id) => id,
                     None => break,
