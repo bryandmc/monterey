@@ -75,4 +75,6 @@ thread_local! {
 thread_local! {
     // Current core ID — set once during core init, read by `current_core_id()`.
     pub static CORE_ID: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    // Physical OS CPU number — set once during core init for `current_physical_core()`.
+    pub static PHYSICAL_CORE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }

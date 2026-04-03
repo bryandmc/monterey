@@ -229,6 +229,7 @@ pub fn core_main(
 
     // Install core ID, remote slot bitmap, and CURRENT_RUNTIME TLS.
     CORE_ID.with(|id| id.set(config.core_id));
+    crate::PHYSICAL_CORE.with(|id| id.set(config.physical_core));
     monterey_reactor::install_remote_slots(remote_slots_base, clone_slots);
     crate::shared::CURRENT_RUNTIME.with(|r| r.set(&*config.shared as *const RuntimeShared));
 
@@ -450,6 +451,7 @@ pub fn core_main(
             // SAFETY: single-threaded.
             let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
             let has_xdp = unsafe { !monterey_reactor::xdp_poll_fns_from_ptr(ctx_ptr).is_empty() };
+            let wait_start = std::time::Instant::now();
             if has_iopoll {
                 // IOPOLL ring has in-flight ops — spin-poll the device CQ.
                 let _ = reactor.submit_and_wait_iopoll(1);
@@ -465,6 +467,14 @@ pub fn core_main(
                 // No new TIMEOUT SQEs submitted — the timer is already
                 // in-flight.
                 let _ = reactor.submit_and_wait(1);
+            }
+            let wait_elapsed = wait_start.elapsed();
+            if wait_elapsed > IDLE_STALL_THRESHOLD {
+                tracing::debug!(
+                    core_id = config.core_id,
+                    idle_ms = wait_elapsed.as_millis() as u64,
+                    "event loop idle — blocked in submit_and_wait"
+                );
             }
         }
     }
@@ -685,6 +695,10 @@ fn prefault_pool(pool: &std::rc::Rc<std::cell::RefCell<FixedBufferPool>>) {
 /// If `run_ready()` takes longer than this, emit a warning.
 /// Indicates a task is doing synchronous/blocking work on the event loop.
 const SLOW_POLL_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// If `submit_and_wait` blocks longer than this, emit an idle stall trace.
+/// Helps diagnose "is the core idle or stuck?" without external tooling.
+const IDLE_STALL_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(500);
 
 // ── Persistent idle timer ─────────────────────────────────────────────────────
 

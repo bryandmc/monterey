@@ -69,7 +69,9 @@ pub use monterey_buffers::{
     FixedBufSlice, FixedBufferPool, FixedPoolTier, HugePages, OwnedBuf, PoolId, ProvidedBufRef,
     SharedWaitingPool, WaitingBufferPool, DEFAULT_POOL,
 };
-pub use monterey_reactor::{acquire_buf, acquire_from, current_provided_ring, waiting_pool};
+pub use monterey_reactor::{
+    acquire_buf, acquire_from, current_provided_ring, pool_stats, try_acquire_from, waiting_pool,
+};
 
 // ── Channels ─────────────────────────────────────────────────────────────────
 
@@ -188,6 +190,13 @@ pub use cluster::{
 /// Returns the current core's 0-based index within the runtime.
 pub fn current_core_id() -> usize {
     monterey_executor::CORE_ID.with(|id| id.get())
+}
+
+/// Returns the physical OS CPU number this core is pinned to.
+///
+/// Equivalent to `libc::sched_getcpu()` but cached — zero syscall cost.
+pub fn current_physical_core() -> usize {
+    monterey_executor::PHYSICAL_CORE.with(|id| id.get())
 }
 
 /// Returns the number of cores in the running runtime.

@@ -227,6 +227,26 @@ pub fn acquire_from(id: monterey_buffers::PoolId) -> monterey_buffers::AcquireFu
     WaitingBufferPool::acquire_async(waiting_pool(id))
 }
 
+/// Try to acquire a buffer from the given pool without suspending.
+///
+/// Returns `None` if the pool is exhausted. Useful for fallback patterns
+/// that should not deadlock when a pool runs dry.
+#[inline]
+pub fn try_acquire_from(id: monterey_buffers::PoolId) -> Option<monterey_buffers::FixedBuf> {
+    monterey_buffers::try_acquire_buf(&waiting_pool(id))
+}
+
+/// Returns `(available, capacity)` for a buffer pool.
+///
+/// Provides a quick snapshot of pool utilization without requiring manual
+/// `waiting_pool().borrow()` gymnastics.
+#[inline]
+pub fn pool_stats(id: monterey_buffers::PoolId) -> (usize, usize) {
+    let pool = waiting_pool(id);
+    let p = pool.borrow();
+    (p.available(), p.capacity())
+}
+
 /// Access the reactor mutably via a raw pointer (for the event loop hot path).
 ///
 /// Skips the TLS lookup entirely when the pointer is already cached.
