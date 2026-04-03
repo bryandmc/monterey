@@ -346,7 +346,7 @@ pub(crate) async fn submit_listen(fd: FixedFd, backlog: u32) -> io::Result<()> {
 /// Submits `IORING_OP_CLOSE` with `user_data=0` so the CQE is silently
 /// discarded. Also releases the slot from local tracking.
 /// Used for error-path cleanup.
-pub(crate) fn close_fixed_fd_background(fd: FixedFd) {
+pub fn close_fixed_fd_background(fd: FixedFd) {
     with_reactor_mut(|reactor| {
         let sqe = io_uring::opcode::Close::new(io_uring::types::Fixed(fd.index()))
             .build()

@@ -54,6 +54,7 @@ pub(crate) mod msg_pool;
 pub mod recv;
 pub mod send;
 pub mod shutdown;
+pub mod split;
 pub mod stream;
 pub mod tcp;
 pub mod udp;
@@ -66,6 +67,7 @@ pub use listener::TcpListener;
 pub use recv::{recv, recv_bundle, recv_bundle_once, recv_once, RecvBundleStream, RecvStream};
 pub use send::{send, send_bundle, send_fixed, send_zc, send_zc_report, ZcSendResult};
 pub use shutdown::{close, shutdown, Shutdown};
+pub use split::{split, RecvHalf, RecvHalfStream, SendHalf};
 pub use stream::TcpStream;
 pub use tcp::{getsockopt, setsockopt, tcp_connect, tcp_listen, tcp_listen_reuseport};
 pub use udp::{

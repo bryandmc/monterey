@@ -133,9 +133,10 @@ pub use monterey_net::{
     recv_from, recv_msg_multi, recv_once, recv_zc, send, send_bundle, send_fixed, send_to,
     send_to_zc, send_zc, send_zc_report, setsockopt, shutdown, tcp_connect, tcp_listen,
     tcp_listen_reuseport, udp_bind, udp_bind_reuseaddr, udp_bind_reuseport, udp_connect,
-    unix_connect, unix_listen, AcceptStream, Datagram, LazySocketAddr, RecvBundleStream,
-    RecvMsgStream, RecvStream, Shutdown, TcpListener, TcpStream, UdpSocket, UnixListener,
-    UnixStream, ZcRxBuf, ZcRxConfig, ZcRxIfq, ZcRxStream, ZcSendResult,
+    split, unix_connect, unix_listen, AcceptStream, Datagram, LazySocketAddr, RecvBundleStream,
+    RecvHalf, RecvHalfStream, RecvMsgStream, RecvStream, SendHalf, Shutdown, TcpListener,
+    TcpStream, UdpSocket, UnixListener, UnixStream, ZcRxBuf, ZcRxConfig, ZcRxIfq, ZcRxStream,
+    ZcSendResult,
 };
 
 // Sync primitives.

@@ -5512,3 +5512,58 @@ fn mpsc_select_waker_fires_after_pending() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn split_concurrent_send_recv() {
+    // Test the split() API: one task sends, another recvs, both on the
+    // same fd, same core, concurrently.
+    let port = free_port();
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+    run_async_test(move || async move {
+        let listen_fd = tcp_listen(addr, 128).await.unwrap();
+
+        // Client connects and sends 100 4-byte messages.
+        let client = monterey::spawn(async move {
+            let fd = tcp_connect(addr).await.unwrap();
+            for i in 0u32..100 {
+                send(fd, &i.to_le_bytes()).await.unwrap();
+            }
+            monterey::sleep(Duration::from_millis(50)).await;
+            let _ = close(fd).await;
+        });
+
+        // Server: accept, split, recv in spawned task, send from main.
+        let (server_fd, _peer) = accept_once(listen_fd).await.unwrap();
+        let (tx, rx) = monterey::split(server_fd);
+
+        let recv_bytes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let rb2 = recv_bytes.clone();
+
+        // Recv task: count bytes received.
+        let recv_task = monterey::spawn(async move {
+            let mut stream = rx.recv(0);
+            let mut total = 0usize;
+            while let Some(Ok(buf)) = stream.next().await {
+                total += buf.as_slice().len();
+            }
+            rb2.set(total);
+        });
+
+        // Send responses concurrently with the recv drainer.
+        for _ in 0..10 {
+            tx.send(b"ack!").await.unwrap();
+        }
+        drop(tx); // close write side; recv task will see EOF eventually.
+
+        client.await;
+        recv_task.await;
+
+        let bytes = recv_bytes.get();
+        // 100 messages × 4 bytes = 400 bytes expected.
+        assert!(
+            bytes >= 200,
+            "split recv only got {bytes} bytes, expected ~400"
+        );
+    });
+}

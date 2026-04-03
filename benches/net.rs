@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use monterey::{
     accept, accept_once, acquire_buf, close, oneshot, pipe, read, recv_from, send, send_fixed,
-    send_to, send_zc, shutdown, spawn, splice, tcp_connect, tcp_listen, udp_bind, FixedFd,
+    send_to, send_zc, shutdown, spawn, splice, split, tcp_connect, tcp_listen, udp_bind, FixedFd,
     IoStrategy, OwnedBuf, RingConfig, Runtime, RuntimeConfig, Shutdown, SpliceFlags,
 };
 
@@ -152,6 +152,9 @@ async fn run_net_bench() {
         results.push(bench_proxy_manual(size, iters).await);
         results.push(bench_proxy_splice(size, iters).await);
     }
+
+    // Split API: concurrent send+recv.
+    results.push(bench_split_concurrent().await);
 
     // ── Output ───────────────────────────────────────────────────────────
     print_table("monterey network benchmark suite", &results);
@@ -1001,5 +1004,71 @@ async fn bench_proxy_splice(size: usize, iters: u64) -> BenchResult {
         iters,
         elapsed,
         size,
+    )
+}
+
+// ── Split API benchmark ─────────────────────────────────────────────────────
+
+const SPLIT_ITERS: u64 = 100_000;
+const SPLIT_MSG_SIZE: usize = 1024;
+
+/// Benchmark concurrent send+recv via split() on the same fd.
+///
+/// Server splits the accepted fd. A recv task drains incoming data while
+/// the main flow sends responses. Measures combined throughput.
+async fn bench_split_concurrent() -> BenchResult {
+    let (listener, client, server) = loopback_pair().await;
+
+    let (tx, rx) = split(server);
+
+    let payload = vec![0u8; SPLIT_MSG_SIZE];
+
+    // Recv task: drain all data from the client.
+    let recv_task = spawn(async move {
+        let mut stream = rx.recv(0);
+        let mut total = 0u64;
+        while let Some(Ok(buf)) = stream.next().await {
+            total += buf.as_slice().len() as u64;
+        }
+        total
+    });
+
+    // Client sender task: blast data to the server.
+    let (done_tx, done_rx) = oneshot::<()>();
+    let client_payload = payload.clone();
+    spawn(async move {
+        for _ in 0..SPLIT_ITERS {
+            send(client, &client_payload).await.unwrap();
+        }
+        // Close to signal EOF to server recv.
+        let _ = close(client).await;
+        let _ = done_tx.send(());
+    });
+
+    // Warmup: let the pipeline fill.
+    monterey::yield_now().await;
+
+    // Measure: server sends responses concurrently with recv drainer.
+    let start = Instant::now();
+    for _ in 0..SPLIT_ITERS {
+        tx.send(&payload).await.unwrap();
+    }
+    let elapsed = start.elapsed();
+
+    // Wait for client to finish.
+    done_rx.recv().await.ok();
+
+    // Drop send half, wait for recv to see EOF.
+    drop(tx);
+    let _recv_bytes = recv_task.await;
+
+    let _ = close(listener).await;
+
+    bench_result_with_throughput(
+        "split_send_recv",
+        "split",
+        SPLIT_ITERS,
+        elapsed,
+        SPLIT_MSG_SIZE,
     )
 }
