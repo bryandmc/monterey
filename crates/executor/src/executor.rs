@@ -192,6 +192,7 @@ impl Executor {
     /// Drain the thread-local wake queue into the ready queue.
     /// Called at the start of each executor turn, before `run_ready()`.
     pub fn drain_pending_wakes(&mut self) {
+        let current = CURRENT_TASK_ID.with(|id| id.get());
         PENDING_WAKES.with(|q| {
             // SAFETY: single-threaded, no concurrent access.
             let queue = unsafe { &mut *q.get() };
@@ -207,7 +208,14 @@ impl Executor {
                     None => continue,
                 };
                 self.header_mut(task_id.0).state = TaskState::Ready;
-                self.enqueue_or_lifo(task_id, queue_id);
+                // Self-wakes (e.g., yield_now) go to the scheduler queue,
+                // not the LIFO slot. This guarantees that other ready tasks
+                // get at least one poll before the yielding task resumes.
+                if task_id.0 == current {
+                    self.scheduler.enqueue_to_queue(task_id, queue_id);
+                } else {
+                    self.enqueue_or_lifo(task_id, queue_id);
+                }
             }
         });
     }
