@@ -192,7 +192,18 @@ impl Executor {
     /// Drain the thread-local wake queue into the ready queue.
     /// Called at the start of each executor turn, before `run_ready()`.
     pub fn drain_pending_wakes(&mut self) {
-        let current = CURRENT_TASK_ID.with(|id| id.get());
+        self.drain_pending_wakes_inner(None);
+    }
+
+    /// Drain wakes after polling a specific task. Self-wakes (the just-polled
+    /// task waking itself, e.g. via yield_now) go to the scheduler queue
+    /// instead of the LIFO slot, guaranteeing that other ready tasks get
+    /// at least one poll before the yielding task resumes.
+    fn drain_pending_wakes_after(&mut self, just_polled: TaskId) {
+        self.drain_pending_wakes_inner(Some(just_polled));
+    }
+
+    fn drain_pending_wakes_inner(&mut self, just_polled: Option<TaskId>) {
         PENDING_WAKES.with(|q| {
             // SAFETY: single-threaded, no concurrent access.
             let queue = unsafe { &mut *q.get() };
@@ -211,7 +222,7 @@ impl Executor {
                 // Self-wakes (e.g., yield_now) go to the scheduler queue,
                 // not the LIFO slot. This guarantees that other ready tasks
                 // get at least one poll before the yielding task resumes.
-                if task_id.0 == current {
+                if just_polled.map_or(false, |jp| jp == task_id) {
                     self.scheduler.enqueue_to_queue(task_id, queue_id);
                 } else {
                     self.enqueue_or_lifo(task_id, queue_id);
@@ -240,17 +251,17 @@ impl Executor {
             // then fall back to the scheduler queue. If the LIFO task's
             // queue has exhausted its budget, re-enqueue it instead of
             // bypassing budget enforcement.
-            let task_id = match self.lifo_slot.take() {
-                Some((id, queue)) if self.scheduler.has_queue_budget(queue) => id,
+            let (task_id, from_lifo) = match self.lifo_slot.take() {
+                Some((id, queue)) if self.scheduler.has_queue_budget(queue) => (id, true),
                 Some((id, queue)) => {
                     self.scheduler.enqueue_to_queue(id, queue);
                     match self.scheduler.next() {
-                        Some(id) => id,
+                        Some(id) => (id, false),
                         None => break,
                     }
                 }
                 None => match self.scheduler.next() {
-                    Some(id) => id,
+                    Some(id) => (id, false),
                     None => break,
                 },
             };
@@ -275,6 +286,12 @@ impl Executor {
             let mut cx = Context::from_waker(&header.waker);
 
             CURRENT_TASK_ID.with(|id| id.set(task_id.0));
+            tracing::trace!(
+                task_id = task_id.0,
+                queue = queue_id.0,
+                from_lifo = from_lifo,
+                "poll task"
+            );
             // SAFETY: vtable.poll is safe to call with this pointer.
             let poll_result = unsafe { (header.vtable.poll)(ptr, &mut cx) };
             CURRENT_TASK_ID.with(|id| id.set(usize::MAX));
@@ -305,8 +322,9 @@ impl Executor {
 
             // A just-polled task may have synchronously woken another task
             // via a channel send or Notify. Drain again so those tasks run
-            // in the same turn.
-            self.drain_pending_wakes();
+            // in the same turn. Pass the just-polled task_id so self-wakes
+            // (e.g., yield_now) go to the back of the queue, not the LIFO slot.
+            self.drain_pending_wakes_after(task_id);
 
             // Wall-clock preemption: check every 8 polls to amortize
             // the cost of Instant::now().

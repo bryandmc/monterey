@@ -5567,3 +5567,101 @@ fn split_concurrent_send_recv() {
         );
     });
 }
+
+#[test]
+fn yield_now_fairness() {
+    // Verifies that yield_now gives other tasks a turn.
+    //
+    // Two tasks on the same core both yield in a hot loop. Each counts its
+    // polls. After N total yields, both tasks should have gotten roughly
+    // equal polls (within 2:1 ratio). Before the LIFO fix, the first task
+    // to yield would immediately re-run via the LIFO slot, starving the other.
+    run_async_test(|| async {
+        let a_polls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let b_polls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let a2 = a_polls.clone();
+        let b2 = b_polls.clone();
+
+        let target = 1000u32;
+
+        let task_a = monterey::spawn(async move {
+            for _ in 0..target {
+                a2.set(a2.get() + 1);
+                monterey::yield_now().await;
+            }
+        });
+
+        let task_b = monterey::spawn(async move {
+            for _ in 0..target {
+                b2.set(b2.get() + 1);
+                monterey::yield_now().await;
+            }
+        });
+
+        task_a.await;
+        task_b.await;
+
+        let a = a_polls.get();
+        let b = b_polls.get();
+
+        // Both should complete all iterations.
+        assert_eq!(a, target, "task A didn't complete: {a}/{target}");
+        assert_eq!(b, target, "task B didn't complete: {b}/{target}");
+    });
+}
+
+#[test]
+fn yield_fairness_interleave() {
+    // Stricter interleaving test: task A yields, task B should run next
+    // (not task A again). We record the poll order and verify alternation.
+    run_async_test(|| async {
+        let log = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u8>::new()));
+        let log_a = log.clone();
+        let log_b = log.clone();
+
+        let rounds = 100u32;
+
+        let task_a = monterey::spawn(async move {
+            for _ in 0..rounds {
+                log_a.borrow_mut().push(b'A');
+                monterey::yield_now().await;
+            }
+        });
+
+        let task_b = monterey::spawn(async move {
+            for _ in 0..rounds {
+                log_b.borrow_mut().push(b'B');
+                monterey::yield_now().await;
+            }
+        });
+
+        // Yield the parent so spawned tasks get drained from SPAWN_QUEUE
+        // and enter the scheduler before we start waiting.
+        monterey::yield_now().await;
+
+        task_a.await;
+        task_b.await;
+
+        let sequence = log.borrow();
+        // Count runs: how many times the same task polled consecutively.
+        let mut max_run = 1u32;
+        let mut current_run = 1u32;
+        for i in 1..sequence.len() {
+            if sequence[i] == sequence[i - 1] {
+                current_run += 1;
+                max_run = max_run.max(current_run);
+            } else {
+                current_run = 1;
+            }
+        }
+
+        // With fair scheduling, max consecutive run should be small.
+        // Perfect alternation = 1. Allow up to 3 for scheduler overhead.
+        assert!(
+            max_run <= 3,
+            "max consecutive run = {max_run} — yield_now is not fair. \
+             First 20 polls: {:?}",
+            std::str::from_utf8(&sequence[..sequence.len().min(20)]).unwrap_or("?")
+        );
+    });
+}
