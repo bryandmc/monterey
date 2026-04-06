@@ -394,6 +394,12 @@ pub fn core_main(
         // d. Drain again (picks up tasks spawned during run_ready).
         executor.drain_spawn_queue();
 
+        // d2. Drain wakes pushed during run_ready (same-core channel sends,
+        //     yield_now self-wakes, etc.). Without this, same-core wakes are
+        //     invisible to the idle check below and the event loop blocks in
+        //     submit_and_wait until an external CQE arrives (timer, TCP, etc.).
+        executor.drain_pending_wakes();
+
         // e. Flush pending SQEs and compute idle/iopoll status.
         let (idle, has_iopoll) = {
             // SAFETY: single-threaded, tasks have returned from run_ready.
