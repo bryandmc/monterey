@@ -15,7 +15,7 @@ pub mod return_inbox;
 pub mod waiting;
 
 pub use fixed::FixedBufferPool;
-pub use pool::{try_acquire_buf, BufferPool, BufferRef, FixedBuf, FixedBufSlice, OwnedBuf};
+pub use pool::{try_acquire_buf, try_acquire_buf_with_id, live_buf_count, BufferPool, BufferRef, FixedBuf, FixedBufSlice, OwnedBuf};
 pub use provided::{DetachedBuf, ProvidedBufRef, ProvidedBufRing};
 pub use return_inbox::ReturnInbox;
 pub use waiting::{AcquireFuture, SharedWaitingPool, WaitingBufferPool};

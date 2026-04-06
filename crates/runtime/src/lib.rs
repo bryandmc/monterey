@@ -65,7 +65,7 @@ pub use blocking::{spawn_blocking, BlockingJoinHandle};
 
 // Buffer management (always available — core infrastructure).
 pub use monterey_buffers::{
-    try_acquire_buf, AcquireFuture, BufferConfig, BufferPool, BufferRef, DetachedBuf, FixedBuf,
+    try_acquire_buf, try_acquire_buf_with_id, live_buf_count, AcquireFuture, BufferConfig, BufferPool, BufferRef, DetachedBuf, FixedBuf,
     FixedBufSlice, FixedBufferPool, FixedPoolTier, HugePages, OwnedBuf, PoolId, ProvidedBufRef,
     SharedWaitingPool, WaitingBufferPool, DEFAULT_POOL,
 };

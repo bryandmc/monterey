@@ -41,13 +41,20 @@ pub trait BufferPool {
 /// Returns `None` if the pool is exhausted. The returned `FixedBuf` holds a
 /// reference to `pool` and releases back to it on drop.
 pub fn try_acquire_buf(pool: &SharedWaitingPool) -> Option<FixedBuf> {
+    try_acquire_buf_with_id(pool, 0)
+}
+
+/// Acquire a buffer, tagging it with a pool_id for diagnostics.
+pub fn try_acquire_buf_with_id(pool: &SharedWaitingPool, pool_id: u8) -> Option<FixedBuf> {
     let (index, ptr, capacity) = pool.borrow_mut().try_acquire_raw()?;
+    LIVE_BUFS.with(|c| c.borrow_mut()[pool_id as usize] += 1);
     Some(FixedBuf {
         pool: Some(pool.clone()),
         index,
         ptr,
         capacity,
         len: 0,
+        pool_id,
     })
 }
 
@@ -66,6 +73,19 @@ pub struct FixedBuf {
     pub(crate) ptr: *mut u8,
     pub(crate) capacity: usize,
     pub(crate) len: usize,
+    /// Which pool tier this buffer belongs to (for diagnostics).
+    pub(crate) pool_id: u8,
+}
+
+thread_local! {
+    /// Per-pool live FixedBuf counter. Index = pool_id.
+    /// Incremented on acquire, decremented on drop.
+    static LIVE_BUFS: std::cell::RefCell<[u32; 16]> = const { std::cell::RefCell::new([0; 16]) };
+}
+
+/// Get the number of live (not-yet-dropped) FixedBufs for a pool.
+pub fn live_buf_count(pool_id: u8) -> u32 {
+    LIVE_BUFS.with(|c| c.borrow()[pool_id as usize])
 }
 
 // SAFETY: FixedBuf is !Send by virtue of SharedWaitingPool (Rc<>) being !Send.
@@ -80,6 +100,7 @@ impl FixedBuf {
             ptr,
             capacity,
             len: 0,
+            pool_id: 0,
         }
     }
 
@@ -95,6 +116,7 @@ impl FixedBuf {
             ptr,
             capacity: len,
             len,
+            pool_id: 0,
         }
     }
 
@@ -206,6 +228,10 @@ unsafe impl Send for DetachedFixedBuf {}
 impl Drop for FixedBuf {
     fn drop(&mut self) {
         if let Some(ref pool) = self.pool {
+            LIVE_BUFS.with(|c| {
+                let mut arr = c.borrow_mut();
+                arr[self.pool_id as usize] = arr[self.pool_id as usize].saturating_sub(1);
+            });
             pool.borrow_mut().release(self.index);
         } else {
             // from_slice test path: free the heap allocation.
