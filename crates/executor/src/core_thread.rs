@@ -380,15 +380,24 @@ pub fn core_main(
 
         // c. Run all ready tasks. Reactor is NOT held here,
         //    so tasks can freely access the reactor via with_reactor_mut.
+        //
+        // In debug builds, time the run and emit a slow-poll warning;
+        // in release the Instant::now() and elapsed() calls (which
+        // show up as ~2% of CPU in tight-loop profiles via vDSO
+        // clock_gettime) are compiled out entirely.
+        #[cfg(debug_assertions)]
         let run_start = std::time::Instant::now();
         executor.run_ready();
-        let run_elapsed = run_start.elapsed();
-        if run_elapsed > SLOW_POLL_THRESHOLD {
-            tracing::warn!(
-                core_id = config.core_id,
-                elapsed_ms = run_elapsed.as_millis() as u64,
-                "event loop stalled — tasks took {run_elapsed:?} to poll"
-            );
+        #[cfg(debug_assertions)]
+        {
+            let run_elapsed = run_start.elapsed();
+            if run_elapsed > SLOW_POLL_THRESHOLD {
+                tracing::warn!(
+                    core_id = config.core_id,
+                    elapsed_ms = run_elapsed.as_millis() as u64,
+                    "event loop stalled — tasks took {run_elapsed:?} to poll"
+                );
+            }
         }
 
         // d. Drain again (picks up tasks spawned during run_ready).
@@ -457,6 +466,9 @@ pub fn core_main(
             // SAFETY: single-threaded.
             let reactor = unsafe { monterey_reactor::reactor_from_ptr(ctx_ptr) };
             let has_xdp = unsafe { !monterey_reactor::xdp_poll_fns_from_ptr(ctx_ptr).is_empty() };
+            // Idle-stall measurement is debug-only for the same reason
+            // as the slow-poll warning above.
+            #[cfg(debug_assertions)]
             let wait_start = std::time::Instant::now();
             if has_iopoll {
                 // IOPOLL ring has in-flight ops — spin-poll the device CQ.
@@ -474,13 +486,16 @@ pub fn core_main(
                 // in-flight.
                 let _ = reactor.submit_and_wait(1);
             }
-            let wait_elapsed = wait_start.elapsed();
-            if wait_elapsed > IDLE_STALL_THRESHOLD {
-                tracing::debug!(
-                    core_id = config.core_id,
-                    idle_ms = wait_elapsed.as_millis() as u64,
-                    "event loop idle — blocked in submit_and_wait"
-                );
+            #[cfg(debug_assertions)]
+            {
+                let wait_elapsed = wait_start.elapsed();
+                if wait_elapsed > IDLE_STALL_THRESHOLD {
+                    tracing::debug!(
+                        core_id = config.core_id,
+                        idle_ms = wait_elapsed.as_millis() as u64,
+                        "event loop idle — blocked in submit_and_wait"
+                    );
+                }
             }
         }
     }
@@ -700,10 +715,12 @@ fn prefault_pool(pool: &std::rc::Rc<std::cell::RefCell<FixedBufferPool>>) {
 
 /// If `run_ready()` takes longer than this, emit a warning.
 /// Indicates a task is doing synchronous/blocking work on the event loop.
+#[cfg(debug_assertions)]
 const SLOW_POLL_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// If `submit_and_wait` blocks longer than this, emit an idle stall trace.
 /// Helps diagnose "is the core idle or stuck?" without external tooling.
+#[cfg(debug_assertions)]
 const IDLE_STALL_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(500);
 
 // ── Persistent idle timer ─────────────────────────────────────────────────────
